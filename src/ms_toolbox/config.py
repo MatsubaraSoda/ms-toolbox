@@ -7,7 +7,10 @@ CONFIG_DIR: Path = user_config_path(APP_NAME, appauthor=False)
 CONFIG_YAML: Path = CONFIG_DIR / "config.yaml"
 
 DEFAULT_CONFIG_YAML = """
-tipo_worker_python_exe:
+tag:
+  tipo_worker_python_exe:
+  comfy_base_url: http://127.0.0.1:8188
+  ui_workflow_dir:
 """
 
 yaml = YAML()

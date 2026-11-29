@@ -1,0 +1,11 @@
+<root>:
+  - <hidden>审查, 1girl, <hidden>发型
+<hidden>审查:
+  - safe
+<hidden>发型:
+  - short_hair
+  - short_hair
+  - long_hair
+long_hair:
+  - ponytail
+  - <hidden>
