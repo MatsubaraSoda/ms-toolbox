@@ -1,0 +1,96 @@
+# Harness 内核调度与执行循环契约
+
+本文档记录 Harness 内核层（`src/ms_toolbox/harness/kernel.py`）在“LLM OS”同构分层中的职责边界、单会话指令周期、全局活跃进程表与取消信号穿透机制，以及面向各外壳层（Web UI / Subagent / 未来 CLI）的事件广播与中断恢复契约。
+
+---
+
+## 1. LLM OS 同构分层与职责边界
+
+系统借鉴操作系统（Kernel & Shells）的设计隐喻，将职责划分为单向依赖的四层，所有会话（Session）在内核中均被视作 **100% 平等的独立进程**：
+
+```text
+                                      ┌─ Web UI (webui.py)    ：WebSocket 路由 ──➔ 浏览器 DOM / Markdown 实时渲染
+                                      │
+[存储层 Storage] ➔ [内核层 Kernel] ───┼─ Subagent (subagent.py)：参数分支路由   ──➔ 提纯最终结论文本汇报给主 Agent
+  (session.py)       (kernel.py)      │
+                                      └─ CLI (未来 cli.py)    ：终端输入循环   ──➔ 命令行流式打印
+                                         ▲                                         ▲
+                                         └─────────── [外壳层 Shells] ─────────────┴────── [渲染层 Rendering]
+```
+
+1. **存储层（Storage，`session.py`）**：纯粹负责本地持久化与双轨消息维护（`meta.json` / `ui_messages.json` / `api_messages.json`）、附件落盘与 `http_logs/` 留痕，不感知运行态与网络通信。
+2. **内核层（Kernel，`kernel.py`）**：系统唯一运行中枢。对内驱动单会话 ReAct 循环，集中维护全局活跃会话表 `running_tasks`；对外提供统一的启停原语与事件监听钩子，不感知 WebSocket 报文结构或具体终端 UI。
+3. **外壳层（Shells，`webui.py` / `tools/subagent.py` / 未来 `cli.py`）**：平等的外部交互入口，接收人类或主 Agent 的指令并通过 `kernel` 调度会话执行。
+4. **渲染层（Rendering）**：附着于各外壳内部，消费标准消息块与流式增量并转化为目标视图形态。
+
+---
+
+## 2. 单会话指令周期（`build_request` & `run_agent_loop`）
+
+### 2.1 运行期动态请求组装（`build_request`）
+
+磁盘不再持久化完整的 `request_body.json`，而是每次进入循环时由 `build_request(session)` 根据 `session.meta` 在内存中动态拼装请求外壳与 `tool_map`：
+
+- **KV 缓存与单一渠道锁定**：当请求目标为 OpenRouter 时，顶层自动注入 `session_id: session.id`；若配置了非空的 `provider`，固定生成 `"provider": {"order": [meta["provider"]], "allow_fallbacks": False}` 锁定单一上游渠道，防止跨供应商漂移导致 KV 缓存失效。
+- **按需挂载 `system` 消息**：`api_messages.json` 不存储 `system` 角色；每步发请求前在内存中动态将 `{"role": "system", "content": session.meta["system_prompt"]}` 拼入 `messages[0]`，因此随时修改 `system_prompt` 均无需重写历史消息数组。
+
+### 2.2 核心执行循环（`run_agent_loop`）
+
+单次循环受全局 `config.yaml` 中的 `max_steps` 控制（留空默认 `5`，设为 `0` 则无限循环），每步严格遵循以下顺序：
+
+1. **原始流水先行落盘**：调用 `fetch_llm()` 拿到响应后，第一时间执行 `session.save_http(request_body, response_body)` 写入 `http_logs/00001.json`，避免后续字段解析报错导致丢失上游现场。
+2. **三级响应验货**：依次拦截顶层 `error`（如 429 限流、401 鉴权失败）、`choices[0]` 中途断流错误（如上游 502），并提前对所有 `tool_calls` 执行 `json.loads` 校验参数合法性。任一环节异常均写入 `error.txt`，并在 UI 轨末尾追加 `{"type": "interrupt", "reason": "error", "detail": ...}` 暂停循环。
+3. **同步 / 异步工具双模分发**：遍历 `pending_tool_calls` 时通过 `inspect.iscoroutinefunction(tool_func)` 自动分流：
+   - **`async def` 异步协程工具**（如 `subagent`）：直接在事件循环中 `await tool_func(**func_args)`；
+   - **普通 `def` 同步阻塞工具**（如文件读写、Docker 命令、HTTP 请求）：通过 `await asyncio.to_thread(tool_func, **func_args)` 放入工作线程执行，不阻塞主事件循环。
+   - 若工具内部抛出未捕获异常（非 `CancelledError`），内核捕获完整 Traceback 作为工具结果回传模型，引导模型区分传参错误（自行修正重试）与工具代码 Bug（立即停止汇报）。
+4. **步数上限中断**：本轮全部工具闭合落盘后，若 `max_steps > 0 and step >= max_steps`，追加 `{"type": "interrupt", "reason": "max_steps"}` 并退出循环。
+
+---
+
+## 3. 全局进程托管与取消信号穿透
+
+### 3.1 统一活跃进程表（`running_tasks`）
+
+内核集中维护全局字典 `running_tasks: dict[str, asyncio.Task]`，对外提供 `is_running(session_id)` 与 `get_running_sessions()`。无论是人类在 Web UI 发起的对话，还是 `subagent` 工具唤醒的对话，运行期间均登记在册：
+
+- **天然防跨端并发踩踏**：阻止 Web UI 与 Subagent 同时向同一运行中会话发消息、改配置、重命名、回溯或删除。
+- **零索引防环形死锁**：在 `A ➔ B ➔ A` 调用链中，祖先会话 `A` 始终处于 `is_running(A) == True` 状态，`subagent` 前置校验直接拦截，无需维护任何父子关系表即可杜绝自调用与循环死锁。
+
+### 3.2 调度原语与 `CancelledError` 穿透 / 单独停止区分
+
+| 函数 | 调用方式 | 适用外壳 | 行为说明 |
+| --- | --- | --- | --- |
+| `kernel.start(session)` | 同步调用（返回 `Task`） | `webui.py` | 创建后台协程任务立即登记入 `running_tasks`，非阻塞返回 |
+| `await kernel.run(session)` | 异步 `await` | `subagent.py` / 未来 `cli.py` | 内部调用 `start(session)` 并等待该任务结束；若外层父任务被取消，自动将取消信号向下穿透给子任务 |
+| `kernel.stop(session_id)` | 同步调用 | `webui.py` | 对 `running_tasks[session_id]` 调用 `task.cancel()` 发送取消信号 |
+
+取消信号的穿透与隔离遵循以下契约：
+
+1. **安全落盘后重抛**：`run_agent_loop` 在 `except asyncio.CancelledError:` 分支中，将本轮尚未执行的剩余 `pending_tool_calls` 补齐“用户手动停止了工具执行”闭合消息，追加 `{"type": "interrupt", "reason": "stopped"}` 并执行 `await save_and_update()` 落盘广播后，**必须执行 `raise` 重新向上抛出**。
+2. **停止父会话（整链穿透关停）**：当人类对主会话 `A` 点击停止时，`Task(A)` 在 `kernel.run(session_B)` 的 `await task` 处捕获 `CancelledError`，发现子任务 `task_B` 尚未结束，主动执行 `task_B.cancel()` 并 `await task_B` 等待子会话安全落盘 `stopped`（多层嵌套时依次向下递归关停），最后向上 `raise` 使主会话 `A` 也安全落盘 `stopped`。
+3. **仅单独停止子会话（局部隔离汇报）**：当人类在 Web UI 左侧边栏点开子会话 `B` 并单独点击停止（`kernel.stop(B)`）时，主会话 `Task(A)` 自身并未被取消（Python 3.12 `asyncio.current_task().cancelling() == 0`）。`subagent` 工具据此识别出仅子会话被单独终止，不再向主会话 `raise` 冒泡，而是正常向主 Agent 返回 `status: stopped` 的文本汇报。
+
+---
+
+## 4. 外壳事件广播与三端中断对称契约
+
+### 4.1 监听器钩子（`kernel.add_listener`）
+
+外壳层通过 `kernel.add_listener(on_running_change=..., on_update=..., on_delta=...)` 挂载异步回调，内核在三个生命周期节点自动向所有外壳广播：
+
+| 回调钩子 | 触发时机 | Web UI 消费效果示例 |
+| --- | --- | --- |
+| `on_running_change()` | 任务登记入 `running_tasks` 首拍，以及任务结束移出 `finally` 时 | 实时刷新左侧边栏运行指示灯与输入框/配置栏禁用态 |
+| `on_update(session)` | 任务启动首帧（落盘用户提问后），以及每次 `save_messages()` 后 | 左侧边栏**立即浮现新创建的 Subagent 子会话**，并增量同步消息块与容器状态 |
+| `on_delta(session_id, block_type, delta)` | `fetch_llm` 流式吐出 `thought` 或 `text` 增量时 | 人类在左侧边栏点开任意运行中的主/子会话，即可实时观看流式打字输出 |
+
+### 4.2 三端 `interrupt` 中断状态对称消费矩阵
+
+依托 `Session.get_interrupt()`、`Session.pop_interrupt()`（仅当末尾确为 `interrupt` 块时才安全弹出）以及 `Session.add_user_message()`（追加新消息前自动调用 `pop_interrupt()` 清理遗留中断块），所有外壳共享完全一致的状态转换逻辑：
+
+| 场景 | Web UI（图形交互） | Subagent 工具（参数驱动） | 未来 CLI（命令交互） |
+| --- | --- | --- | --- |
+| **循环结束检查** | 末尾为 `interrupt` 时渲染提示框与「继续执行 / 点击重试」按钮 | `get_interrupt()` 为 `None` 提取末尾 `text` 汇报；非空则返回对应 `status` 与续跑指引 | `get_interrupt()` 非空时打印中断原因，提示输入 `/continue` |
+| **原地恢复继续** | 点击按钮 ➔ `if session.pop_interrupt(): kernel.start(session)` | `session_id` 非空且 `prompt=""` ➔ 校验 `get_interrupt()` 后 `pop_interrupt()` ➔ `await kernel.run(session)` | 输入 `/continue` ➔ 校验 `get_interrupt()` 后 `pop_interrupt()` ➔ `await kernel.run(session)` |
+| **放弃恢复直接提问** | 输入框发新消息 ➔ `add_user_message`（自动清旧中断）➔ `kernel.start(session)` | `session_id` 与 `prompt` 均非空 ➔ `add_user_message`（自动清旧中断）➔ `await kernel.run(session)` | 直接输入新文本 ➔ `add_user_message`（自动清旧中断）➔ `await kernel.run(session)` |
