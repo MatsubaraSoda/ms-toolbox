@@ -6,12 +6,63 @@ import traceback
 from ms_toolbox.harness.config import get_harness_config
 from ms_toolbox.harness.llm import fetch_llm
 from ms_toolbox.harness.session import Session
-from ms_toolbox.harness.tools import build_tools
 from ms_toolbox.harness.tools.utils import ToolResult
+
+# 全局活跃会话进程表（session_id -> asyncio.Task）
+running_tasks: dict[str, asyncio.Task] = {}
+
+# 已挂载的外壳层事件监听器列表
+_listeners: list[dict] = []
+
+
+def add_listener(on_running_change=None, on_update=None, on_delta=None):
+    """注册外壳层状态监听回调（广播运行集变更、消息落盘与流式增量）"""
+    _listeners.append({
+        "on_running_change": on_running_change,
+        "on_update": on_update,
+        "on_delta": on_delta,
+    })
+
+
+async def _notify_running_change():
+    for listener in _listeners:
+        if listener["on_running_change"]:
+            await listener["on_running_change"]()
+
+
+async def _notify_update(session: Session):
+    for listener in _listeners:
+        if listener["on_update"]:
+            await listener["on_update"](session)
+
+
+async def _notify_delta(session_id: str, block_type: str, delta: str):
+    for listener in _listeners:
+        if listener["on_delta"]:
+            await listener["on_delta"](session_id, block_type, delta)
+
+
+def is_running(session_id: str) -> bool:
+    """判断指定会话当前是否正在运行中"""
+    return session_id in running_tasks
+
+
+def get_running_sessions() -> list[str]:
+    """返回当前所有正在运行的 session_id 列表"""
+    return list(running_tasks)
+
+
+def stop(session_id: str):
+    """向指定会话发送取消信号"""
+    task = running_tasks.get(session_id)
+    if task:
+        task.cancel()
 
 
 def build_request(session: Session) -> tuple[dict, dict]:
     """根据当前会话 meta 配置，动态组装请求体外壳与工具映射表"""
+    from ms_toolbox.harness.tools import build_tools
+
     meta = session.meta
     body = {"model": meta["model"]}
 
@@ -25,7 +76,7 @@ def build_request(session: Session) -> tuple[dict, dict]:
 
     tools, tool_map = build_tools(
         tool_names=meta["tools"],
-        container_id=session.container_id,
+        container_id=session.id,
         assets_dir=session.assets_dir,
         workspace_dir=meta["workspace_dir"],
         docker_image=meta.get("docker_image", ""),
@@ -238,5 +289,48 @@ async def run_agent_loop(
             "type": "interrupt",
             "reason": "stopped",
         })
+        await save_and_update()
+        raise
 
     await save_and_update()
+
+
+def start(session: Session) -> asyncio.Task:
+    """非阻塞启动指定会话的后台任务并登记到 running_tasks（供 Web UI 等异步入口调用）"""
+    async def handle_delta(block_type: str, delta: str):
+        await _notify_delta(session.id, block_type, delta)
+
+    async def handle_update():
+        await _notify_update(session)
+
+    async def runner():
+        try:
+            await _notify_running_change()
+            await handle_update()
+            await run_agent_loop(
+                session,
+                on_delta=handle_delta,
+                on_update=handle_update,
+            )
+        finally:
+            running_tasks.pop(session.id, None)
+            await _notify_running_change()
+
+    task = asyncio.create_task(runner())
+    running_tasks[session.id] = task
+    return task
+
+
+async def run(session: Session):
+    """启动并等待指定会话执行完毕，支持父任务取消信号向下穿透（供 Subagent / CLI 调用）"""
+    task = start(session)
+    try:
+        await task
+    except asyncio.CancelledError:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        raise

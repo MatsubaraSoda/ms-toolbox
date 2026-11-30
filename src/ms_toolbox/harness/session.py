@@ -35,24 +35,15 @@ def list_sessions() -> list[dict]:
 
 
 class Session:
-    def __init__(
-        self,
-        session_dir: Path,
-        meta: dict,
-        ui_messages: list,
-        api_messages: list,
-        assets_dir: Path | None = None,
-        container_id: str | None = None,
-    ):
-        self.session_dir = session_dir
+    def __init__(self, meta: dict, ui_messages: list, api_messages: list):
         self.meta = meta
         self.id = meta["id"]
+        self.session_dir = SESSIONS_DIR / self.id
         self.ui_messages = ui_messages
         self.api_messages = api_messages
 
-        self.assets_dir = assets_dir or (session_dir / "assets")
-        self.container_id = container_id or self.id
-        self.http_dir = session_dir / "http_logs"
+        self.assets_dir = self.session_dir / "assets"
+        self.http_dir = self.session_dir / "http_logs"
         self.http_dir.mkdir(parents=True, exist_ok=True)
         self.http_count = len(list(self.http_dir.glob("*.json")))
 
@@ -62,37 +53,18 @@ class Session:
         self.save_meta()
 
     @classmethod
-    def create(
-        cls,
-        cfg: dict,
-        session_dir: Path | None = None,
-        session_id: str | None = None,
-        title: str | None = None,
-        assets_dir: Path | None = None,
-        container_id: str | None = None,
-    ):
+    def create(cls, cfg: dict, title: str = ""):
         """新建对话：初始化目录并写入 meta.json、ui_messages.json、api_messages.json"""
-        if session_id is None:
-            time_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-            session_id = f"{time_str}_{uuid.uuid4()}"
-        if session_dir is None:
-            session_dir = SESSIONS_DIR / session_id
-        if title is None:
-            title = make_default_title(session_id)
+        time_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+        session_id = f"{time_str}_{uuid.uuid4()}"
+        title = title or make_default_title(session_id)
 
         meta = {
             "id": session_id,
             "title": title,
             **cfg,
         }
-        session = cls(
-            session_dir,
-            meta,
-            ui_messages=[],
-            api_messages=[],
-            assets_dir=assets_dir,
-            container_id=container_id,
-        )
+        session = cls(meta, ui_messages=[], api_messages=[])
         session.save_meta()
         session.save_messages()
         return session
@@ -126,9 +98,9 @@ class Session:
         return new_id
 
     @classmethod
-    def delete(cls, session_dir: Path):
+    def delete(cls, session_id: str):
         """删除指定对话的本地目录"""
-        shutil.rmtree(session_dir)
+        shutil.rmtree(SESSIONS_DIR / session_id)
 
     def rename(self, title: str):
         """修改当前对话标题并落盘保存 meta.json"""
@@ -136,24 +108,13 @@ class Session:
         self.save_meta()
 
     @classmethod
-    def load(
-        cls,
-        session_dir: Path,
-        assets_dir: Path | None = None,
-        container_id: str | None = None,
-    ):
+    def load(cls, session_id: str):
         """按需读档：从指定会话目录还原对话实例"""
+        session_dir = SESSIONS_DIR / session_id
         meta = json.loads((session_dir / "meta.json").read_text(encoding="utf-8"))
         ui_messages = json.loads((session_dir / "ui_messages.json").read_text(encoding="utf-8"))
         api_messages = json.loads((session_dir / "api_messages.json").read_text(encoding="utf-8"))
-        return cls(
-            session_dir,
-            meta,
-            ui_messages,
-            api_messages,
-            assets_dir=assets_dir,
-            container_id=container_id,
-        )
+        return cls(meta, ui_messages, api_messages)
 
     def save_meta(self):
         """覆盖保存会话元数据与配置 meta.json"""
@@ -205,8 +166,27 @@ class Session:
             })
         return saved
 
+    def get_interrupt(self) -> dict | None:
+        """若末尾 assistant 消息处于中断状态则返回该 interrupt 块，否则返回 None"""
+        if not self.ui_messages or self.ui_messages[-1]["role"] != "assistant":
+            return None
+        blocks = self.ui_messages[-1]["blocks"]
+        if blocks and blocks[-1]["type"] == "interrupt":
+            return blocks[-1]
+        return None
+
+    def pop_interrupt(self) -> dict | None:
+        """若末尾存在 interrupt 块则移除并落盘，否则不做任何操作"""
+        if self.get_interrupt() is None:
+            return None
+        block = self.ui_messages[-1]["blocks"].pop()
+        self.save_messages()
+        return block
+
     def add_user_message(self, prompt: str, files: list[dict] = None):
-        """保存附件并向双轨消息列表追加用户提问与空 assistant 占位，随后落盘"""
+        """清理可能残留的旧中断块，保存附件并向双轨消息列表追加用户提问与空 assistant 占位"""
+        self.pop_interrupt()
+
         user_content = []
         if prompt:
             user_content.append({"type": "text", "text": prompt})
@@ -230,11 +210,6 @@ class Session:
         self.api_messages.append({"role": "user", "content": user_content})
         self.ui_messages.append(user_ui_msg)
         self.ui_messages.append({"role": "assistant", "blocks": []})
-        self.save_messages()
-
-    def pop_interrupt(self):
-        """移除末尾 assistant 消息的 interrupt 块并落盘"""
-        self.ui_messages[-1]["blocks"].pop()
         self.save_messages()
 
     def rewind(self, ui_index: int) -> str:

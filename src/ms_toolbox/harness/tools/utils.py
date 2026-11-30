@@ -33,23 +33,33 @@ def to_image_url(image_source: str) -> str:
 def function_to_tool(func) -> dict:
     doc = parse(func.__doc__)
 
-    type_map = {"str": "string", "int": "integer", "float": "number", "bool": "boolean", "list": "array", "dict": "object"}
+    schema_map = {
+        "str": {"type": "string"},
+        "int": {"type": "integer"},
+        "float": {"type": "number"},
+        "bool": {"type": "boolean"},
+        "list": {"type": "array"},
+        "list[str]": {"type": "array", "items": {"type": "string"}},
+        "dict": {"type": "object"},
+    }
 
     properties = {}
     required = []
     for p in doc.params:
         properties[p.arg_name] = {
-            "type": type_map[p.type_name],
-            "description": p.description
+            **schema_map[p.type_name],
+            "description": p.description,
         }
         if not p.is_optional:
             required.append(p.arg_name)
+
+    description = "\n\n".join(filter(None, [doc.short_description, doc.long_description]))
 
     tool = {
         "type": "function",
         "function": {
             "name": func.__name__,
-            "description": doc.short_description,
+            "description": description,
             "parameters": {
                 "type": "object",
                 "properties": properties,

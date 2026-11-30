@@ -13,13 +13,13 @@ from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Response
 
+from ms_toolbox.harness import kernel
 from ms_toolbox.harness.config import (
     SESSIONS_DIR,
     get_presets,
     open_config,
     open_presets,
 )
-from ms_toolbox.harness.engine import run_agent_loop
 from ms_toolbox.harness.session import Session, list_sessions
 from ms_toolbox.harness.tools.run_command import (
     active_containers,
@@ -34,9 +34,6 @@ mimetypes.add_type("text/javascript", ".js")
 
 # 记录当前所有在线的 Web UI 客户端连接
 webui_clients: set = set()
-
-# 记录当前正在后台等待大模型响应或执行工具的会话任务
-running_tasks: dict[str, asyncio.Task] = {}
 
 
 def serve_site(_, request):
@@ -91,68 +88,49 @@ async def receive_from_frontend(websocket):
         yield json.loads(raw_msg)
 
 
-def is_running(session_id: str) -> bool:
-    """判断指定会话当前是否正在后台运行"""
-    return session_id in running_tasks
-
-
-def stop_chat(session_id: str):
-    """取消指定会话正在运行的后台任务"""
-    task = running_tasks.get(session_id)
-    if task:
-        task.cancel()
-
-
-async def _send_running_state():
+async def _on_running_change():
     await broadcast_to_frontend({
         "type": "running_state",
-        "running_sessions": list(running_tasks),
+        "running_sessions": kernel.get_running_sessions(),
     })
 
 
-async def _start_task(session: Session):
-    """将耗时 Agent 循环放入 running_tasks 托管，启动和结束时自动同步运行状态与消息"""
-    async def handle_delta(block_type: str, delta: str):
-        await broadcast_to_frontend({
-            "type": "stream_delta",
-            "session_id": session.id,
-            "block_type": block_type,
-            "delta": delta,
-        })
-
-    async def handle_update():
-        await broadcast_to_frontend({
-            "type": "messages",
-            "session_id": session.id,
-            "data": session.ui_messages,
-            "sessions": list_sessions(),
-            "active_containers": list(active_containers),
-        })
-
-    async def runner():
-        try:
-            await handle_update()
-            await run_agent_loop(session, on_delta=handle_delta, on_update=handle_update)
-        except asyncio.CancelledError:
-            pass
-        finally:
-            running_tasks.pop(session.id, None)
-            await _send_running_state()
-
-    running_tasks[session.id] = asyncio.create_task(runner())
-    await _send_running_state()
+async def _on_delta(session_id: str, block_type: str, delta: str):
+    await broadcast_to_frontend({
+        "type": "stream_delta",
+        "session_id": session_id,
+        "block_type": block_type,
+        "delta": delta,
+    })
 
 
-async def start_chat(session: Session, prompt: str, files: list[dict] | None):
-    """记录用户提问与附件，并启动后台 Agent 循环"""
+async def _on_update(session: Session):
+    await broadcast_to_frontend({
+        "type": "messages",
+        "session_id": session.id,
+        "data": session.ui_messages,
+        "sessions": list_sessions(),
+        "active_containers": list(active_containers),
+    })
+
+
+kernel.add_listener(
+    on_running_change=_on_running_change,
+    on_update=_on_update,
+    on_delta=_on_delta,
+)
+
+
+def start_chat(session: Session, prompt: str, files: list[dict] | None):
+    """记录用户提问与附件，并交由内核启动后台 Agent 循环"""
     session.add_user_message(prompt, files)
-    await _start_task(session)
+    kernel.start(session)
 
 
-async def continue_chat(session: Session):
-    """移除末尾中断块，并继续后台 Agent 循环"""
-    session.pop_interrupt()
-    await _start_task(session)
+def continue_chat(session: Session):
+    """若会话处于中断状态，移除末尾中断块并交由内核继续执行"""
+    if session.pop_interrupt():
+        kernel.start(session)
 
 
 async def ws_handler(websocket):
@@ -164,7 +142,7 @@ async def ws_handler(websocket):
             "type": "init_state",
             "presets": get_presets(),
             "sessions": list_sessions(),
-            "running_sessions": list(running_tasks),
+            "running_sessions": kernel.get_running_sessions(),
             "active_containers": list(active_containers),
         })
 
@@ -187,7 +165,7 @@ async def ws_handler(websocket):
 
             elif msg_type == "load_session":
                 session_id = data["session_id"]
-                session = Session.load(SESSIONS_DIR / session_id)
+                session = Session.load(session_id)
                 await send_fn({
                     "type": "session_loaded",
                     "session_id": session_id,
@@ -206,10 +184,10 @@ async def ws_handler(websocket):
             elif msg_type == "rename_session":
                 session_id = data["session_id"]
                 title = data["title"].strip()
-                if is_running(session_id) or not title:
+                if kernel.is_running(session_id) or not title:
                     continue
 
-                session = Session.load(SESSIONS_DIR / session_id)
+                session = Session.load(session_id)
                 session.rename(title)
                 await send_fn({
                     "type": "session_renamed",
@@ -218,14 +196,14 @@ async def ws_handler(websocket):
 
             elif msg_type == "delete_session":
                 session_id = data["session_id"]
-                if is_running(session_id):
+                if kernel.is_running(session_id):
                     continue
 
                 if session_id in active_containers:
                     await asyncio.to_thread(stop_container, session_id)
                     await send_container_state()
 
-                Session.delete(SESSIONS_DIR / session_id)
+                Session.delete(session_id)
                 await send_fn({
                     "type": "session_deleted",
                     "session_id": session_id,
@@ -234,7 +212,7 @@ async def ws_handler(websocket):
 
             elif msg_type == "update_config":
                 session_id = data["session_id"]
-                if is_running(session_id):
+                if kernel.is_running(session_id):
                     continue
 
                 cfg = data["config"]
@@ -247,7 +225,7 @@ async def ws_handler(websocket):
                     continue
 
                 cfg["workspace_dir"] = workspace_dir
-                session = Session.load(SESSIONS_DIR / session_id)
+                session = Session.load(session_id)
                 old_workspace = session.meta["workspace_dir"]
                 old_image = session.meta.get("docker_image", "")
                 session.update_config(cfg)
@@ -288,31 +266,31 @@ async def ws_handler(websocket):
                         "sessions": list_sessions(),
                     })
                 else:
-                    if is_running(session_id):
+                    if kernel.is_running(session_id):
                         continue
-                    session = Session.load(SESSIONS_DIR / session_id)
+                    session = Session.load(session_id)
 
-                await start_chat(session, data["content"], data.get("files"))
+                start_chat(session, data["content"], data.get("files"))
 
             elif msg_type == "stop_chat":
                 session_id = data.get("session_id")
                 if session_id:
-                    stop_chat(session_id)
+                    kernel.stop(session_id)
 
             elif msg_type == "continue_chat":
                 session_id = data["session_id"]
-                if is_running(session_id):
+                if kernel.is_running(session_id):
                     continue
 
-                session = Session.load(SESSIONS_DIR / session_id)
-                await continue_chat(session)
+                session = Session.load(session_id)
+                continue_chat(session)
 
             elif msg_type == "rewind_session":
                 session_id = data["session_id"]
-                if is_running(session_id):
+                if kernel.is_running(session_id):
                     continue
 
-                session = Session.load(SESSIONS_DIR / session_id)
+                session = Session.load(session_id)
                 content = session.rewind(data["ui_index"])
                 await send_fn({
                     "type": "session_rewound",
@@ -344,10 +322,10 @@ async def ws_handler(websocket):
 
             elif msg_type == "start_container":
                 session_id = data["session_id"]
-                session = Session.load(SESSIONS_DIR / session_id)
+                session = Session.load(session_id)
                 err = await asyncio.to_thread(
                     start_container,
-                    session.container_id,
+                    session.id,
                     session.meta["workspace_dir"],
                     session.meta.get("docker_image", ""),
                 )

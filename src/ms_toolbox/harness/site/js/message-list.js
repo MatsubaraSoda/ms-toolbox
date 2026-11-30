@@ -69,6 +69,7 @@ function createBlockEl(block, sessionId) {
       run_command: '💻',
       generate_image: '🖼️',
       view_image: '🖼️',
+      subagent: '🤖',
     };
     const icon = toolIcons[block.name] || '🔧';
     const result = (block.name === 'web_search' && block.result.startsWith('['))
@@ -213,6 +214,13 @@ export function updateMessages(messages, sessionId) {
     messageList.appendChild(msgEl);
     if (messages[i].content) {
       typesetMath(msgEl);
+    }
+  }
+
+  // 清理历史轮次（非末尾消息）中因“放弃继续、直接发新消息”而残留的旧中断框
+  for (const box of messageList.querySelectorAll('.interrupt-box')) {
+    if (box.closest('.message') !== messageList.lastElementChild) {
+      box.remove();
     }
   }
 
