@@ -6,8 +6,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from ms_toolbox.harness.config import SESSIONS_DIR, get_harness_config
-from ms_toolbox.harness.tools import build_tools
+from ms_toolbox.harness.config import SESSIONS_DIR
 from ms_toolbox.harness.tools.utils import to_image_url
 
 
@@ -18,92 +17,92 @@ def make_default_title(session_id: str) -> str:
 
 def list_sessions() -> list[dict]:
     """扫描本地 sessions/ 文件夹，按最后编辑时间从新到旧排序，返回会话 id 与标题列表"""
-    dirs = [d for d in SESSIONS_DIR.iterdir() if (d / "ui_messages.json").exists()]
-    dirs.sort(key=lambda d: (d / "ui_messages.json").stat().st_mtime, reverse=True)
+    dirs = [d for d in SESSIONS_DIR.iterdir() if (d / "meta.json").exists()]
+    dirs.sort(
+        key=lambda d: max(
+            (d / "meta.json").stat().st_mtime,
+            (d / "ui_messages.json").stat().st_mtime,
+        ),
+        reverse=True,
+    )
 
     sessions = []
     for d in dirs:
-        ui_messages = json.loads((d / "ui_messages.json").read_text(encoding="utf-8"))
-        title = ui_messages.get("title") or make_default_title(d.name)
+        meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+        title = meta.get("title") or make_default_title(d.name)
         sessions.append({"id": d.name, "title": title})
     return sessions
 
 
 class Session:
-    def __init__(self, session_id: str, request_body: dict, ui_messages: dict):
-        self.id = session_id
+    def __init__(
+        self,
+        session_dir: Path,
+        meta: dict,
+        ui_messages: list,
+        api_messages: list,
+        assets_dir: Path | None = None,
+        container_id: str | None = None,
+    ):
+        self.session_dir = session_dir
+        self.meta = meta
+        self.id = meta["id"]
+        self.ui_messages = ui_messages
+        self.api_messages = api_messages
 
-        self.session_dir = SESSIONS_DIR / session_id
-        self.assets_dir = self.session_dir / "assets"
-        self.http_dir = self.session_dir / "http_logs"
+        self.assets_dir = assets_dir or (session_dir / "assets")
+        self.container_id = container_id or self.id
+        self.http_dir = session_dir / "http_logs"
         self.http_dir.mkdir(parents=True, exist_ok=True)
         self.http_count = len(list(self.http_dir.glob("*.json")))
 
-        self.request_body = request_body
-        self.ui_messages = ui_messages
-        self.workspace_dir = ui_messages["config"]["workspace_dir"]
-        self.docker_image = ui_messages["config"].get("docker_image", "")
-        self.tool_map = {}
-
-    def prepare_request_body(self):
-        """根据当前会话 ID 与配置，组装并覆盖完整的 request_body 与工具映射表"""
-        cfg = self.ui_messages["config"]
-        self.request_body["messages"][0]["content"] = cfg["system_prompt"]
-
-        body = {"model": cfg["model"]}
-
-        if "openrouter.ai" in get_harness_config()["url"]:
-            body["session_id"] = self.id
-            if cfg["provider"]:
-                body["provider"] = {
-                    "order": [cfg["provider"]],
-                    "allow_fallbacks": False,
-                }
-
-        tools, self.tool_map = build_tools(
-            cfg["tools"], self.id, self.workspace_dir, self.docker_image
-        )
-        if tools:
-            body["tools"] = tools
-
-        body["messages"] = self.request_body["messages"]
-        self.request_body = body
-
     def update_config(self, cfg: dict):
-        """更新当前对话设置并落盘保存"""
-        self.ui_messages["config"] = cfg
-        self.ui_messages["messages"][0]["content"] = cfg["system_prompt"]
-        self.workspace_dir = cfg["workspace_dir"]
-        self.docker_image = cfg.get("docker_image", "")
-        self.prepare_request_body()
-        self.save_state()
+        """更新当前对话设置并落盘保存 meta.json"""
+        self.meta.update(cfg)
+        self.save_meta()
 
     @classmethod
-    def create(cls, cfg: dict):
-        """新建对话：生成 {创建时间戳}_{uuid4} 目录并写入初始文件"""
-        time_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-        session_id = f"{time_str}_{uuid.uuid4()}"
+    def create(
+        cls,
+        cfg: dict,
+        session_dir: Path | None = None,
+        session_id: str | None = None,
+        title: str | None = None,
+        assets_dir: Path | None = None,
+        container_id: str | None = None,
+    ):
+        """新建对话：初始化目录并写入 meta.json、ui_messages.json、api_messages.json"""
+        if session_id is None:
+            time_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+            session_id = f"{time_str}_{uuid.uuid4()}"
+        if session_dir is None:
+            session_dir = SESSIONS_DIR / session_id
+        if title is None:
+            title = make_default_title(session_id)
 
-        request_body = {
-            "messages": [{"role": "system", "content": cfg["system_prompt"]}],
+        meta = {
+            "id": session_id,
+            "title": title,
+            **cfg,
         }
-        ui_messages = {
-            "title": make_default_title(session_id),
-            "config": cfg,
-            "messages": [{"role": "system", "content": cfg["system_prompt"]}],
-        }
-
-        session = cls(session_id, request_body, ui_messages)
-        session.prepare_request_body()
-        session.save_state()
+        session = cls(
+            session_dir,
+            meta,
+            ui_messages=[],
+            api_messages=[],
+            assets_dir=assets_dir,
+            container_id=container_id,
+        )
+        session.save_meta()
+        session.save_messages()
         return session
 
     @classmethod
     def copy(cls, source_id: str) -> str:
-        """复制指定对话到新的 {时间戳}_{uuid4} 目录，并按最大序号自增标题后缀"""
+        """复制指定对话到新的 {时间戳}_{uuid4} 目录，重置 id 并按最大序号自增标题后缀"""
         source_dir = SESSIONS_DIR / source_id
-        source_ui = json.loads((source_dir / "ui_messages.json").read_text(encoding="utf-8"))
-        source_title = source_ui.get("title") or make_default_title(source_id)
+        meta = json.loads((source_dir / "meta.json").read_text(encoding="utf-8"))
+        source_title = meta.get("title") or make_default_title(source_id)
 
         base = re.sub(r" \(\d+\)$", "", source_title)
         max_num = 0
@@ -118,49 +117,68 @@ class Session:
 
         shutil.copytree(source_dir, new_dir)
 
-        source_ui["title"] = f"{base} ({max_num + 1})"
-        (new_dir / "ui_messages.json").write_text(
-            json.dumps(source_ui, ensure_ascii=False, indent=2),
+        meta["id"] = new_id
+        meta["title"] = f"{base} ({max_num + 1})"
+        (new_dir / "meta.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
         return new_id
 
     @classmethod
-    def delete(cls, session_id: str):
+    def delete(cls, session_dir: Path):
         """删除指定对话的本地目录"""
-        shutil.rmtree(SESSIONS_DIR / session_id)
+        shutil.rmtree(session_dir)
 
     def rename(self, title: str):
-        """修改当前对话标题并落盘保存"""
-        self.ui_messages["title"] = title
-        self.save_state()
+        """修改当前对话标题并落盘保存 meta.json"""
+        self.meta["title"] = title
+        self.save_meta()
 
     @classmethod
-    def load(cls, session_id: str):
-        """按需读档：从本地 sessions/{session_id}/ 还原对话实例"""
-        session_dir = SESSIONS_DIR / session_id
-        request_body = json.loads((session_dir / "request_body.json").read_text(encoding="utf-8"))
+    def load(
+        cls,
+        session_dir: Path,
+        assets_dir: Path | None = None,
+        container_id: str | None = None,
+    ):
+        """按需读档：从指定会话目录还原对话实例"""
+        meta = json.loads((session_dir / "meta.json").read_text(encoding="utf-8"))
         ui_messages = json.loads((session_dir / "ui_messages.json").read_text(encoding="utf-8"))
-        return cls(session_id, request_body, ui_messages)
+        api_messages = json.loads((session_dir / "api_messages.json").read_text(encoding="utf-8"))
+        return cls(
+            session_dir,
+            meta,
+            ui_messages,
+            api_messages,
+            assets_dir=assets_dir,
+            container_id=container_id,
+        )
 
-    def save_state(self):
-        """覆盖保存最新的 request_body 和 ui_messages 快照"""
-        (self.session_dir / "request_body.json").write_text(
-            json.dumps(self.request_body, ensure_ascii=False, indent=2),
+    def save_meta(self):
+        """覆盖保存会话元数据与配置 meta.json"""
+        (self.session_dir / "meta.json").write_text(
+            json.dumps(self.meta, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+
+    def save_messages(self):
+        """覆盖保存最新的 ui_messages.json 与 api_messages.json"""
         (self.session_dir / "ui_messages.json").write_text(
             json.dumps(self.ui_messages, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        (self.session_dir / "api_messages.json").write_text(
+            json.dumps(self.api_messages, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
 
-    def save_http(self, response_body: dict):
-        """按序号和时间戳保存单次 HTTP 请求与响应流水"""
+    def save_http(self, request_body: dict, response_body: dict):
+        """按五位序号保存单次 HTTP 请求与响应流水（00001.json）"""
         self.http_count += 1
-        time_str = datetime.now().strftime("%H%M%S")
-        filename = f"{self.http_count:03d}_{time_str}.json"
+        filename = f"{self.http_count:05d}.json"
         data = {
-            "request": self.request_body,
+            "request": request_body,
             "response": response_body,
         }
         (self.http_dir / filename).write_text(
@@ -196,7 +214,7 @@ class Session:
         user_ui_msg = {
             "role": "user",
             "content": prompt,
-            "request_index": len(self.request_body["messages"]),
+            "rewind_to": len(self.api_messages),
         }
 
         if files:
@@ -209,23 +227,23 @@ class Session:
                     "image_url": {"url": to_image_url(img_path), "detail": "auto"},
                 })
 
-        self.request_body["messages"].append({"role": "user", "content": user_content})
-        self.ui_messages["messages"].append(user_ui_msg)
-        self.ui_messages["messages"].append({"role": "assistant", "blocks": []})
-        self.save_state()
+        self.api_messages.append({"role": "user", "content": user_content})
+        self.ui_messages.append(user_ui_msg)
+        self.ui_messages.append({"role": "assistant", "blocks": []})
+        self.save_messages()
 
     def pop_interrupt(self):
         """移除末尾 assistant 消息的 interrupt 块并落盘"""
-        self.ui_messages["messages"][-1]["blocks"].pop()
-        self.save_state()
+        self.ui_messages[-1]["blocks"].pop()
+        self.save_messages()
 
     def rewind(self, ui_index: int) -> str:
         """撤回到指定 user 消息之前，并返回该条 user 消息的文本内容"""
-        target_msg = self.ui_messages["messages"][ui_index]
-        request_index = target_msg["request_index"]
+        target_msg = self.ui_messages[ui_index]
+        rewind_to = target_msg["rewind_to"]
         content = target_msg["content"]
 
-        self.ui_messages["messages"] = self.ui_messages["messages"][:ui_index]
-        self.request_body["messages"] = self.request_body["messages"][:request_index]
-        self.save_state()
+        self.ui_messages = self.ui_messages[:ui_index]
+        self.api_messages = self.api_messages[:rewind_to]
+        self.save_messages()
         return content

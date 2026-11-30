@@ -5,7 +5,7 @@ from pathlib import Path
 
 import requests
 
-from ms_toolbox.harness.config import SESSIONS_DIR, get_harness_config
+from ms_toolbox.harness.config import get_harness_config
 from ms_toolbox.harness.tools.utils import ToolResult, to_image_url
 
 model_map = {
@@ -65,9 +65,7 @@ def resolve_image_path(target: str, assets_dir: Path, workspace_dir: str) -> Pat
     return None
 
 
-def create_image_tools(session_id: str, workspace_dir: str) -> list:
-    assets_dir = SESSIONS_DIR / session_id / "assets"
-
+def create_image_tools(assets_dir: Path, workspace_dir: str) -> list:
     def generate_image(
         prompt: str,
         aspect_ratio: str = "1:1",

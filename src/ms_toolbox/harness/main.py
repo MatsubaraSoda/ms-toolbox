@@ -128,11 +128,12 @@ async def ws_handler(websocket):
 
             elif msg_type == "load_session":
                 session_id = data["session_id"]
-                session = Session.load(session_id)
+                session = Session.load(SESSIONS_DIR / session_id)
                 await send_fn({
                     "type": "session_loaded",
                     "session_id": session_id,
-                    "ui_messages": session.ui_messages,
+                    "meta": session.meta,
+                    "messages": session.ui_messages,
                     "sessions": list_sessions(),
                 })
 
@@ -149,7 +150,7 @@ async def ws_handler(websocket):
                 if is_running(session_id) or not title:
                     continue
 
-                session = Session.load(session_id)
+                session = Session.load(SESSIONS_DIR / session_id)
                 session.rename(title)
                 await send_fn({
                     "type": "session_renamed",
@@ -165,7 +166,7 @@ async def ws_handler(websocket):
                     await asyncio.to_thread(stop_container, session_id)
                     await send_container_state()
 
-                Session.delete(session_id)
+                Session.delete(SESSIONS_DIR / session_id)
                 await send_fn({
                     "type": "session_deleted",
                     "session_id": session_id,
@@ -187,13 +188,13 @@ async def ws_handler(websocket):
                     continue
 
                 cfg["workspace_dir"] = workspace_dir
-                session = Session.load(session_id)
-                old_workspace = session.workspace_dir
-                old_image = session.docker_image
+                session = Session.load(SESSIONS_DIR / session_id)
+                old_workspace = session.meta["workspace_dir"]
+                old_image = session.meta.get("docker_image", "")
                 session.update_config(cfg)
 
                 workspace_changed = Path(old_workspace).resolve() != Path(workspace_dir).resolve()
-                image_changed = old_image.strip() != session.docker_image.strip()
+                image_changed = old_image.strip() != session.meta.get("docker_image", "").strip()
                 if (workspace_changed or image_changed) and session_id in active_containers:
                     await asyncio.to_thread(stop_container, session_id)
                     await send_container_state()
@@ -201,7 +202,7 @@ async def ws_handler(websocket):
                 await send_fn({
                     "type": "config_updated",
                     "session_id": session_id,
-                    "ui_messages": session.ui_messages,
+                    "meta": session.meta,
                 })
 
             elif msg_type == "submit_chat":
@@ -209,7 +210,8 @@ async def ws_handler(websocket):
 
                 # 新对话的第一条消息：先校验工作区目录，再创建目录与初始文件并锁定 session_id
                 if session_id is None:
-                    workspace_dir = data["config"]["workspace_dir"].strip()
+                    cfg = data["config"]
+                    workspace_dir = cfg["workspace_dir"].strip()
                     if not workspace_dir or not Path(workspace_dir).is_dir():
                         await send_fn({
                             "type": "workspace_error",
@@ -217,17 +219,19 @@ async def ws_handler(websocket):
                         })
                         continue
 
-                    session = Session.create(data["config"])
+                    cfg["workspace_dir"] = workspace_dir
+                    session = Session.create(cfg)
                     await send_fn({
                         "type": "session_loaded",
                         "session_id": session.id,
-                        "ui_messages": session.ui_messages,
+                        "meta": session.meta,
+                        "messages": session.ui_messages,
                         "sessions": list_sessions(),
                     })
                 else:
                     if is_running(session_id):
                         continue
-                    session = Session.load(session_id)
+                    session = Session.load(SESSIONS_DIR / session_id)
 
                 await start_chat(session, data["content"], data.get("files"), broadcast_to_frontend)
 
@@ -241,7 +245,7 @@ async def ws_handler(websocket):
                 if is_running(session_id):
                     continue
 
-                session = Session.load(session_id)
+                session = Session.load(SESSIONS_DIR / session_id)
                 await continue_chat(session, broadcast_to_frontend)
 
             elif msg_type == "rewind_session":
@@ -249,12 +253,12 @@ async def ws_handler(websocket):
                 if is_running(session_id):
                     continue
 
-                session = Session.load(session_id)
+                session = Session.load(SESSIONS_DIR / session_id)
                 content = session.rewind(data["ui_index"])
                 await send_fn({
                     "type": "session_rewound",
                     "session_id": session_id,
-                    "messages": session.ui_messages["messages"],
+                    "messages": session.ui_messages,
                     "content": content,
                     "sessions": list_sessions(),
                 })
@@ -281,9 +285,12 @@ async def ws_handler(websocket):
 
             elif msg_type == "start_container":
                 session_id = data["session_id"]
-                session = Session.load(session_id)
+                session = Session.load(SESSIONS_DIR / session_id)
                 err = await asyncio.to_thread(
-                    start_container, session_id, session.workspace_dir, session.docker_image
+                    start_container,
+                    session.container_id,
+                    session.meta["workspace_dir"],
+                    session.meta.get("docker_image", ""),
                 )
                 if err:
                     print(f"[Docker] {err}")

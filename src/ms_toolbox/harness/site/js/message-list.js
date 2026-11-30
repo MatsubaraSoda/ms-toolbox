@@ -135,7 +135,7 @@ function createMessageEl(msg, index, sessionId) {
   const div = makeEl('div', 'message');
   const roleEl = makeEl('div', `message-role role-${msg.role}`, `${msg.role}`);
 
-  if (msg.role === 'user' && 'request_index' in msg) {
+  if (msg.role === 'user' && 'rewind_to' in msg) {
     const rewindBtn = makeEl('button', 'rewind-btn', '↩');
     rewindBtn.type = 'button';
     rewindBtn.title = '撤销此条及之后的对话';
@@ -187,9 +187,10 @@ export function initMessageList({ onContinue, onRewind }) {
   handleRewind = onRewind;
 }
 
-// 全量重置渲染：仅用于加载/切换对话时，初始化列表并定位到底部
-export function renderMessages(messages, sessionId) {
+// 全量重置渲染：仅用于加载/切换对话时，初始化顶置 system 卡片与列表并定位到底部
+export function renderMessages(systemPrompt, messages, sessionId) {
   clearMessages();
+  messageList.appendChild(createMessageEl({ role: 'system', content: systemPrompt }));
   messages.forEach((msg, index) => {
     messageList.appendChild(createMessageEl(msg, index, sessionId));
   });
@@ -198,14 +199,15 @@ export function renderMessages(messages, sessionId) {
 }
 
 // 增量同步渲染：用于同一对话内的增删更新，不触碰已有消息 DOM 与滚动位置
+// 注意：messageList 第 0 个子节点固定为顶置 system 卡片，因此 DOM 子节点数恒为 messages.length + 1
 export function updateMessages(messages, sessionId) {
-  while (messageList.children.length > messages.length) {
+  while (messageList.children.length > messages.length + 1) {
     const lastEl = messageList.lastElementChild;
     MathJax.typesetClear?.([lastEl]);
     lastEl.remove();
   }
 
-  const prevCount = messageList.children.length;
+  const prevCount = messageList.children.length - 1;
   for (let i = prevCount; i < messages.length; i++) {
     const msgEl = createMessageEl(messages[i], i, sessionId);
     messageList.appendChild(msgEl);
@@ -265,12 +267,12 @@ export function updateMessages(messages, sessionId) {
   }
 }
 
-// 仅原地更新第 0 条 system 消息（右侧保存配置时调用，不影响下方消息与折叠状态）
-export function updateSystemMessage(systemMsg, sessionId) {
+// 仅原地更新顶置的第 0 条 system 卡片（右侧保存配置时调用，不影响下方消息与折叠状态）
+export function updateSystemMessage(systemPrompt) {
   const firstEl = messageList.firstElementChild;
   if (!firstEl) return;
   MathJax.typesetClear?.([firstEl]);
-  const newEl = createMessageEl(systemMsg, 0, sessionId);
+  const newEl = createMessageEl({ role: 'system', content: systemPrompt });
   firstEl.replaceWith(newEl);
   typesetMath(newEl);
 }

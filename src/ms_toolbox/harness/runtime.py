@@ -5,6 +5,7 @@ import traceback
 from ms_toolbox.harness.config import get_harness_config
 from ms_toolbox.harness.llm import fetch_llm
 from ms_toolbox.harness.session import Session, list_sessions
+from ms_toolbox.harness.tools import build_tools
 from ms_toolbox.harness.tools.run_command import active_containers
 from ms_toolbox.harness.tools.utils import ToolResult
 
@@ -29,6 +30,32 @@ def stop_chat(session_id: str):
         task.cancel()
 
 
+def build_request(session: Session) -> tuple[dict, dict]:
+    """根据当前会话 meta 配置，动态组装请求体外壳与工具映射表"""
+    meta = session.meta
+    body = {"model": meta["model"]}
+
+    if "openrouter.ai" in get_harness_config()["url"]:
+        body["session_id"] = session.id
+        if meta["provider"]:
+            body["provider"] = {
+                "order": [meta["provider"]],
+                "allow_fallbacks": False,
+            }
+
+    tools, tool_map = build_tools(
+        tool_names=meta["tools"],
+        container_id=session.container_id,
+        assets_dir=session.assets_dir,
+        workspace_dir=meta["workspace_dir"],
+        docker_image=meta.get("docker_image", ""),
+    )
+    if tools:
+        body["tools"] = tools
+
+    return body, tool_map
+
+
 async def _send_running_state(send_fn):
     await send_fn({
         "type": "running_state",
@@ -37,11 +64,11 @@ async def _send_running_state(send_fn):
 
 
 async def _save_and_notify(session: Session, send_fn):
-    session.save_state()
+    session.save_messages()
     await send_fn({
         "type": "messages",
         "session_id": session.id,
-        "data": session.ui_messages["messages"],
+        "data": session.ui_messages,
         "sessions": list_sessions(),
         "active_containers": list(active_containers),
     })
@@ -78,7 +105,7 @@ async def run_agent_loop(session: Session, send_fn):
     raw_steps = get_harness_config().get("max_steps")
     max_steps = 5 if raw_steps in (None, "") else int(raw_steps)
 
-    ui_assistant = session.ui_messages["messages"][-1]
+    ui_assistant = session.ui_messages[-1]
     pending_tool_calls: list[tuple[dict, dict]] = []
     pending_user_content: list[dict] = []
 
@@ -92,17 +119,24 @@ async def run_agent_loop(session: Session, send_fn):
 
     step = 0
     try:
-        session.prepare_request_body()
+        request_base, tool_map = build_request(session)
         await _save_and_notify(session, send_fn)
 
         while True:
             step += 1
+            request_body = {
+                **request_base,
+                "messages": [
+                    {"role": "system", "content": session.meta["system_prompt"]},
+                    *session.api_messages,
+                ],
+            }
 
             try:
-                response_body = await fetch_llm(session.request_body, on_delta=handle_delta)
+                response_body = await fetch_llm(request_body, on_delta=handle_delta)
 
                 # 拿到响应后第一时间落盘，防止后续解析字段报错导致丢失现场
-                session.save_http(response_body)
+                session.save_http(request_body, response_body)
 
                 # 1. 拦截最外层错误（如 429 限流、401 鉴权失败等）
                 if "error" in response_body:
@@ -119,7 +153,7 @@ async def run_agent_loop(session: Session, send_fn):
 
                 msg = choice["message"]
 
-                # 3. 先验货：提前解析所有工具参数，防止半截坏 JSON 混入后续的 request_body 和 UI
+                # 3. 先验货：提前解析所有工具参数，防止半截坏 JSON 混入后续的 api_messages 和 UI
                 parsed_args_list = [
                     json.loads(tc["function"]["arguments"])
                     for tc in msg.get("tool_calls") or []
@@ -151,7 +185,7 @@ async def run_agent_loop(session: Session, send_fn):
             if msg.get("reasoning_details"):
                 assistant_message["reasoning_details"] = msg["reasoning_details"]
 
-            session.request_body["messages"].append(assistant_message)
+            session.api_messages.append(assistant_message)
 
             if msg.get("reasoning"):
                 ui_assistant["blocks"].append({
@@ -175,7 +209,7 @@ async def run_agent_loop(session: Session, send_fn):
                 call_id = tool_call["id"]
                 func_name = tool_call["function"]["name"]
 
-                tool_func = session.tool_map[func_name]
+                tool_func = tool_map[func_name]
                 try:
                     tool_result = await asyncio.to_thread(tool_func, **func_args)
                 except Exception:
@@ -209,7 +243,7 @@ async def run_agent_loop(session: Session, send_fn):
                 # 当作 JSON 数组/对象强行解析，导致文件内容残缺丢失。
                 # 因此在发给模型时统一包裹为合法的 JSON 对象字符串（同时对 OpenAI/Claude 等模型也完全兼容），
                 # 而下方的 ui_assistant 则继续保留原始纯文本以保证前端阅读体验。
-                session.request_body["messages"].append({
+                session.api_messages.append({
                     "role": "tool",
                     "tool_call_id": call_id,
                     "content": json.dumps({"result": tool_result.result}, ensure_ascii=False),
@@ -217,7 +251,7 @@ async def run_agent_loop(session: Session, send_fn):
 
                 # 所有 tool 消息闭合后，若本轮有工具请求借道传递多模态内容，统一追加一条 user 消息
                 if not pending_tool_calls and pending_user_content:
-                    session.request_body["messages"].append({
+                    session.api_messages.append({
                         "role": "user",
                         "content": [
                             {"type": "text", "text": "以下是工具加载的多模态附件内容："},
@@ -240,7 +274,7 @@ async def run_agent_loop(session: Session, send_fn):
     except asyncio.CancelledError:
         for tool_call, func_args in pending_tool_calls:
             stop_msg = "用户手动停止了工具执行"
-            session.request_body["messages"].append({
+            session.api_messages.append({
                 "role": "tool",
                 "tool_call_id": tool_call["id"],
                 "content": json.dumps({"result": stop_msg}, ensure_ascii=False),
@@ -253,7 +287,7 @@ async def run_agent_loop(session: Session, send_fn):
             })
 
         if pending_user_content:
-            session.request_body["messages"].append({
+            session.api_messages.append({
                 "role": "user",
                 "content": [
                     {"type": "text", "text": "以下是工具加载的多模态附件内容："},

@@ -163,8 +163,8 @@ function receiveFromBackend(event) {
     currentSessionId = msg.session_id;
     sessionList = msg.sessions;
 
-    setupSavedConfig(msg.ui_messages.config);
-    renderMessages(msg.ui_messages.messages, currentSessionId);
+    setupSavedConfig(msg.meta);
+    renderMessages(msg.meta.system_prompt, msg.messages, currentSessionId);
 
     renderSessionList(sessionList, currentSessionId, runningSessions);
     syncRunningState();
@@ -199,8 +199,8 @@ function receiveFromBackend(event) {
 
   } else if (msg.type === 'config_updated') {
     if (msg.session_id === currentSessionId) {
-      setupSavedConfig(msg.ui_messages.config);
-      updateSystemMessage(msg.ui_messages.messages[0], currentSessionId);
+      setupSavedConfig(msg.meta);
+      updateSystemMessage(msg.meta.system_prompt);
     }
 
   } else if (msg.type === 'messages') {
