@@ -1,33 +1,13 @@
 import asyncio
+import inspect
 import json
 import traceback
 
 from ms_toolbox.harness.config import get_harness_config
 from ms_toolbox.harness.llm import fetch_llm
-from ms_toolbox.harness.session import Session, list_sessions
+from ms_toolbox.harness.session import Session
 from ms_toolbox.harness.tools import build_tools
-from ms_toolbox.harness.tools.run_command import active_containers
 from ms_toolbox.harness.tools.utils import ToolResult
-
-# 记录当前正在后台等待大模型响应或执行工具的会话任务
-running_tasks: dict[str, asyncio.Task] = {}
-
-
-def get_running_sessions() -> list[str]:
-    """返回当前正在后台运行的会话 ID 列表"""
-    return list(running_tasks)
-
-
-def is_running(session_id: str) -> bool:
-    """判断指定会话当前是否正在后台运行"""
-    return session_id in running_tasks
-
-
-def stop_chat(session_id: str):
-    """取消指定会话正在运行的后台任务"""
-    task = running_tasks.get(session_id)
-    if task:
-        task.cancel()
 
 
 def build_request(session: Session) -> tuple[dict, dict]:
@@ -56,52 +36,11 @@ def build_request(session: Session) -> tuple[dict, dict]:
     return body, tool_map
 
 
-async def _send_running_state(send_fn):
-    await send_fn({
-        "type": "running_state",
-        "running_sessions": list(running_tasks),
-    })
-
-
-async def _save_and_notify(session: Session, send_fn):
-    session.save_messages()
-    await send_fn({
-        "type": "messages",
-        "session_id": session.id,
-        "data": session.ui_messages,
-        "sessions": list_sessions(),
-        "active_containers": list(active_containers),
-    })
-
-
-async def _start_task(session: Session, send_fn):
-    """将耗时 Agent 循环放入 running_tasks 托管，启动和结束时自动同步运行状态"""
-    async def runner():
-        try:
-            await run_agent_loop(session, send_fn)
-        except asyncio.CancelledError:
-            pass
-        finally:
-            running_tasks.pop(session.id, None)
-            await _send_running_state(send_fn)
-
-    running_tasks[session.id] = asyncio.create_task(runner())
-    await _send_running_state(send_fn)
-
-
-async def start_chat(session: Session, prompt: str, files: list[dict] | None, send_fn):
-    """记录用户提问与附件，并启动后台 Agent 循环"""
-    session.add_user_message(prompt, files)
-    await _start_task(session, send_fn)
-
-
-async def continue_chat(session: Session, send_fn):
-    """移除末尾中断块，并继续后台 Agent 循环"""
-    session.pop_interrupt()
-    await _start_task(session, send_fn)
-
-
-async def run_agent_loop(session: Session, send_fn):
+async def run_agent_loop(
+    session: Session,
+    on_delta=None,
+    on_update=None,
+):
     raw_steps = get_harness_config().get("max_steps")
     max_steps = 5 if raw_steps in (None, "") else int(raw_steps)
 
@@ -109,18 +48,14 @@ async def run_agent_loop(session: Session, send_fn):
     pending_tool_calls: list[tuple[dict, dict]] = []
     pending_user_content: list[dict] = []
 
-    async def handle_delta(block_type: str, delta: str):
-        await send_fn({
-            "type": "stream_delta",
-            "session_id": session.id,
-            "block_type": block_type,
-            "delta": delta,
-        })
+    async def save_and_update():
+        session.save_messages()
+        if on_update:
+            await on_update()
 
     step = 0
     try:
         request_base, tool_map = build_request(session)
-        await _save_and_notify(session, send_fn)
 
         while True:
             step += 1
@@ -133,7 +68,7 @@ async def run_agent_loop(session: Session, send_fn):
             }
 
             try:
-                response_body = await fetch_llm(request_body, on_delta=handle_delta)
+                response_body = await fetch_llm(request_body, on_delta=on_delta)
 
                 # 拿到响应后第一时间落盘，防止后续解析字段报错导致丢失现场
                 session.save_http(request_body, response_body)
@@ -202,7 +137,7 @@ async def run_agent_loop(session: Session, send_fn):
             if "tool_calls" not in assistant_message:
                 break
 
-            await _save_and_notify(session, send_fn)
+            await save_and_update()
 
             while pending_tool_calls:
                 tool_call, func_args = pending_tool_calls[0]
@@ -211,7 +146,10 @@ async def run_agent_loop(session: Session, send_fn):
 
                 tool_func = tool_map[func_name]
                 try:
-                    tool_result = await asyncio.to_thread(tool_func, **func_args)
+                    if inspect.iscoroutinefunction(tool_func):
+                        tool_result = await tool_func(**func_args)
+                    else:
+                        tool_result = await asyncio.to_thread(tool_func, **func_args)
                 except Exception:
                     error_detail = traceback.format_exc()
                     tool_result = (
@@ -261,7 +199,7 @@ async def run_agent_loop(session: Session, send_fn):
                     pending_user_content.clear()
 
                 ui_assistant["blocks"].append(tool_block)
-                await _save_and_notify(session, send_fn)
+                await save_and_update()
 
             if max_steps > 0 and step >= max_steps:
                 # reason="max_steps": 本轮工具已执行完毕，但连续循环步数达到 max_steps 上限
@@ -301,4 +239,4 @@ async def run_agent_loop(session: Session, send_fn):
             "reason": "stopped",
         })
 
-    await _save_and_notify(session, send_fn)
+    await save_and_update()
