@@ -1,0 +1,50 @@
+[
+  {
+    "IUPAC": "hydrogen fluoride",
+    "aliases": ["HF"],
+    "H2O": 3.17,
+    "DMSO": 15
+  },
+  {
+    "IUPAC": "hydrogen chloride",
+    "aliases": ["HCl"],
+    "H2O": -8.0,
+    "DMSO": 1.8
+  },
+  {
+    "IUPAC": "hydrogen bromide",
+    "aliases": ["HBr"],
+    "H2O": -9.0,
+    "DMSO": 0.9
+  },
+  {
+    "IUPAC": "hydrogen iodide",
+    "aliases": ["HI"],
+    "H2O": null,
+    "DMSO": null
+  },
+  {
+    "IUPAC": "water",
+    "aliases": ["H2O", "HOH"],
+    "H2O": 14.0,
+    "DMSO": 31.2
+  },
+  {
+    "IUPAC": "methanol",
+    "aliases": ["MeOH", "CH3OH"],
+    "H2O": 15.5,
+    "DMSO": 27.9
+  },
+  {
+    "IUPAC": "ethanol",
+    "aliases": ["EtOH", "CH3CH2OH"],
+    "H2O": null,
+    "DMSO": null
+  },
+  {
+    "IUPAC": "4-methylbenzenesulfonic acid",
+    "aliases": ["TsOH", "p-toluenesulfonic acid"],
+    "H2O": null,
+    "DMSO": null
+  }
+]
