@@ -9,8 +9,7 @@ description: 查询与维护个人有机化学 Evans pKa 数据库（包含 H2O 
 
 ## 数据约定
 
-- 采用**修订版 Evans pKa 体系**（水 pKa = 14.0，H3O+ = 0.0）。
-- 所有记录统一按“酸（质子给体）”的视角记录。
+- 采用 Evans pKa 体系（水 pKa = 14.0，H3O+ = 0.0）。
 - 暂无数据的溶剂相记录为 `null`。
 
 ## 可用脚本
@@ -37,7 +36,7 @@ python3 scripts/add.py "hydrogen chloride" --aliases "HCl" --h2o -8.0 --dmso 1.8
 
 ### 3. 更新记录（`scripts/update.py`）
 
-**第一个位置参数必须是化合物的 IUPAC 名称**（忽略大小写）；若用户只提供别名，先调用 `scripts/get.py` 查出对应 IUPAC 名称后再更新：
+**第一个位置参数必须是化合物的 IUPAC 名称**（不能填别名）；若用户只提供别名，先调用 `scripts/get.py` 查出对应 IUPAC 名称后再更新：
 
 ```bash
 python3 scripts/update.py "hydrogen chloride" --h2o -8.0

@@ -1,50 +1,173 @@
 [
   {
     "IUPAC": "hydrogen fluoride",
-    "aliases": ["HF"],
+    "aliases": [
+      "HF"
+    ],
     "H2O": 3.17,
     "DMSO": 15
   },
   {
     "IUPAC": "hydrogen chloride",
-    "aliases": ["HCl"],
+    "aliases": [
+      "HCl"
+    ],
     "H2O": -8.0,
     "DMSO": 1.8
   },
   {
     "IUPAC": "hydrogen bromide",
-    "aliases": ["HBr"],
+    "aliases": [
+      "HBr"
+    ],
     "H2O": -9.0,
     "DMSO": 0.9
   },
   {
     "IUPAC": "hydrogen iodide",
-    "aliases": ["HI"],
-    "H2O": null,
+    "aliases": [
+      "HI"
+    ],
+    "H2O": -10.3,
     "DMSO": null
   },
   {
     "IUPAC": "water",
-    "aliases": ["H2O", "HOH"],
+    "aliases": [
+      "H2O",
+      "HOH"
+    ],
     "H2O": 14.0,
     "DMSO": 31.2
   },
   {
     "IUPAC": "methanol",
-    "aliases": ["MeOH", "CH3OH"],
+    "aliases": [
+      "MeOH",
+      "CH3OH"
+    ],
     "H2O": 15.5,
     "DMSO": 27.9
   },
   {
     "IUPAC": "ethanol",
-    "aliases": ["EtOH", "CH3CH2OH"],
+    "aliases": [
+      "EtOH",
+      "CH3CH2OH"
+    ],
     "H2O": null,
     "DMSO": null
   },
   {
     "IUPAC": "4-methylbenzenesulfonic acid",
-    "aliases": ["TsOH", "p-toluenesulfonic acid"],
+    "aliases": [
+      "TsOH",
+      "p-toluenesulfonic acid"
+    ],
     "H2O": null,
     "DMSO": null
+  },
+  {
+    "IUPAC": "ethyne",
+    "aliases": [
+      "acetylene",
+      "HCCH",
+      "C2H2"
+    ],
+    "H2O": 24.0,
+    "DMSO": null
+  },
+  {
+    "IUPAC": "dihydrogen",
+    "aliases": [
+      "H2",
+      "hydrogen"
+    ],
+    "H2O": 36.0,
+    "DMSO": null
+  },
+  {
+    "IUPAC": "ethane",
+    "aliases": [
+      "CH3CH3",
+      "C2H6"
+    ],
+    "H2O": 50.0,
+    "DMSO": null
+  },
+  {
+    "IUPAC": "methane",
+    "aliases": [
+      "CH4"
+    ],
+    "H2O": 48.0,
+    "DMSO": 56.0
+  },
+  {
+    "IUPAC": "sulfuric acid",
+    "aliases": [
+      "H2SO4"
+    ],
+    "H2O": -3.0,
+    "DMSO": null
+  },
+  {
+    "IUPAC": "hydrogen sulfate",
+    "aliases": [
+      "HSO4-",
+      "bisulfate",
+      "hydrogensulfate"
+    ],
+    "H2O": 1.99,
+    "DMSO": null
+  },
+  {
+    "IUPAC": "sulfurous acid",
+    "aliases": [
+      "H2SO3"
+    ],
+    "H2O": 1.9,
+    "DMSO": null
+  },
+  {
+    "IUPAC": "hydrogen sulfite",
+    "aliases": [
+      "HSO3-",
+      "bisulfite",
+      "hydrogensulfite"
+    ],
+    "H2O": 7.21,
+    "DMSO": null
+  },
+  {
+    "IUPAC": "azane",
+    "aliases": [
+      "ammonia",
+      "NH3"
+    ],
+    "H2O": 38.0,
+    "DMSO": 41.0
+  },
+  {
+    "IUPAC": "propan-2-ol",
+    "aliases": [
+      "isopropanol",
+      "isopropyl alcohol",
+      "i-PrOH",
+      "IPA"
+    ],
+    "H2O": 16.5,
+    "DMSO": 29.3
+  },
+  {
+    "IUPAC": "2-methylpropan-2-ol",
+    "aliases": [
+      "tert-butanol",
+      "tert-butyl alcohol",
+      "t-BuOH",
+      "TBA"
+    ],
+    "H2O": 17.0,
+    "DMSO": 29.4
   }
 ]
