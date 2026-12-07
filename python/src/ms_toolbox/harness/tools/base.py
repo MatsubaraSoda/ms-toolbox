@@ -8,7 +8,7 @@ def load_gitignore(gitignore_file: Path) -> pathspec.PathSpec:
     return pathspec.PathSpec.from_lines("gitwildmatch", lines)
 
 
-def load_upward_matchers(root: Path) -> dict[Path, pathspec.PathSpec]:
+def load_upward_gitignore(root: Path) -> dict[Path, pathspec.PathSpec]:
     """从 root 开始向上检查父目录，收集沿途的 .gitignore（遇到 .git 目录即停止）"""
     matchers = {}
 
@@ -23,11 +23,50 @@ def load_upward_matchers(root: Path) -> dict[Path, pathspec.PathSpec]:
     return matchers
 
 
-def is_ignored(target: Path, matchers: dict[Path, pathspec.PathSpec]) -> bool:
-    """判断目标路径是否被已知的 .gitignore 规则忽略"""
+def is_gitignored(target: Path, matchers: dict[Path, pathspec.PathSpec]) -> bool:
+    """判断目标路径是否命中 .gitignore 规则（用于隐藏 .gitignore 中的内容与 .git 目录）"""
     if target.name == ".git":
         return True
 
+    for folder, matcher in matchers.items():
+        if target.is_relative_to(folder):
+            rel_path = target.relative_to(folder).as_posix()
+            if target.is_dir():
+                rel_path += "/"
+            if matcher.match_file(rel_path):
+                return True
+    return False
+
+
+def load_gitattributes_vendored(gitattributes_file: Path) -> pathspec.PathSpec:
+    """读取单个 .gitattributes 文件中标记了 linguist-vendored 的路径规则"""
+    patterns = []
+    for line in gitattributes_file.read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if parts and not parts[0].startswith("#") and "linguist-vendored" in parts[1:]:
+            patterns.append(parts[0])
+    return pathspec.PathSpec.from_lines("gitwildmatch", patterns)
+
+
+def load_upward_vendored(root: Path) -> dict[Path, pathspec.PathSpec]:
+    """从 root 开始向上检查父目录，收集沿途的 .gitattributes（遇到 .git 目录即停止）"""
+    matchers = {}
+
+    for folder in [root, *root.parents]:
+        gitattributes_file = folder / ".gitattributes"
+        if gitattributes_file.is_file():
+            matchers[folder] = load_gitattributes_vendored(gitattributes_file)
+
+        if (folder / ".git").exists():
+            break
+
+    return matchers
+
+
+def is_gitattributes_vendored(
+    target: Path, matchers: dict[Path, pathspec.PathSpec]
+) -> bool:
+    """判断目标路径是否命中 .gitattributes 的 linguist-vendored 规则（用于隐藏 linguist-vendored 内部内容）"""
     for folder, matcher in matchers.items():
         if target.is_relative_to(folder):
             rel_path = target.relative_to(folder).as_posix()
@@ -67,19 +106,26 @@ def create_base_tools(workspace_dir: str) -> list:
         if not root.is_dir():
             return f"错误：'{rel_path}' 是文件而不是目录。"
 
-        matchers = load_upward_matchers(root)
+        ignore_matchers = load_upward_gitignore(root)
+        vendored_matchers = load_upward_vendored(root)
         lines = []
 
         def _walk(directory: Path, prefix: str = ""):
             sub_gitignore = directory / ".gitignore"
-            if directory not in matchers and sub_gitignore.is_file():
-                matchers[directory] = load_gitignore(sub_gitignore)
+            if directory not in ignore_matchers and sub_gitignore.is_file():
+                ignore_matchers[directory] = load_gitignore(sub_gitignore)
+
+            sub_gitattributes = directory / ".gitattributes"
+            if directory not in vendored_matchers and sub_gitattributes.is_file():
+                vendored_matchers[directory] = load_gitattributes_vendored(
+                    sub_gitattributes
+                )
 
             items = sorted(
                 [
                     item
                     for item in directory.iterdir()
-                    if not is_ignored(item, matchers)
+                    if not is_gitignored(item, ignore_matchers)
                 ]
             )
             total = len(items)
@@ -88,9 +134,11 @@ def create_base_tools(workspace_dir: str) -> list:
                 is_last = index == total - 1
                 connector = "└── " if is_last else "├── "
                 suffix = "/" if item.is_dir() else ""
-                lines.append(f"{prefix}{connector}{item.name}{suffix}")
+                vendored = is_gitattributes_vendored(item, vendored_matchers)
+                tag = " (linguist-vendored)" if vendored else ""
+                lines.append(f"{prefix}{connector}{item.name}{suffix}{tag}")
 
-                if item.is_dir():
+                if item.is_dir() and not vendored:
                     next_prefix = prefix + ("    " if is_last else "│   ")
                     _walk(item, next_prefix)
 
