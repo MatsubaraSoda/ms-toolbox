@@ -82,7 +82,7 @@
 | 回调钩子 | 触发时机 | Web UI 消费效果示例 |
 | --- | --- | --- |
 | `on_running_change()` | 任务登记入 `running_tasks` 首拍，以及任务结束移出 `finally` 时 | 实时刷新左侧边栏运行指示灯与输入框/配置栏禁用态 |
-| `on_update(session)` | 任务启动首帧（落盘用户提问后），以及每次 `save_messages()` 后 | 左侧边栏**立即浮现新创建的 Subagent 子会话**，并增量同步消息块与容器状态 |
+| `on_update(session)` | 任务启动首帧（落盘用户提问后），以及每次 `save_messages()` 后 | 左侧边栏**立即浮现新创建的 Subagent 子会话**，并增量同步消息块 |
 | `on_delta(session_id, block_type, delta)` | `fetch_llm` 流式吐出 `thought` 或 `text` 增量时 | 人类在左侧边栏点开任意运行中的主/子会话，即可实时观看流式打字输出 |
 
 ### 4.2 三端 `interrupt` 中断状态对称消费矩阵

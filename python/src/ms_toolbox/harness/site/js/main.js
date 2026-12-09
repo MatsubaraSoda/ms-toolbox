@@ -17,9 +17,8 @@ import {
 import {
   initRightSidebar,
   readConfig,
-  renderPresets,
+  renderAgents,
   setConfigRunning,
-  setContainerState,
   setupNewConfig,
   setupSavedConfig,
   setWorkspaceDir,
@@ -33,19 +32,12 @@ let resetOnInit = true;
 let currentSessionId = null;
 let sessionList = [];
 let runningSessions = [];
-let activeContainers = [];
 
 function syncRunningState() {
   const isRunning = currentSessionId !== null && runningSessions.includes(currentSessionId);
   setMessagesRunning(isRunning);
   setChatRunning(isRunning);
   setConfigRunning(isRunning);
-}
-
-function syncContainerState() {
-  const hasSession = currentSessionId !== null;
-  const isActive = hasSession && activeContainers.includes(currentSessionId);
-  setContainerState(hasSession, isActive);
 }
 
 function sendToBackend(data) {
@@ -111,21 +103,19 @@ initChatBox({
 });
 
 initRightSidebar({
-  onOpenPresets: () => sendToBackend({ type: 'open_presets' }),
+  onOpenAgents: () => sendToBackend({ type: 'open_agents' }),
   onPickDir: () => sendToBackend({ type: 'pick_dir' }),
   onSaveConfig: (config) => sendToBackend({
     type: 'update_config',
     session_id: currentSessionId,
     config,
   }),
-  onStartContainer: () => sendToBackend({ type: 'start_container', session_id: currentSessionId }),
-  onStopContainer: () => sendToBackend({ type: 'stop_container', session_id: currentSessionId }),
 });
 
-// 从外部编辑器修改 presets.yaml 切回浏览器窗口时，自动同步预设下拉框选项
+// 从外部编辑器修改 agents.yaml 切回浏览器窗口时，自动同步 Agent 下拉框选项
 window.addEventListener('focus', () => {
   if (ws && ws.readyState === WebSocket.OPEN) {
-    sendToBackend({ type: 'reload_presets' });
+    sendToBackend({ type: 'reload_agents' });
   }
 });
 
@@ -136,8 +126,7 @@ function receiveFromBackend(event) {
   if (msg.type === 'init_state') {
     sessionList = msg.sessions;
     runningSessions = msg.running_sessions;
-    activeContainers = msg.active_containers;
-    renderPresets(msg.presets);
+    renderAgents(msg.agents);
 
     if (resetOnInit) {
       resetOnInit = false;
@@ -151,10 +140,9 @@ function receiveFromBackend(event) {
 
     renderSessionList(sessionList, currentSessionId, runningSessions);
     syncRunningState();
-    syncContainerState();
 
-  } else if (msg.type === 'presets_updated') {
-    renderPresets(msg.presets);
+  } else if (msg.type === 'agents_updated') {
+    renderAgents(msg.agents);
 
   } else if (msg.type === 'session_loaded') {
     if (currentSessionId === null || currentSessionId !== msg.session_id) {
@@ -168,7 +156,6 @@ function receiveFromBackend(event) {
 
     renderSessionList(sessionList, currentSessionId, runningSessions);
     syncRunningState();
-    syncContainerState();
 
   } else if (msg.type === 'session_copied' || msg.type === 'session_renamed') {
     sessionList = msg.sessions;
@@ -183,7 +170,6 @@ function receiveFromBackend(event) {
       clearMessages();
       resetInput();
       syncRunningState();
-      syncContainerState();
     }
 
     renderSessionList(sessionList, currentSessionId, runningSessions);
@@ -205,9 +191,7 @@ function receiveFromBackend(event) {
 
   } else if (msg.type === 'messages') {
     sessionList = msg.sessions;
-    activeContainers = msg.active_containers;
     renderSessionList(sessionList, currentSessionId, runningSessions);
-    syncContainerState();
 
     // 防串台：只有当收到的是“当前正在看的对话”时，才增量同步中间消息区
     if (msg.session_id === currentSessionId) {
@@ -223,10 +207,6 @@ function receiveFromBackend(event) {
     runningSessions = msg.running_sessions;
     renderSessionList(sessionList, currentSessionId, runningSessions);
     syncRunningState();
-
-  } else if (msg.type === 'container_state') {
-    activeContainers = msg.active_containers;
-    syncContainerState();
 
   } else if (msg.type === 'dir_picked') {
     setWorkspaceDir(msg.path);

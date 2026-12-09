@@ -16,14 +16,13 @@ from websockets.http11 import Response
 from ms_toolbox.harness import kernel
 from ms_toolbox.harness.config import (
     SESSIONS_DIR,
-    get_presets,
+    get_agents,
+    open_agents,
     open_config,
-    open_presets,
 )
 from ms_toolbox.harness.session import Session, list_sessions
 from ms_toolbox.harness.tools.run_command import (
     active_containers,
-    start_container,
     stop_all_containers,
     stop_container,
 )
@@ -110,7 +109,6 @@ async def _on_update(session: Session):
         "session_id": session.id,
         "data": session.ui_messages,
         "sessions": list_sessions(),
-        "active_containers": list(active_containers),
     })
 
 
@@ -140,21 +138,14 @@ async def ws_handler(websocket):
     async def send_init_state():
         await send_fn({
             "type": "init_state",
-            "presets": get_presets(),
+            "agents": get_agents(),
             "sessions": list_sessions(),
             "running_sessions": kernel.get_running_sessions(),
-            "active_containers": list(active_containers),
-        })
-
-    async def send_container_state():
-        await broadcast_to_frontend({
-            "type": "container_state",
-            "active_containers": list(active_containers),
         })
 
     webui_clients.add(websocket)
     try:
-        # 连接建立后，发送预设列表、历史对话列表、运行中对话列表、已启动容器列表
+        # 连接建立后，发送 Agent 预设列表、历史对话列表、运行中对话列表
         await send_init_state()
 
         async for data in receive_from_frontend(websocket):
@@ -201,7 +192,6 @@ async def ws_handler(websocket):
 
                 if session_id in active_containers:
                     await asyncio.to_thread(stop_container, session_id)
-                    await send_container_state()
 
                 Session.delete(session_id)
                 await send_fn({
@@ -227,14 +217,11 @@ async def ws_handler(websocket):
                 cfg["workspace_dir"] = workspace_dir
                 session = Session.load(session_id)
                 old_workspace = session.meta["workspace_dir"]
-                old_image = session.meta.get("docker_image", "")
                 session.update_config(cfg)
 
                 workspace_changed = Path(old_workspace).resolve() != Path(workspace_dir).resolve()
-                image_changed = old_image.strip() != session.meta.get("docker_image", "").strip()
-                if (workspace_changed or image_changed) and session_id in active_containers:
+                if workspace_changed and session_id in active_containers:
                     await asyncio.to_thread(stop_container, session_id)
-                    await send_container_state()
 
                 await send_fn({
                     "type": "config_updated",
@@ -311,32 +298,14 @@ async def ws_handler(websocket):
             elif msg_type == "open_settings":
                 open_config()
 
-            elif msg_type == "open_presets":
-                open_presets()
+            elif msg_type == "open_agents":
+                open_agents()
 
-            elif msg_type == "reload_presets":
+            elif msg_type == "reload_agents":
                 await send_fn({
-                    "type": "presets_updated",
-                    "presets": get_presets(),
+                    "type": "agents_updated",
+                    "agents": get_agents(),
                 })
-
-            elif msg_type == "start_container":
-                session_id = data["session_id"]
-                session = Session.load(session_id)
-                err = await asyncio.to_thread(
-                    start_container,
-                    session.id,
-                    session.meta["workspace_dir"],
-                    session.meta.get("docker_image", ""),
-                )
-                if err:
-                    print(f"[Docker] {err}")
-                await send_container_state()
-
-            elif msg_type == "stop_container":
-                session_id = data["session_id"]
-                await asyncio.to_thread(stop_container, session_id)
-                await send_container_state()
 
     except ConnectionClosed:
         print("客户端已断开连接")

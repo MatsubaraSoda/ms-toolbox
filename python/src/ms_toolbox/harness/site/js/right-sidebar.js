@@ -4,40 +4,60 @@ const configActions = rightSidebar.querySelector('.config-actions');
 const editBtn = configActions.querySelector('.edit-btn');
 const saveBtn = configActions.querySelector('.save-btn');
 const cancelBtn = configActions.querySelector('.cancel-btn');
-const presetSelect = rightSidebar.querySelector('.preset-select');
-const applyPresetBtn = rightSidebar.querySelector('.apply-preset-btn');
-const openPresetsBtn = rightSidebar.querySelector('.open-presets-btn');
-const dockerImageInput = rightSidebar.querySelector('[name="docker_image"]');
-const startContainerBtn = rightSidebar.querySelector('.start-container-btn');
-const stopContainerBtn = rightSidebar.querySelector('.stop-container-btn');
+const agentSelect = rightSidebar.querySelector('.agent-select');
+const applyAgentBtn = rightSidebar.querySelector('.apply-agent-btn');
+const openAgentsBtn = rightSidebar.querySelector('.open-agents-btn');
 const configForm = rightSidebar.querySelector('.config-form');
 const workspaceInput = configForm.querySelector('[name="workspace_dir"]');
 const workspaceError = configForm.querySelector('.field-error');
 const pickDirBtn = configForm.querySelector('.pick-dir-btn');
 
-const CONFIG_KEYS = ['docker_image', 'workspace_dir', 'model', 'provider', 'system_prompt'];
+const CONFIG_KEYS = ['workspace_dir', 'model', 'provider', 'system_prompt'];
 
-let presets = [];
+let agents = [];
 let hasSession = false;
 let isEditing = false;
 let isRunning = false;
 let savedConfig = null;
 
-function fillConfig(cfg) {
+function clearConfig() {
   for (const key of CONFIG_KEYS) {
-    rightSidebar.querySelector(`[name="${key}"]`).value = cfg[key] ?? '';
+    configForm.querySelector(`[name="${key}"]`).value = '';
   }
   for (const box of configForm.querySelectorAll('input[name="tools"]')) {
-    box.checked = cfg.tools.includes(box.value);
+    box.checked = false;
+  }
+}
+
+function fillConfig(cfg) {
+  for (const key of CONFIG_KEYS) {
+    configForm.querySelector(`[name="${key}"]`).value = cfg[key] ?? '';
+  }
+  const tools = cfg.tools ?? [];
+  for (const box of configForm.querySelectorAll('input[name="tools"]')) {
+    box.checked = tools.includes(box.value);
+  }
+}
+
+function applyAgent(agent) {
+  for (const key of CONFIG_KEYS) {
+    if (key in agent) {
+      configForm.querySelector(`[name="${key}"]`).value = agent[key];
+    }
+  }
+  if ('tools' in agent) {
+    for (const box of configForm.querySelectorAll('input[name="tools"]')) {
+      box.checked = agent.tools.includes(box.value);
+    }
   }
 }
 
 function syncConfigUI() {
   const formDisabled = (hasSession && !isEditing) || isRunning;
+  const noAgents = agents.length === 0;
   configForm.disabled = formDisabled;
-  presetSelect.disabled = formDisabled;
-  applyPresetBtn.disabled = formDisabled;
-  dockerImageInput.disabled = formDisabled;
+  agentSelect.disabled = formDisabled || noAgents;
+  applyAgentBtn.disabled = formDisabled || noAgents;
 
   configActions.hidden = !hasSession;
   editBtn.hidden = isEditing;
@@ -48,26 +68,24 @@ function syncConfigUI() {
 }
 
 export function initRightSidebar({
-  onOpenPresets,
+  onOpenAgents,
   onPickDir,
   onSaveConfig,
-  onStartContainer,
-  onStopContainer,
 }) {
   toggleBtn.addEventListener('click', () => {
     const isCollapsed = rightSidebar.classList.toggle('collapsed');
     toggleBtn.textContent = isCollapsed ? '«' : '»';
   });
 
-  applyPresetBtn.addEventListener('click', () => {
-    const preset = presets.find((p) => p.name === presetSelect.value);
-    if (preset) {
+  applyAgentBtn.addEventListener('click', () => {
+    const agent = agents.find((a) => a.name === agentSelect.value);
+    if (agent) {
       setWorkspaceError('');
-      fillConfig(preset);
+      applyAgent(agent);
     }
   });
 
-  openPresetsBtn.addEventListener('click', onOpenPresets);
+  openAgentsBtn.addEventListener('click', onOpenAgents);
 
   editBtn.addEventListener('click', () => {
     isEditing = true;
@@ -90,46 +108,38 @@ export function initRightSidebar({
   workspaceInput.addEventListener('input', () => {
     workspaceError.textContent = '';
   });
-
-  startContainerBtn.addEventListener('click', () => {
-    startContainerBtn.disabled = true;
-    stopContainerBtn.disabled = true;
-    onStartContainer();
-  });
-
-  stopContainerBtn.addEventListener('click', () => {
-    startContainerBtn.disabled = true;
-    stopContainerBtn.disabled = true;
-    onStopContainer();
-  });
 }
 
-export function renderPresets(newPresets) {
-  const prev = presetSelect.value;
-  presets = newPresets;
-  presetSelect.innerHTML = '';
+export function renderAgents(newAgents) {
+  const prev = agentSelect.value;
+  agents = newAgents;
+  agentSelect.innerHTML = '';
 
-  for (const p of presets) {
+  for (const a of agents) {
     const option = document.createElement('option');
-    option.value = p.name;
-    option.textContent = p.name;
-    presetSelect.appendChild(option);
+    option.value = a.name;
+    option.textContent = a.name;
+    agentSelect.appendChild(option);
   }
 
-  if (presets.some((p) => p.name === prev)) {
-    presetSelect.value = prev;
-  } else {
-    presetSelect.value = 'default';
+  if (agents.some((a) => a.name === prev)) {
+    agentSelect.value = prev;
+  } else if (agents.length > 0) {
+    agentSelect.value = agents[0].name;
   }
+  syncConfigUI();
 }
 
 export function setupNewConfig() {
   hasSession = false;
   isEditing = false;
   savedConfig = null;
-  presetSelect.value = 'default';
   setWorkspaceError('');
-  fillConfig(presets[0]);
+  clearConfig();
+  if (agents.length > 0) {
+    agentSelect.value = agents[0].name;
+    applyAgent(agents[0]);
+  }
   syncConfigUI();
 }
 
@@ -155,21 +165,11 @@ export function setConfigRunning(running) {
 export function readConfig() {
   const cfg = {};
   for (const key of CONFIG_KEYS) {
-    cfg[key] = rightSidebar.querySelector(`[name="${key}"]`).value;
+    cfg[key] = configForm.querySelector(`[name="${key}"]`).value;
   }
   const checkedBoxes = configForm.querySelectorAll('input[name="tools"]:checked');
   cfg.tools = Array.from(checkedBoxes, (box) => box.value);
   return cfg;
-}
-
-export function setContainerState(hasActiveSession, isActive) {
-  if (!hasActiveSession) {
-    startContainerBtn.disabled = true;
-    stopContainerBtn.disabled = true;
-  } else {
-    startContainerBtn.disabled = isActive;
-    stopContainerBtn.disabled = !isActive;
-  }
 }
 
 export function setWorkspaceDir(path) {

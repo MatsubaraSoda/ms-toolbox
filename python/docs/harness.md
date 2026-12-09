@@ -18,8 +18,9 @@ msh --port 8080
 
 首次运行时，程序会在用户配置目录的 `harness/` 子目录（Windows 下为 `%LOCALAPPDATA%\ms-toolbox\harness\`）自动生成配置文件与会话目录：
 
-- **`config.yaml`**：全局服务配置与 `default` 默认对话预设（可点击网页左侧边栏底部的 `⚙ 设置` 按钮打开）。
-- **`presets.yaml`**：自定义多套常用对话预设（可点击右侧边栏预设栏的 `⚙` 按钮打开，切回浏览器窗口自动刷新下拉选项）。
+- **`config.yaml`**：全局服务与环境配置（可点击网页左侧边栏底部的 `⚙ 设置` 按钮打开）。
+- **`agents.yaml`**：自定义多套 Agent 预设与局部覆盖配置块（可点击右侧边栏 `agent` 栏的 `⚙` 按钮打开，切回浏览器窗口自动刷新下拉选项；新建对话时自动填入列表第 1 项）。
+- **`subagents.yaml`**：自定义 `subagent` 工具可用的模型挡位映射（`msh` 启动时读取一次并固定工具描述，修改后重启 `msh` 生效）。
 - **`sessions/`**：所有历史对话的持久化数据目录。
 
 `harness/config.yaml` 配置项如下：
@@ -28,40 +29,49 @@ msh --port 8080
 port: 8000                                # 默认监听端口（可通过命令行 --port 覆盖）
 max_steps: 5                              # 单次最大循环步数（留空默认 5，设为 0 则无限循环）
 stream: true                              # 是否启用流式输出（启动时读取一次，留空默认 true；设为 false 则等待完整响应后一次性渲染）
-docker_image: nikolaik/python-nodejs:python3.12-nodejs26  # 默认 Docker 沙箱容器镜像
-workspace_dir: D:/path/to/your/project    # 默认工作区目录（可在新建或编辑会话时通过网页修改或弹窗选择）
+docker_image: nikolaik/python-nodejs:python3.12-nodejs26  # Docker 沙箱容器镜像
 api_key: sk-or-v1-xxx                     # API Key
 url: https://openrouter.ai/api/v1/chat/completions
-model: google/gemini-4-carbon             # 默认模型名称
-provider: google-ai-studio/flex           # 锁定单一上游渠道以保证 KV 缓存命中（非空时固定写入单元素 order 且 allow_fallbacks: false）
-tools:                                    # 新建会话默认勾选的工具组（可选 base / run_command / web / image / subagent）
-  - base
 web_provider: tavily                      # 联网工具提供商（目前支持 tavily）
 web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web 时需填写）
-system_prompt: '你是一位助手...'           # 新建会话的默认 System Prompt
 ```
 
-`harness/presets.yaml` 支持配置多套预设（`name` 必填，未填写的字段自动继承 `config.yaml` 的默认值，显式留空则置空）：
+`harness/agents.yaml` 支持配置完整默认 Agent（放在第 1 项作为新建对话初始值）与局部参数覆盖积木（点击 `↓` 导入时仅覆盖条目中声明的键，显式留空则置空，未声明的键保持当前表单不变）：
 
 ```yaml
 - name: 编程老师
-  tools:
+  workspace_dir: D:/path/to/your/project  # 工作区目录（可在网页修改或弹窗选择）
+  model: google/gemini-4-carbon           # 模型名称
+  provider: google-ai-studio/flex         # 锁定单一上游渠道以保证 KV 缓存命中（非空时固定写入单元素 order 且 allow_fallbacks: false）
+  tools:                                  # 勾选的工具组（可选 base / run_command / web / image / subagent）
     - base
   system_prompt: '你是一位教授基础编程知识的老师...'
 
-- name: 纯文本问答
-  tools:
-  system_prompt: ''
+- name: 【模型】deepseek-v4.1-flash-1017
+  model: deepseek/deepseek-v4.1-flash-1017
+  provider: deepinfra/fp8/flex
+```
+
+`harness/subagents.yaml` 采用一致的列表格式配置子会话模型挡位（`name` 与 `model` 必填，`provider` 可选）：
+
+```yaml
+- name: low
+  model: deepseek/deepseek-v4.1-flash-1017
+  provider: deepinfra/fp8/flex
+
+- name: high
+  model: google/gemini-4-hydrogen
+  provider: google-ai-studio/flex
 ```
 
 ## 主要特性
 
-- **多会话并发与同构 Subagent 委派**：所有会话均由内核全局活跃进程表统一托管，支持多套对话预设（`presets.yaml`）与会话复制、重命名、删除；主 Agent 可调用 `subagent` 工具创建或唤醒独立会话执行调查与验证（仅将最终结论带回主对话），派生的子会话实时浮现在左侧边栏，支持随时点开围观流式推理或人工无缝接管。
+- **多会话并发与同构 Subagent 委派**：所有会话均由内核全局活跃进程表统一托管，支持模块化 Agent 预设（`agents.yaml`）、自定义子会话模型挡位（`subagents.yaml`）与会话复制、重命名、删除；主 Agent 可调用 `subagent` 工具创建或唤醒独立会话执行调查与验证（仅将最终结论带回主对话），派生的子会话实时浮现在左侧边栏，支持随时点开围观流式推理或人工无缝接管。
 - **流式输出与富文本渲染**：支持模型思考链（`reasoning`）与正文的 SSE 实时流式输出（可通过 `stream` 配置切换），内置本地 `markdown-it` 与 `MathJax 4`，支持折叠查看思考过程与分类工具调用详情，支持离线渲染 LaTeX 数学公式。
 - **多模态图片交互（输入 / 生图 / 看图）**：支持选择本地图片或直接从剪贴板粘贴截图发送（自动压缩编码并落盘至当前会话 `assets/` 目录回显），同时内置生图预览与按需读取图片供模型查看的多模态工具链。
 - **三件套存档与完整留痕**：所有会话平铺保存在 `harness/sessions/{时间戳}_{uuid}/` 下，分离维护配置元数据 `meta.json`、前端展示轨 `ui_messages.json` 与模型协议轨 `api_messages.json`，并按五位序号落盘每次原始请求与响应流水 `http_logs/00001.json` 及异常堆栈 `error.txt`。
 - **对话控制（停止 / 继续 / 回溯）**：运行期间点击 `⏹` 随时中断（支持父会话取消信号沿 Subagent 调用链自动穿透关停，也支持单独停止某个子会话），遇到手动停止、达到最大步数（`max_steps`）或请求报错时支持一键继续/重试；每轮 `user` 消息通过 `rewind_to` 锚点精确关联双轨历史，支持点击 `↩` 一键回溯截断并将原文本回填输入框。
-- **工作区与容器沙箱**：文件操作工具严格限制在当前会话的 `workspace_dir` 内，自动拦截越界路径访问并返回相对路径提示；命令行工具运行在按会话隔离的自定义 Docker 容器（`msh-{session_id}`）中，支持前端手动启停并在服务退出时自动清理。
+- **工作区与容器沙箱**：文件操作工具严格限制在当前会话的 `workspace_dir` 内，自动拦截越界路径访问并返回相对路径提示；命令行工具运行在按会话隔离的 `--rm` Docker 容器（`msh-{session_id}`）中，执行命令前按需检查容器存活状态并自动自愈重拉，在会话删除、工作区变更或服务退出时自动清理。
 
 ## 内置工具
 
@@ -86,8 +96,8 @@ system_prompt: '你是一位助手...'           # 新建会话的默认 System 
 
 模块位于 [`src/ms_toolbox/harness/`](../src/ms_toolbox/harness/)，按“存储层 ➔ 内核层 ➔ 外壳与工具层”清晰解耦：
 
-- **`config.py`（配置与预设加载）**
-  管理 `harness/` 子目录下的 `config.yaml`、`presets.yaml` 与 `sessions/`，将全局默认配置与自定义预设合并为统一的预设列表供前端导入。
+- **`config.py`（配置、Agent 预设与 Subagent 挡位加载）**
+  管理 `harness/` 子目录下的 `config.yaml`、`agents.yaml`、`subagents.yaml` 与 `sessions/`。
 - **`main.py`（极简命令行入口）**
   解析 `--port` 命令行参数并按需启动 `webui.start_webui(port)`。
 - **`kernel.py`（核心 Agent 循环与全局调度中枢）**

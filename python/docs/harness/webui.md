@@ -13,7 +13,7 @@
 后端不私有维护会话运行状态，而是统一调用 `kernel.is_running` / `kernel.start` / `kernel.stop`，并在模块加载时通过 `kernel.add_listener()` 挂载三个广播回调，使人类对话与 `subagent` 派生的子会话在网页端拥有 100% 一致的实时体验：
 
 - `on_running_change` ➔ 向所有在线连接广播 `running_state`；
-- `on_update(session)` ➔ 向所有在线连接广播 `messages`（同步最新会话列表、消息块与容器状态）；
+- `on_update(session)` ➔ 向所有在线连接广播 `messages`（同步最新会话列表与消息块）；
 - `on_delta(session_id, block_type, delta)` ➔ 向所有在线连接广播 `stream_delta`。
 
 ### 1.2 零构建前端四大区域 1:1 映射（`site/`）
@@ -65,18 +65,16 @@
 | `load_session` | 点击左侧历史会话，或断线重连恢复当前会话 | `session_id` | `session_loaded` |
 | `copy_session` | 点击左侧会话菜单中的「复制」 | `session_id` | `session_copied` |
 | `rename_session` | 点击左侧会话菜单中的「重命名」并确认新标题 | `session_id`, `title` | `session_renamed` |
-| `delete_session` | 点击左侧会话菜单中的「删除」并确认 | `session_id` | `session_deleted`（若已启动容器则额外广播 `container_state`） |
+| `delete_session` | 点击左侧会话菜单中的「删除」并确认 | `session_id` | `session_deleted` |
 | `rewind_session` | 点击用户消息旁的 `↩` 撤销此条及之后的对话 | `session_id`, `ui_index` | `session_rewound` |
 | `submit_chat` | 在输入框发送消息（含文本或图片附件） | `session_id`, `content`, `files`, `config`（仅新会话首条携带） | 新会话首条先回 `session_loaded`（目录无效回 `workspace_error`），随后经内核广播 `running_state`、`messages`、`stream_delta` |
 | `stop_chat` | 运行中点击 `⏹` 停止按钮 | `session_id` | 调用 `kernel.stop()`，触发 `messages` 与 `running_state` |
 | `continue_chat` | 点击中断提示框的「继续执行 / 点击重试」 | `session_id` | 弹出末尾中断块并调用 `kernel.start()`，触发 `running_state`、`messages`、`stream_delta` |
-| `update_config` | 右侧边栏编辑当前会话配置后点击保存 | `session_id`, `config` | `config_updated`（目录不存在回 `workspace_error`；工作区或镜像变更且容器活跃时额外广播 `container_state`） |
+| `update_config` | 右侧边栏编辑当前会话配置后点击保存 | `session_id`, `config` | `config_updated`（目录不存在回 `workspace_error`） |
 | `pick_dir` | 右侧边栏点击 `...` 选择工作区文件夹 | 无 | 选中目录后回 `dir_picked` |
 | `open_settings` | 点击左侧底部 `⚙ 设置` 打开 `config.yaml` | 无 | 无（直接调用系统默认编辑器） |
-| `open_presets` | 点击右侧预设栏 `⚙` 打开 `presets.yaml` | 无 | 无（直接调用系统默认编辑器） |
-| `reload_presets` | 浏览器窗口重新获得焦点（`focus` 事件） | 无 | `presets_updated` |
-| `start_container` | 右侧边栏手动点击 `start_container` | `session_id` | `container_state` |
-| `stop_container` | 右侧边栏手动点击 `stop_container` | `session_id` | `container_state` |
+| `open_agents` | 点击右侧 `agent` 栏 `⚙` 打开 `agents.yaml` | 无 | 无（直接调用系统默认编辑器） |
+| `reload_agents` | 浏览器窗口重新获得焦点（`focus` 事件） | 无 | `agents_updated` |
 
 #### 后端 ➔ 前端：完成回执（单发）
 
@@ -89,17 +87,16 @@
 | `session_rewound` | `rewind_session` 截断双轨历史并落盘后 | `session_id`, `messages`, `content`（回填输入框的原文本）, `sessions` |
 | `config_updated` | `update_config` 校验通过并保存配置后 | `session_id`, `meta` |
 | `dir_picked` | `pick_dir` 系统文件夹选择框返回有效路径后 | `path` |
-| `presets_updated` | `reload_presets` 重新读取预设列表后 | `presets` |
+| `agents_updated` | `reload_agents` 重新读取 Agent 预设列表后 | `agents` |
 
 #### 后端 ➔ 前端：状态同步
 
 | `type` | 发送方式 | 发送时机 | 附带字段（除 `type` 外） |
 | --- | --- | --- | --- |
-| `init_state` | 单发 | WebSocket 连接刚建立时，或收到 `init_session` 时 | `presets`, `sessions`, `running_sessions`, `active_containers` |
-| `messages` | 广播 | 内核触发 `on_update`（会话首帧进入循环及每次 `save_messages()` 后） | `session_id`, `data`（UI 消息数组）, `sessions`, `active_containers` |
+| `init_state` | 单发 | WebSocket 连接刚建立时，或收到 `init_session` 时 | `agents`, `sessions`, `running_sessions` |
+| `messages` | 广播 | 内核触发 `on_update`（会话首帧进入循环及每次 `save_messages()` 后） | `session_id`, `data`（UI 消息数组）, `sessions` |
 | `stream_delta` | 广播 | 内核触发 `on_delta`（流式输出思考或正文增量时） | `session_id`, `block_type`（`"thought"` \| `"text"`）, `delta` |
 | `running_state` | 广播 | 内核触发 `on_running_change`（任务加入或退出 `running_tasks` 时） | `running_sessions` |
-| `container_state` | 广播 | 容器手动启停，或修改工作区目录 / `docker_image` 停止旧容器时 | `active_containers` |
 | `workspace_error` | 单发 | 新会话首条 `submit_chat` 或 `update_config` 校验工作区目录不存在时 | `message` |
 
 ---
@@ -113,7 +110,7 @@
 
 ### 3.2 Coordinator 总控单向数据流（`main.js`）
 
-- **模块边界禁令**：仅 `main.js` 持有 WebSocket 实例（`ws`）与核心共享状态（`currentSessionId`、`sessionList`、`runningSessions`、`activeContainers`）。4 个视图模块仅操作自身顶层容器内的 DOM，**严禁直接调用 WebSocket，也严禁视图模块之间相互 `import`**。
+- **模块边界禁令**：仅 `main.js` 持有 WebSocket 实例（`ws`）与核心共享状态（`currentSessionId`、`sessionList`、`runningSessions`）。4 个视图模块仅操作自身顶层容器内的 DOM，**严禁直接调用 WebSocket，也严禁视图模块之间相互 `import`**。
 - **事件向上，数据向下**：各视图模块通过唯一的 `initXxx({ onAction... })` 将用户交互向上汇报给 `main.js`；`main.js` 收到后端消息后经防串台校验（`msg.session_id === currentSessionId`），单向调用子视图的 `renderXxx` / `updateXxx` / `setXxx` 更新界面。
 
 ---

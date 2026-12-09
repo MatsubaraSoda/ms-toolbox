@@ -13,7 +13,7 @@ Harness 不要求工具继承任何基类，同时支持**同步函数**与**异
 
 ### 1.1 上下文闭包注入
 
-大模型无需感知的会话级环境参数（如 `session_id`、`workspace_dir`、`docker_image`、`assets_dir`），统一通过外层工厂函数（如 `create_base_tools(workspace_dir)`）以闭包形式绑定，**不出现在工具函数的形参列表中**，确保最终暴露给模型的参数列表最小化。
+大模型无需感知的会话级环境参数（如 `session_id`、`workspace_dir`、`assets_dir`），统一通过外层工厂函数（如 `create_base_tools(workspace_dir)`）以闭包形式绑定，**不出现在工具函数的形参列表中**，确保最终暴露给模型的参数列表最小化。
 
 ### 1.2 Google 风格 Docstring 契约
 
@@ -79,14 +79,14 @@ def run_command(command: str, timeout: int = 30, background: bool = False) -> st
 | --- | --- | --- |
 | `tools/web.py` | `search(...)` / `fetch(...)` | 搜索返回 `[{"title": str, "url": str, "snippet": str}, ...]`；抓取返回 Markdown 正文 `str` |
 | `tools/image.py` | `model_map` + `generate(...)` | 屏蔽生图接口细节，返回 `[{"bytes": bytes, "media_type": str}, ...]` 或 `"错误：..."` |
-| `tools/subagent.py` | `MODEL_MAP` | 新建子会话时将挡位（如 `"auto"`）映射为具体的 OpenRouter `model` 与锁定 `provider` |
+| `tools/subagent.py` | `SUBAGENT_MAP` | 启动时读取 `subagents.yaml` 并固定工具描述，新建子会话时将显式指定的挡位映射为具体的 OpenRouter `model` 与锁定 `provider` |
 
 ### 3.3 `subagent` 工具交互与类 HTTP 报文契约
 
 `subagent` 工具赋予 Agent 像人类操作 Web UI 一样创建、配置和驱动独立会话的能力：
 
-1. **动态工具组清单（单一数据源）**：`tools/__init__.py` 中的 `format_tool_groups_doc()` 遍历 `TOOL_GROUPS` 动态提取所有工具函数的名称与首句简述，自动拼入 `subagent.__doc__`，支持主 Agent 在“纯指挥官模式”（自身仅勾选 `subagent`）下按需为子会话分配 `tools`。
-2. **环境自动同步与三分支路由**：自动将调用方当前的 `workspace_dir` 与 `docker_image` 同步写入目标会话（若唤醒旧会话时发生环境变更且存在活跃容器，先停止旧容器以防挂载过期目录），并根据 `(session_id, prompt)` 组合路由为**新建会话**、**多轮追问**或**空 `prompt` 中断续跑**。
+1. **动态工具组清单（单一数据源）**：`tools/__init__.py` 中的 `format_tool_groups_doc()` 遍历 `TOOL_GROUPS` 动态提取所有工具函数的名称与首句简述，自动拼入 `subagent.__doc__`（`model` 可选挡位则在启动时由 `subagents.yaml` 一次性固定，仅暴露挡位名以保护运行期 KV 缓存），支持主 Agent 在“纯指挥官模式”（自身仅勾选 `subagent`）下按需为子会话分配 `tools`。
+2. **环境自动同步与三分支路由**：自动将调用方当前的 `workspace_dir` 同步写入目标会话（若唤醒旧会话时发生工作区变更且存在活跃容器，先停止旧容器以防挂载过期目录），并根据 `(session_id, prompt)` 组合路由为**新建会话**（强制要求显式指定 `model` 挡位）、**多轮追问**或**空 `prompt` 中断续跑**。
 3. **类 HTTP 报文纯文本回传**：返回格式固定为 **`session_id: <id>\nstatus: <completed|max_steps|error|stopped>\n\n<body>`**。正常完成（`completed`）时仅提纯最后一轮最后一个 `text` 正文块带回主对话，隔离中间探索噪音。
 
 ---

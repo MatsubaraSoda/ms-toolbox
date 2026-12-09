@@ -79,7 +79,6 @@ def build_request(session: Session) -> tuple[dict, dict]:
         container_id=session.id,
         assets_dir=session.assets_dir,
         workspace_dir=meta["workspace_dir"],
-        docker_image=meta.get("docker_image", ""),
     )
     if tools:
         body["tools"] = tools

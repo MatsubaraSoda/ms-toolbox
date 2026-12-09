@@ -13,7 +13,7 @@
     border-bottom: 1px solid #eee;
   }
 
-  .preset-select {
+  .agent-select {
     flex: 1;
     min-width: 0;
     border: none;
@@ -27,7 +27,7 @@
     box-sizing: border-box;
   }
 
-  .preset-select:disabled {
+  .agent-select:disabled {
     opacity: 0.5;
   }
 

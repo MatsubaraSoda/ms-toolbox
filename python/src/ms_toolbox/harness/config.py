@@ -5,7 +5,8 @@ from ms_toolbox.config import CONFIG_DIR, sync_defaults, yaml
 # Harness 专属配置与会话数据目录：%LOCALAPPDATA%/ms-toolbox/harness/
 HARNESS_DIR = CONFIG_DIR / "harness"
 HARNESS_CONFIG_YAML = HARNESS_DIR / "config.yaml"
-PRESETS_YAML = HARNESS_DIR / "presets.yaml"
+AGENTS_YAML = HARNESS_DIR / "agents.yaml"
+SUBAGENTS_YAML = HARNESS_DIR / "subagents.yaml"
 SESSIONS_DIR = HARNESS_DIR / "sessions"
 SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -14,19 +15,13 @@ port: 8000
 max_steps: 5
 stream: true
 docker_image:
-workspace_dir:
 api_key: sk-xx
 url: https://openrouter.ai/api/v1/chat/completions
-model:
-provider:
-tools:
-  - base
 web_provider: tavily
 web_api_key:
-system_prompt:
 """
 
-TEXT_KEYS = ["docker_image", "workspace_dir", "model", "provider", "system_prompt"]
+TEXT_KEYS = ["workspace_dir", "model", "provider", "system_prompt"]
 
 
 def get_harness_config() -> dict:
@@ -48,37 +43,53 @@ def get_harness_config() -> dict:
     return cfg
 
 
-def _format_preset(name: str, data: dict) -> dict:
-    """将预设字典标准化（None 转为空字符串或空列表）"""
-    preset = {"name": str(name)}
-    for key in TEXT_KEYS:
-        preset[key] = "" if data[key] is None else str(data[key])
-    preset["tools"] = list(data["tools"] or [])
-    return preset
-
-
-def get_presets() -> list[dict]:
-    """读取 default 与 presets.yaml 组装完整预设列表（缺位继承 default，留空转为 "" 或 []）"""
-    default_preset = _format_preset("default", get_harness_config())
-    presets = [default_preset]
-
-    if not PRESETS_YAML.exists():
+def get_agents() -> list[dict]:
+    """读取 harness/agents.yaml，仅保留各条目实际声明的字段以支持前端局部覆盖"""
+    if not AGENTS_YAML.exists():
         HARNESS_DIR.mkdir(parents=True, exist_ok=True)
-        PRESETS_YAML.write_text("", encoding="utf-8")
-        return presets
+        AGENTS_YAML.write_text("", encoding="utf-8")
+        return []
 
-    with PRESETS_YAML.open("r", encoding="utf-8") as f:
+    with AGENTS_YAML.open("r", encoding="utf-8") as f:
         items = yaml.load(f) or []
 
+    agents = []
     for item in items:
         if not item or not item.get("name"):
             continue
 
-        merged = default_preset.copy()
-        merged.update(item)
-        presets.append(_format_preset(item["name"], merged))
+        agent = {"name": str(item["name"])}
+        for key in TEXT_KEYS:
+            if key in item:
+                agent[key] = "" if item[key] is None else str(item[key])
+        if "tools" in item:
+            agent["tools"] = list(item["tools"] or [])
+        agents.append(agent)
 
-    return presets
+    return agents
+
+
+def get_subagents() -> dict[str, dict]:
+    """读取 harness/subagents.yaml，返回有序的模型挡位映射表"""
+    if not SUBAGENTS_YAML.exists():
+        HARNESS_DIR.mkdir(parents=True, exist_ok=True)
+        SUBAGENTS_YAML.write_text("", encoding="utf-8")
+        return {}
+
+    with SUBAGENTS_YAML.open("r", encoding="utf-8") as f:
+        items = yaml.load(f) or []
+
+    subagents = {}
+    for item in items:
+        if not item or not item.get("name") or not item.get("model"):
+            continue
+
+        subagents[str(item["name"])] = {
+            "model": str(item["model"]),
+            "provider": "" if item.get("provider") is None else str(item["provider"]),
+        }
+
+    return subagents
 
 
 def open_config():
@@ -87,7 +98,7 @@ def open_config():
     os.startfile(HARNESS_CONFIG_YAML)
 
 
-def open_presets():
-    """确保 harness/presets.yaml 存在并使用系统默认程序打开"""
-    get_presets()
-    os.startfile(PRESETS_YAML)
+def open_agents():
+    """确保 harness/agents.yaml 存在并使用系统默认程序打开"""
+    get_agents()
+    os.startfile(AGENTS_YAML)

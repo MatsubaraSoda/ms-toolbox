@@ -15,7 +15,7 @@ def format_tool_groups_doc(subagent_func, indent: str = "        ") -> str:
     """遍历全部工具组，自动提取函数名与首句简述，生成动态工具组目录说明"""
     groups = {
         "base": create_base_tools(""),
-        "run_command": [create_run_command_tool("", "", "")],
+        "run_command": [create_run_command_tool("", "")],
         "web": create_web_tools(),
         "image": create_image_tools(Path(), ""),
         "subagent": [subagent_func],
@@ -35,7 +35,6 @@ def build_tools(
     container_id: str,
     assets_dir: Path,
     workspace_dir: str,
-    docker_image: str = "",
 ) -> tuple[list[dict], dict]:
     from ms_toolbox.harness.tools.subagent import create_subagent_tool
 
@@ -44,13 +43,13 @@ def build_tools(
         if name == "base":
             funcs.extend(create_base_tools(workspace_dir))
         elif name == "run_command":
-            funcs.append(create_run_command_tool(container_id, workspace_dir, docker_image))
+            funcs.append(create_run_command_tool(container_id, workspace_dir))
         elif name == "web":
             funcs.extend(create_web_tools())
         elif name == "image":
             funcs.extend(create_image_tools(assets_dir, workspace_dir))
         elif name == "subagent":
-            funcs.append(create_subagent_tool(workspace_dir, docker_image))
+            funcs.append(create_subagent_tool(workspace_dir))
 
     tools = [function_to_tool(f) for f in funcs]
     tool_map = {f.__name__: f for f in funcs}
