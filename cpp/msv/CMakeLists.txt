@@ -11,6 +11,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_executable(app WIN32
     src/main.cpp
     src/image.cpp
+    src/renderer.cpp
     src/window.cpp
 )
 
