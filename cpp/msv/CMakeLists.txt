@@ -14,11 +14,14 @@ add_executable(app WIN32
     src/window.cpp
 )
 
+# 将 third_party 加入头文件搜索路径，代码中即可直接 #include "stb_image.h"
+target_include_directories(app PRIVATE third_party)
+
 # 显式链接使用到的 Windows 系统库（GDI 绘图与 User32 窗口管理）
 target_link_libraries(app PRIVATE gdi32 user32)
 
 if(MSVC)
-    # 源码包含 UTF-8 中文注释，告知 MSVC 按 UTF-8 读取，避免代码页警告或乱码报错
+    # 源码包含 UTF-8 中文注释与字符串，告知 MSVC 按 UTF-8 读取与编码
     target_compile_options(app PRIVATE "/utf-8")
     # 在 WIN32 (GUI) 子系统下，指定程序依然从标准的 int main() 启动，而非 WinMain
     target_link_options(app PRIVATE "/ENTRY:mainCRTStartup")

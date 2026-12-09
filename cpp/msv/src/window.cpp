@@ -82,6 +82,13 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM l
 
 int show_window(const Image& image)
 {
+    // 0. 防御性检查：避免图片路径写错导致创建出 0x0 看不见又关不掉的“幽灵窗口”
+    if (image.width <= 0 || image.height <= 0 || image.pixels.empty())
+    {
+        MessageBoxW(nullptr, L"图像为空或加载失败，请检查图片路径与格式。", L"加载失败", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
     // 1. 开启 Win10/11 Per-Monitor V2 高 DPI 感知（实现像素级 1:1 清晰渲染，不模糊）
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
