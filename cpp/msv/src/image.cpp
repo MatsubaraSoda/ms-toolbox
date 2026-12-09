@@ -1,6 +1,10 @@
 #include "image.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cstddef>
+#include <filesystem>
+#include <system_error>
 
 // 开启 stb_image 对 Windows UTF-8 中文路径的支持（非 Windows 平台下会自动忽略）
 #define STBI_WINDOWS_UTF8
@@ -71,4 +75,70 @@ Image load_image(const std::string& path)
     stbi_image_free(data);
 
     return image;
+}
+
+static bool is_supported_image_ext(std::string ext)
+{
+    // 统一转为小写再匹配，兼容 .PNG / .JPG 等大写后缀
+    // 注意：std::tolower 参数必须先转为 unsigned char，避免遇到非 ASCII 负值字节触发未定义行为
+    for (char& ch : ext)
+    {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+
+    return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" ||
+           ext == ".gif" || ext == ".tga" || ext == ".psd" || ext == ".hdr";
+}
+
+std::vector<std::string> load_image_folder(const std::string& folder_path)
+{
+    namespace fs = std::filesystem;
+
+    // 使用 u8path 解析 UTF-8 字符串，确保 Windows 下中文目录路径不会乱码
+    // 传入 error_code 重载，避免路径非法或无访问权限时直接抛出异常导致程序崩溃
+    std::error_code ec;
+    const fs::path dir_path = fs::u8path(folder_path);
+    if (!fs::exists(dir_path, ec) || !fs::is_directory(dir_path, ec))
+    {
+        return {};
+    }
+
+    // directory_iterator 仅遍历当前层级，不会递归进入子文件夹
+    std::vector<fs::path> matched_files;
+    for (const fs::directory_entry& entry : fs::directory_iterator(dir_path, ec))
+    {
+        if (ec)
+        {
+            break;
+        }
+
+        std::error_code entry_ec;
+        if (!entry.is_regular_file(entry_ec))
+        {
+            continue;
+        }
+
+        if (is_supported_image_ext(entry.path().extension().u8string()))
+        {
+            matched_files.push_back(entry.path());
+        }
+    }
+
+    // 按纯文件名（UTF-8 字典序）升序排序
+    std::sort(
+        matched_files.begin(),
+        matched_files.end(),
+        [](const fs::path& a, const fs::path& b)
+        {
+            return a.filename().u8string() < b.filename().u8string();
+        });
+
+    std::vector<std::string> result;
+    result.reserve(matched_files.size());
+    for (const fs::path& p : matched_files)
+    {
+        result.push_back(p.u8string());
+    }
+
+    return result;
 }

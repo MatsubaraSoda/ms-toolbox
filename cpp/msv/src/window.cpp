@@ -7,26 +7,34 @@
 #include "renderer.hpp"
 
 #include <algorithm> // for std::clamp
+#include <cstddef>   // for std::size_t
 #include <cstdlib>   // for std::abs
+#include <utility>   // for std::move
 #include <windows.h>
 
 // 保存转换后的 GDI BGRA 图像数据
 static Image g_bgra_image;
 
-// 维护窗口的缩放状态与鼠标拖拽交互状态
+// 文件夹浏览模式下的图片路径列表与当前展示下标（单图模式下列表为空）
+static std::vector<std::string> g_image_paths;
+static std::size_t g_current_index = 0;
+
+// 维护窗口的缩放状态与鼠标交互状态
 struct WindowState
 {
     bool is_maximized = false;   // 当前是否处于最大化（铺满当前屏幕工作区）状态
     int max_width = 0;           // 最大化时的目标窗口宽度
     int max_height = 0;          // 最大化时的目标窗口高度
-    int restore_x = 0;           // 最大化前记录的 1:1 窗口左上角 X 坐标（用于双击还原归位）
-    int restore_y = 0;           // 最大化前记录的 1:1 窗口左上角 Y 坐标
+    int restore_center_x = 0;    // 最大化前记录的 1:1 窗口中心点 X 坐标（兼容最大化期间切图后双击居中还原）
+    int restore_center_y = 0;    // 最大化前记录的 1:1 窗口中心点 Y 坐标
 
     bool is_mouse_down = false;  // 鼠标左键是否正处于按下状态
     bool is_dragging = false;    // 是否已经进入窗口拖拽移动状态
     POINT mouse_down_pos = {};   // 左键按下瞬间的屏幕绝对坐标（用于判断是否超过拖拽阈值）
     int drag_offset_x = 0;       // 鼠标光标相对于窗口左上角的水平偏移
     int drag_offset_y = 0;       // 鼠标光标相对于窗口左上角的垂直偏移
+
+    int wheel_accum = 0;         // 滚轮滚动增量累加器（每满 WHEEL_DELTA = 120 触发一次切图）
 };
 
 static WindowState g_state;
@@ -38,11 +46,11 @@ static WindowState g_state;
 // 切换到最大化状态：铺满窗口当前所在显示器的工作区（自动避开任务栏）
 static void maximize_window(HWND hwnd)
 {
-    // 1. 记录当前 1:1 窗口的位置，以便后续再次双击时还原归位
+    // 1. 记录当前 1:1 窗口的中心点位置，以便后续双击时居中还原（即使最大化期间切换过不同尺寸图片也不偏移）
     RECT win_rc = {};
     GetWindowRect(hwnd, &win_rc);
-    g_state.restore_x = win_rc.left;
-    g_state.restore_y = win_rc.top;
+    g_state.restore_center_x = win_rc.left + (win_rc.right - win_rc.left) / 2;
+    g_state.restore_center_y = win_rc.top + (win_rc.bottom - win_rc.top) / 2;
 
     // 2. 获取当前窗口所在的显示器（双屏/多屏环境下自动识别当前屏幕）
     HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -83,6 +91,66 @@ static void restore_window(HWND hwnd, int target_x, int target_y)
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+// 按方向（-1 为上一张，+1 为下一张）首尾循环切换图片，并在 1:1 模式下保持窗口中心点不变
+static void switch_image(HWND hwnd, int direction)
+{
+    // 单图模式、文件夹仅 1 张图、或正按住左键拖拽窗口时，不触发切换
+    if (g_image_paths.size() <= 1 || g_state.is_mouse_down)
+    {
+        return;
+    }
+
+    const std::size_t count = g_image_paths.size();
+    std::size_t candidate = g_current_index;
+    Image next_rgba;
+
+    // 沿着滚动方向最多尝试 count - 1 次，若遇到损坏无法解码的图片可自动跳过
+    for (std::size_t attempt = 1; attempt < count; ++attempt)
+    {
+        // C++ 中负数取模仍为负数，因此向前退 1 写成 + count - 1 再对 count 取模以实现安全首尾循环
+        candidate = (direction < 0)
+            ? (candidate + count - 1) % count
+            : (candidate + 1) % count;
+
+        Image loaded = load_image(g_image_paths[candidate]);
+        if (loaded.width > 0 && loaded.height > 0 && !loaded.pixels.empty())
+        {
+            next_rgba = std::move(loaded);
+            break;
+        }
+    }
+
+    if (next_rgba.pixels.empty())
+    {
+        return;
+    }
+
+    // 【顺序关键】：必须先更新 g_bgra_image，再调用 SetWindowPos，
+    // 否则 on_window_pos_changing 尺寸门卫仍会按旧图宽高锁死窗口大小
+    g_current_index = candidate;
+    g_bgra_image = make_bgra_image(std::move(next_rgba));
+
+    if (!g_state.is_maximized)
+    {
+        // 1:1 模式下：以当前窗口中心点为基准，重新计算新尺寸窗口的左上角坐标
+        RECT win_rc = {};
+        GetWindowRect(hwnd, &win_rc);
+        const int center_x = win_rc.left + (win_rc.right - win_rc.left) / 2;
+        const int center_y = win_rc.top + (win_rc.bottom - win_rc.top) / 2;
+        const int new_x = center_x - g_bgra_image.width / 2;
+        const int new_y = center_y - g_bgra_image.height / 2;
+
+        SetWindowPos(
+            hwnd, nullptr,
+            new_x, new_y, g_bgra_image.width, g_bgra_image.height,
+            SWP_NOZORDER | SWP_NOACTIVATE
+        );
+    }
+
+    // 显式触发重绘（保证最大化下或两张 1:1 图片尺寸完全相同时也能立即刷新画面）
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
 // ============================================================================
 // 窗口事件回调（类似前端 JS 的事件处理函数）
 // ============================================================================
@@ -114,7 +182,9 @@ static void on_lbutton_dblclk(HWND hwnd)
 {
     if (g_state.is_maximized)
     {
-        restore_window(hwnd, g_state.restore_x, g_state.restore_y);
+        const int target_x = g_state.restore_center_x - g_bgra_image.width / 2;
+        const int target_y = g_state.restore_center_y - g_bgra_image.height / 2;
+        restore_window(hwnd, target_x, target_y);
     }
     else
     {
@@ -216,6 +286,24 @@ static void on_capture_changed()
     g_state.is_dragging = false;
 }
 
+// 鼠标滚轮滚动：向上滚（delta > 0）切换上一张，向下滚（delta < 0）切换下一张
+static void on_mouse_wheel(HWND hwnd, WPARAM wParam)
+{
+    g_state.wheel_accum += GET_WHEEL_DELTA_WPARAM(wParam);
+
+    while (g_state.wheel_accum >= WHEEL_DELTA)
+    {
+        g_state.wheel_accum -= WHEEL_DELTA;
+        switch_image(hwnd, -1);
+    }
+
+    while (g_state.wheel_accum <= -WHEEL_DELTA)
+    {
+        g_state.wheel_accum += WHEEL_DELTA;
+        switch_image(hwnd, +1);
+    }
+}
+
 // 附加功能 1：因为没有标题栏和关闭按钮，允许按 ESC 键关闭程序
 static void on_keydown(HWND hwnd, WPARAM key)
 {
@@ -261,6 +349,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM l
     case WM_MOUSEMOVE:         on_mouse_move(hwnd);            return 0;
     case WM_LBUTTONUP:         on_lbutton_up();                return 0;
     case WM_CAPTURECHANGED:    on_capture_changed();           return 0;
+    case WM_MOUSEWHEEL:        on_mouse_wheel(hwnd, wParam);   return 0;
     case WM_KEYDOWN:           on_keydown(hwnd, wParam);       return 0;
     // 附加功能 3：跨不同缩放比例的显示器时，拦截系统通知，拒绝按 DPI 比例缩放窗口
     case WM_DPICHANGED:        return 0;
@@ -275,22 +364,15 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM l
 // 窗口创建与消息循环入口
 // ============================================================================
 
-int show_window(const Image& image)
+static int run_window_loop(const Image& initial_image)
 {
-    // 0. 防御性检查：避免图片路径写错导致创建出 0x0 看不见又关不掉的“幽灵窗口”
-    if (image.width <= 0 || image.height <= 0 || image.pixels.empty())
-    {
-        MessageBoxW(nullptr, L"图像为空或加载失败，请检查图片路径与格式。", L"加载失败", MB_OK | MB_ICONERROR);
-        return 1;
-    }
-
     g_state = WindowState{};
 
     // 1. 开启 Win10/11 Per-Monitor V2 高 DPI 感知（实现像素级 1:1 清晰渲染，不模糊）
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     // 2. 交由 renderer 模块将通用的 RGBA 图像数据转换为 GDI 原生支持的 BGRA 格式
-    g_bgra_image = make_bgra_image(image);
+    g_bgra_image = make_bgra_image(initial_image);
 
     // 3. 自行获取当前程序的实例句柄（无需从 WinMain 传入）
     HINSTANCE hInstance = GetModuleHandleW(nullptr);
@@ -339,4 +421,53 @@ int show_window(const Image& image)
     }
 
     return 0;
+}
+
+int show_window(const Image& image)
+{
+    // 0. 防御性检查：避免图片路径写错导致创建出 0x0 看不见又关不掉的“幽灵窗口”
+    if (image.width <= 0 || image.height <= 0 || image.pixels.empty())
+    {
+        MessageBoxW(nullptr, L"图像为空或加载失败，请检查图片路径与格式。", L"加载失败", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    g_image_paths.clear();
+    g_current_index = 0;
+
+    return run_window_loop(image);
+}
+
+int show_window(const std::vector<std::string>& image_paths)
+{
+    if (image_paths.empty())
+    {
+        MessageBoxW(nullptr, L"指定文件夹中未找到受支持的图片文件。", L"加载失败", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    // 顺序寻找第一张能正常解码的有效图片作为初始画面
+    Image first_image;
+    std::size_t first_index = 0;
+    for (std::size_t i = 0; i < image_paths.size(); ++i)
+    {
+        Image loaded = load_image(image_paths[i]);
+        if (loaded.width > 0 && loaded.height > 0 && !loaded.pixels.empty())
+        {
+            first_image = std::move(loaded);
+            first_index = i;
+            break;
+        }
+    }
+
+    if (first_image.pixels.empty())
+    {
+        MessageBoxW(nullptr, L"文件夹中的图片均无法加载，请检查图片文件是否损坏。", L"加载失败", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    g_image_paths = image_paths;
+    g_current_index = first_index;
+
+    return run_window_loop(first_image);
 }
