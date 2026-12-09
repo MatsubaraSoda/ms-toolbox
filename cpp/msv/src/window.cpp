@@ -72,6 +72,23 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM l
         return hit;
     }
 
+    // 附加功能 3：跨不同缩放比例的显示器时，拦截系统通知，拒绝按 DPI 比例缩放窗口
+    case WM_DPICHANGED:
+        return 0;
+
+    // 附加功能 4：作为窗口尺寸的“总门卫”，始终锁死 1:1 图片物理像素大小
+    // （防止跨屏缩放、系统贴靠手势、或大图超过屏幕分辨率拖动时被系统强行改小裁切）
+    case WM_WINDOWPOSCHANGING:
+    {
+        WINDOWPOS* pos = reinterpret_cast<WINDOWPOS*>(lParam);
+        if ((pos->flags & SWP_NOSIZE) == 0)
+        {
+            pos->cx = g_bgra_image.width;
+            pos->cy = g_bgra_image.height;
+        }
+        return 0;
+    }
+
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
