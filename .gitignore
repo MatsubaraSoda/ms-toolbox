@@ -1,7 +1,10 @@
+# Build & temporary directories
+build/
+tmp/
+
 # Python-generated files
 __pycache__/
 *.py[oc]
-build/
 dist/
 wheels/
 *.egg-info
