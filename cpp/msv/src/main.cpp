@@ -1,10 +1,11 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 
+#include "console.hpp"
 #include "window.hpp"
 
 #include <cwchar>
-#include <iostream>
+#include <iostream> // for std::cin
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,7 +47,7 @@ static std::string_view trim_whitespace(std::string_view sv)
     return sv.substr(first, last - first + 1);
 }
 
-// 按 v0.1.0 规范清洗 stdin 输入的单行路径文本
+// 清洗 stdin 输入的单行路径文本
 static std::string clean_stdin_line(std::string_view sv, bool is_first_line)
 {
     // 1. 若首行开头包含 UTF-8 BOM (\xEF\xBB\xBF)，先将其剥离
@@ -74,8 +75,9 @@ static std::string clean_stdin_line(std::string_view sv, bool is_first_line)
 
 static void print_usage()
 {
-    std::cerr << "用法: msv <图片路径...>\n"
-              << "  或通过管道/文件重定向传入 UTF-8 编码的图片路径列表（每行一个路径）。\n";
+    print_stderr(
+        "用法一：msv <图片路径...>\n"
+        "用法二：通过管道/文件重定向传入 UTF-8 编码的图片路径列表（每行一个路径）。\n");
 }
 
 int main()
@@ -84,7 +86,7 @@ int main()
     LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
     if (wargv == nullptr)
     {
-        std::cerr << "msv: 错误: 无法解析命令行参数。\n";
+        print_stderr("错误：无法解析命令行参数。\n");
         return 1;
     }
 
@@ -136,7 +138,7 @@ int main()
 
     if (image_paths.empty())
     {
-        std::cerr << "msv: 错误: 未提供有效的图片路径。\n";
+        print_stderr("错误：未提供有效的图片路径。\n");
         return 1;
     }
 

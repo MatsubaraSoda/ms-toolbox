@@ -10,6 +10,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # 默认使用 CONSOLE 控制台子系统，使终端启动程序时同步等待并正常传递 stdin、stderr 与进程退出码
 add_executable(msv
     src/main.cpp
+    src/console.cpp
     src/image.cpp
     src/renderer.cpp
     src/window.cpp

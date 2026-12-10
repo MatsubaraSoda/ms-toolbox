@@ -4,12 +4,12 @@
 #define NOMINMAX // 禁止 windows.h 定义 min/max 宏，避免与 C++ 标准库 std::clamp 等冲突
 
 #include "window.hpp"
+#include "console.hpp"
 #include "renderer.hpp"
 
 #include <algorithm> // for std::clamp
 #include <cstddef>   // for std::size_t, std::ptrdiff_t
 #include <cstdlib>   // for std::abs
-#include <iostream>  // for std::cerr
 #include <utility>   // for std::move
 #include <windows.h>
 
@@ -123,7 +123,7 @@ static void switch_image(HWND hwnd, int direction)
             break;
         }
 
-        std::cerr << "msv: 警告: 无法加载图片，已剔除: " << g_image_paths[candidate] << '\n';
+        print_stderr("警告：无法加载图片，已剔除: " + g_image_paths[candidate] + "\n");
         g_image_paths.erase(g_image_paths.begin() + static_cast<std::ptrdiff_t>(candidate));
 
         // 若被剔除的无效项位于当前图片之前，当前图片的实际下标同步前移 1 位
@@ -437,7 +437,7 @@ static int run_window_loop(const Image& initial_image)
 
     if (hwnd == nullptr)
     {
-        std::cerr << "msv: 错误: 创建窗口失败。\n";
+        print_stderr("错误：创建窗口失败。\n");
         return 1;
     }
 
@@ -459,7 +459,7 @@ int show_window(const Image& image)
     // 防御性检查：避免图像为空导致创建出 0x0 看不见又关不掉的“幽灵窗口”
     if (image.width <= 0 || image.height <= 0 || image.pixels.empty())
     {
-        std::cerr << "msv: 错误: 图像为空或无效，无法显示。\n";
+        print_stderr("错误：图像为空或无效，无法显示。\n");
         return 1;
     }
 
@@ -473,7 +473,7 @@ int show_window(const std::vector<std::string>& image_paths)
 {
     if (image_paths.empty())
     {
-        std::cerr << "msv: 错误: 未提供有效的图片路径。\n";
+        print_stderr("错误：未提供有效的图片路径。\n");
         return 1;
     }
 
@@ -492,7 +492,7 @@ int show_window(const std::vector<std::string>& image_paths)
             break;
         }
 
-        std::cerr << "msv: 警告: 无法加载图片，已剔除: " << g_image_paths[i] << '\n';
+        print_stderr("警告：无法加载图片，已剔除: " + g_image_paths[i] + "\n");
         g_image_paths.erase(g_image_paths.begin() + static_cast<std::ptrdiff_t>(i));
         // erase 当前无效元素后，循环下标 i 不自增，防止漏检紧邻的下一项
     }
@@ -501,7 +501,7 @@ int show_window(const std::vector<std::string>& image_paths)
     {
         g_image_paths.clear();
         g_current_index = 0;
-        std::cerr << "msv: 错误: 所有图片均无法加载。\n";
+        print_stderr("错误：所有图片均无法加载。\n");
         return 1;
     }
 
