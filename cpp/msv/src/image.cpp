@@ -1,8 +1,7 @@
 #include "image.hpp"
 
-#include <algorithm>
-#include <cctype>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <system_error>
 
@@ -48,16 +47,58 @@ Image make_solid_image(
 
 Image load_image(const std::string& path)
 {
-    constexpr int kDesiredChannels = 4; // 无论原图是几通道，统一要求转换为 4 通道 RGBA
+    namespace fs = std::filesystem;
 
+    constexpr int kDesiredChannels = 4;              // 统一要求解码为 4 通道 RGBA
+    constexpr int kMaxDimension = 16384;             // 单边分辨率上限（对齐 Direct2D / D3D11 硬件纹理上限）
+    constexpr std::int64_t kMaxTotalPixels = 64LL * 1024 * 1024; // 总像素上限 67,108,864（单张 RGBA 内存封顶 256 MiB）
+
+    if (path.empty())
+    {
+        return Image{};
+    }
+
+    // 1. 常规文件校验：使用 u8path 解析 UTF-8 路径，防止 MSVC 按本地窄字符代码页解析导致中文路径失效，
+    //    同时采用无异常重载拦截不存在的路径、目录路径或无权限路径
+    std::error_code ec;
+    const fs::path file_path = fs::u8path(path);
+    if (!fs::is_regular_file(file_path, ec) || ec)
+    {
+        return Image{};
+    }
+
+    // 2. 文件头尺寸安全校验：在分配像素内存前先轻量读取文件头，防止超大畸形图片引发 32 位整数乘法溢出或内存耗尽
+    int info_w = 0;
+    int info_h = 0;
+    int info_comp = 0;
+    if (stbi_info(path.c_str(), &info_w, &info_h, &info_comp) == 0)
+    {
+        return Image{};
+    }
+    if (info_w <= 0 || info_w > kMaxDimension || info_h <= 0 || info_h > kMaxDimension)
+    {
+        return Image{};
+    }
+    if (static_cast<std::int64_t>(info_w) * static_cast<std::int64_t>(info_h) > kMaxTotalPixels)
+    {
+        return Image{};
+    }
+
+    // 3. 像素解码
     int width = 0;
     int height = 0;
     int channels_in_file = 0;
-
     stbi_uc* data = stbi_load(path.c_str(), &width, &height, &channels_in_file, kDesiredChannels);
     if (data == nullptr)
     {
-        // 加载失败（例如路径不存在或格式不支持），返回空的 Image
+        return Image{};
+    }
+
+    // 防御性二次校验：防止文件头尺寸与实际解码尺寸不一致
+    if (width <= 0 || width > kMaxDimension || height <= 0 || height > kMaxDimension ||
+        static_cast<std::int64_t>(width) * static_cast<std::int64_t>(height) > kMaxTotalPixels)
+    {
+        stbi_image_free(data);
         return Image{};
     }
 
@@ -75,70 +116,4 @@ Image load_image(const std::string& path)
     stbi_image_free(data);
 
     return image;
-}
-
-static bool is_supported_image_ext(std::string ext)
-{
-    // 统一转为小写再匹配，兼容 .PNG / .JPG 等大写后缀
-    // 注意：std::tolower 参数必须先转为 unsigned char，避免遇到非 ASCII 负值字节触发未定义行为
-    for (char& ch : ext)
-    {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
-
-    return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" ||
-           ext == ".gif" || ext == ".tga" || ext == ".psd" || ext == ".hdr";
-}
-
-std::vector<std::string> load_image_folder(const std::string& folder_path)
-{
-    namespace fs = std::filesystem;
-
-    // 使用 u8path 解析 UTF-8 字符串，确保 Windows 下中文目录路径不会乱码
-    // 传入 error_code 重载，避免路径非法或无访问权限时直接抛出异常导致程序崩溃
-    std::error_code ec;
-    const fs::path dir_path = fs::u8path(folder_path);
-    if (!fs::exists(dir_path, ec) || !fs::is_directory(dir_path, ec))
-    {
-        return {};
-    }
-
-    // directory_iterator 仅遍历当前层级，不会递归进入子文件夹
-    std::vector<fs::path> matched_files;
-    for (const fs::directory_entry& entry : fs::directory_iterator(dir_path, ec))
-    {
-        if (ec)
-        {
-            break;
-        }
-
-        std::error_code entry_ec;
-        if (!entry.is_regular_file(entry_ec))
-        {
-            continue;
-        }
-
-        if (is_supported_image_ext(entry.path().extension().u8string()))
-        {
-            matched_files.push_back(entry.path());
-        }
-    }
-
-    // 按纯文件名（UTF-8 字典序）升序排序
-    std::sort(
-        matched_files.begin(),
-        matched_files.end(),
-        [](const fs::path& a, const fs::path& b)
-        {
-            return a.filename().u8string() < b.filename().u8string();
-        });
-
-    std::vector<std::string> result;
-    result.reserve(matched_files.size());
-    for (const fs::path& p : matched_files)
-    {
-        result.push_back(p.u8string());
-    }
-
-    return result;
 }

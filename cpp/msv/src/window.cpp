@@ -7,15 +7,16 @@
 #include "renderer.hpp"
 
 #include <algorithm> // for std::clamp
-#include <cstddef>   // for std::size_t
+#include <cstddef>   // for std::size_t, std::ptrdiff_t
 #include <cstdlib>   // for std::abs
+#include <iostream>  // for std::cerr
 #include <utility>   // for std::move
 #include <windows.h>
 
 // 保存转换后的 GDI BGRA 图像数据
 static Image g_bgra_image;
 
-// 文件夹浏览模式下的图片路径列表与当前展示下标（单图模式下列表为空）
+// 运行时图片路径列表与当前展示下标（单图内存模式下列表为空）
 static std::vector<std::string> g_image_paths;
 static std::size_t g_current_index = 0;
 
@@ -91,32 +92,61 @@ static void restore_window(HWND hwnd, int target_x, int target_y)
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
-// 按方向（-1 为上一张，+1 为下一张）首尾循环切换图片，并在 1:1 模式下保持窗口中心点不变
+// 按方向（-1 为上一张，+1 为下一张）首尾循环切换图片，遇到损坏图片报错即剔除，并在 1:1 模式下保持窗口中心点不变
 static void switch_image(HWND hwnd, int direction)
 {
-    // 单图模式、文件夹仅 1 张图、或正按住左键拖拽窗口时，不触发切换
+    // 单图模式、列表仅剩 <= 1 张图、或正按住左键拖拽窗口时，不触发切换
     if (g_image_paths.size() <= 1 || g_state.is_mouse_down)
     {
         return;
     }
 
-    const std::size_t count = g_image_paths.size();
-    std::size_t candidate = g_current_index;
+    const std::size_t initial_count = g_image_paths.size();
+    std::size_t candidate = (direction < 0)
+        ? (g_current_index + initial_count - 1) % initial_count
+        : (g_current_index + 1) % initial_count;
+
     Image next_rgba;
 
-    // 沿着滚动方向最多尝试 count - 1 次，若遇到损坏无法解码的图片可自动跳过
-    for (std::size_t attempt = 1; attempt < count; ++attempt)
+    // 每轮实时检查 g_image_paths.size()，遇到坏图立即剔除，天然保证循环必然终止
+    while (g_image_paths.size() > 1)
     {
-        // C++ 中负数取模仍为负数，因此向前退 1 写成 + count - 1 再对 count 取模以实现安全首尾循环
-        candidate = (direction < 0)
-            ? (candidate + count - 1) % count
-            : (candidate + 1) % count;
+        if (candidate == g_current_index)
+        {
+            break;
+        }
 
         Image loaded = load_image(g_image_paths[candidate]);
         if (loaded.width > 0 && loaded.height > 0 && !loaded.pixels.empty())
         {
             next_rgba = std::move(loaded);
             break;
+        }
+
+        std::cerr << "msv: 警告: 无法加载图片，已剔除: " << g_image_paths[candidate] << '\n';
+        g_image_paths.erase(g_image_paths.begin() + static_cast<std::ptrdiff_t>(candidate));
+
+        // 若被剔除的无效项位于当前图片之前，当前图片的实际下标同步前移 1 位
+        if (candidate < g_current_index)
+        {
+            --g_current_index;
+        }
+
+        if (g_image_paths.size() <= 1)
+        {
+            break;
+        }
+
+        const std::size_t new_count = g_image_paths.size();
+        if (direction < 0)
+        {
+            // 向前切换：取被删位置的前一项（若 candidate == 0 则回绕到新末尾）
+            candidate = (candidate + new_count - 1) % new_count;
+        }
+        else
+        {
+            // 向后切换：原 candidate 后紧邻的一项已自动前移顶替到 candidate 位置（若刚删的是原末尾项则回绕到 0）
+            candidate = candidate % new_count;
         }
     }
 
@@ -378,7 +408,7 @@ static int run_window_loop(const Image& initial_image)
     HINSTANCE hInstance = GetModuleHandleW(nullptr);
 
     // 4. 注册窗口类
-    const wchar_t CLASS_NAME[] = L"app";
+    const wchar_t CLASS_NAME[] = L"msv";
     WNDCLASSW wc = {};
     // 【关键点】：CS_DBLCLKS 开启鼠标双击消息合成；CS_HREDRAW | CS_VREDRAW 确保窗口尺寸改变时重绘整个客户区
     wc.style = CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW;
@@ -407,6 +437,7 @@ static int run_window_loop(const Image& initial_image)
 
     if (hwnd == nullptr)
     {
+        std::cerr << "msv: 错误: 创建窗口失败。\n";
         return 1;
     }
 
@@ -425,10 +456,10 @@ static int run_window_loop(const Image& initial_image)
 
 int show_window(const Image& image)
 {
-    // 0. 防御性检查：避免图片路径写错导致创建出 0x0 看不见又关不掉的“幽灵窗口”
+    // 防御性检查：避免图像为空导致创建出 0x0 看不见又关不掉的“幽灵窗口”
     if (image.width <= 0 || image.height <= 0 || image.pixels.empty())
     {
-        MessageBoxW(nullptr, L"图像为空或加载失败，请检查图片路径与格式。", L"加载失败", MB_OK | MB_ICONERROR);
+        std::cerr << "msv: 错误: 图像为空或无效，无法显示。\n";
         return 1;
     }
 
@@ -442,32 +473,37 @@ int show_window(const std::vector<std::string>& image_paths)
 {
     if (image_paths.empty())
     {
-        MessageBoxW(nullptr, L"指定文件夹中未找到受支持的图片文件。", L"加载失败", MB_OK | MB_ICONERROR);
-        return 1;
-    }
-
-    // 顺序寻找第一张能正常解码的有效图片作为初始画面
-    Image first_image;
-    std::size_t first_index = 0;
-    for (std::size_t i = 0; i < image_paths.size(); ++i)
-    {
-        Image loaded = load_image(image_paths[i]);
-        if (loaded.width > 0 && loaded.height > 0 && !loaded.pixels.empty())
-        {
-            first_image = std::move(loaded);
-            first_index = i;
-            break;
-        }
-    }
-
-    if (first_image.pixels.empty())
-    {
-        MessageBoxW(nullptr, L"文件夹中的图片均无法加载，请检查图片文件是否损坏。", L"加载失败", MB_OK | MB_ICONERROR);
+        std::cerr << "msv: 错误: 未提供有效的图片路径。\n";
         return 1;
     }
 
     g_image_paths = image_paths;
-    g_current_index = first_index;
+    g_current_index = 0;
+
+    // 顺序寻找第一张能正常解码的有效图片作为初始画面，遇到无效路径立即报错并剔除
+    Image first_image;
+    for (std::size_t i = 0; i < g_image_paths.size(); )
+    {
+        Image loaded = load_image(g_image_paths[i]);
+        if (loaded.width > 0 && loaded.height > 0 && !loaded.pixels.empty())
+        {
+            first_image = std::move(loaded);
+            g_current_index = i;
+            break;
+        }
+
+        std::cerr << "msv: 警告: 无法加载图片，已剔除: " << g_image_paths[i] << '\n';
+        g_image_paths.erase(g_image_paths.begin() + static_cast<std::ptrdiff_t>(i));
+        // erase 当前无效元素后，循环下标 i 不自增，防止漏检紧邻的下一项
+    }
+
+    if (first_image.pixels.empty())
+    {
+        g_image_paths.clear();
+        g_current_index = 0;
+        std::cerr << "msv: 错误: 所有图片均无法加载。\n";
+        return 1;
+    }
 
     return run_window_loop(first_image);
 }
