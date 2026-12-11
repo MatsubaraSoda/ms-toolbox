@@ -30,6 +30,7 @@ port: 8000                                # 默认监听端口（可通过命令
 max_steps: 5                              # 单次最大循环步数（留空默认 5，设为 0 则无限循环）
 stream: true                              # 是否启用流式输出（启动时读取一次，留空默认 true；设为 false 则等待完整响应后一次性渲染）
 docker_image: nikolaik/python-nodejs:python3.12-nodejs26  # Docker 沙箱容器镜像
+skills_dir: D:/path/to/skills             # 全局 Skills 目录（可选，启动容器时读写挂载至 /skills）
 api_key: sk-or-v1-xxx                     # API Key
 url: https://openrouter.ai/api/v1/chat/completions
 web_provider: tavily                      # 联网工具提供商（目前支持 tavily）
@@ -71,7 +72,7 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web �
 - **多模态图片交互（输入 / 生图 / 看图）**：支持选择本地图片或直接从剪贴板粘贴截图发送（自动压缩编码并落盘至当前会话 `assets/` 目录回显），同时内置生图预览与按需读取图片供模型查看的多模态工具链。
 - **三件套存档与完整留痕**：所有会话平铺保存在 `harness/sessions/{时间戳}_{uuid}/` 下，分离维护配置元数据 `meta.json`、前端展示轨 `ui_messages.json` 与模型协议轨 `api_messages.json`，并按五位序号落盘每次原始请求与响应流水 `http_logs/00001.json` 及异常堆栈 `error.txt`。
 - **对话控制（停止 / 继续 / 回溯）**：运行期间点击 `⏹` 随时中断（支持父会话取消信号沿 Subagent 调用链自动穿透关停，也支持单独停止某个子会话），遇到手动停止、达到最大步数（`max_steps`）或请求报错时支持一键继续/重试；每轮 `user` 消息通过 `rewind_to` 锚点精确关联双轨历史，支持点击 `↩` 一键回溯截断并将原文本回填输入框。
-- **工作区与容器沙箱**：文件操作工具严格限制在当前会话的 `workspace_dir` 内，自动拦截越界路径访问并返回相对路径提示；命令行工具运行在按会话隔离的 `--rm` Docker 容器（`msh-{session_id}`）中，执行命令前按需检查容器存活状态并自动自愈重拉，在会话删除、工作区变更或服务退出时自动清理。
+- **工作区与容器沙箱**：文件操作工具严格限制在当前会话的 `workspace_dir` 内，自动拦截越界路径访问并返回相对路径提示；命令行工具运行在按会话隔离的 `--rm` Docker 容器（`msh-{session_id}`）中（挂载当前工作区至 `/workspace`，若配置了全局 `skills_dir` 则额外读写挂载至 `/skills`），执行命令前按需检查容器存活状态并自动自愈重拉，在会话删除、工作区变更或服务退出时自动清理。
 
 ## 内置工具
 
@@ -83,7 +84,7 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web �
 | `base` | `read_file` | 读取指定文件的完整文本内容 |
 | `base` | `write_file` | 创建新文件或覆盖写入完整文件内容 |
 | `base` | `edit_file` | 通过精确匹配 `old_str` 并替换为 `new_str` 对文件做局部修改 |
-| `run_command` | `run_command` | 在挂载当前工作区的 Docker 容器（镜像由 `docker_image` 配置）中执行 Shell 命令（首次调用自动启动容器，支持自定义超时时间与后台常驻运行） |
+| `run_command` | `run_command` | 在挂载当前工作区（及可选全局 `skills_dir` 至 `/skills`）的 Docker 容器（镜像由 `docker_image` 配置）中执行 Shell 命令（首次调用自动启动容器，支持自定义超时时间与后台常驻运行） |
 | `web` | `web_search` | 在互联网上搜索关键词，返回相关网页的标题、链接与摘要（JSON 数组格式） |
 | `web` | `web_fetch` | 提取指定 URL 网页的正文内容（Markdown 格式） |
 | `image` | `generate_image` | 调用生图模型生成图片并落盘至当前会话 `assets/`，在前端直接展开预览 |

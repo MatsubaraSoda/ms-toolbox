@@ -69,6 +69,7 @@ def run_command(command: str, timeout: int = 30, background: bool = False) -> st
 
 - **文件读写限制**：`base.py` 使用 `resolve_workspace_path(workspace_dir, path)` 校验 `target.is_relative_to(base_dir)`；越界访问直接拦截拒绝，成功解析后统一返回 POSIX 风格的**工作区相对路径**，不泄露宿主机绝对路径前缀。
 - **图片双路径查找**：`image.py` 的 `view_image` 使用 `resolve_image_path()` 依次在当前会话的 `assets/`（仅限单层文件名）与 `workspace_dir/`（校验工作区边界）中安全查找图片。
+- **容器 `/skills` 全局挂载边界**：配置全局 `skills_dir` 后，`run_command` 启动容器时除挂载工作区至 `/workspace` 外，还会将宿主机技能目录读写挂载至 `/skills`（前置校验目录存在性，防止 Docker 在宿主机错误路径上静默创建空目录）；而宿主机侧的 `base` 工具组（`read_file` 等）与 `image` 工具组（`view_image`）仍严格限制在 `workspace_dir`（及会话 `assets/`）内，阅读 `SKILL.md` 与执行技能脚本统一约定通过 `run_command` 完成。
 - **目标会话寻址校验**：`subagent.py` 唤醒已有 `session_id` 时，校验目标目录必须位于 `SESSIONS_DIR` 直接子目录且存在 `meta.json`，同时校验 `not kernel.is_running(session_id)`。
 
 ### 3.2 外部提供商与模型挡位契约

@@ -15,6 +15,7 @@ port: 8000
 max_steps: 5
 stream: true
 docker_image:
+skills_dir:
 api_key: sk-xx
 url: https://openrouter.ai/api/v1/chat/completions
 web_provider: tavily
@@ -34,7 +35,7 @@ def get_harness_config() -> dict:
         return default_cfg
 
     with HARNESS_CONFIG_YAML.open("r", encoding="utf-8") as f:
-        cfg = yaml.load(f)
+        cfg = yaml.load(f) or {}
 
     if sync_defaults(cfg, default_cfg):
         with HARNESS_CONFIG_YAML.open("w", encoding="utf-8") as f:

@@ -39,19 +39,32 @@ def start_container(session_id: str, workspace_dir: str) -> str | None:
         active_containers.add(session_id)
         return None
 
-    image = str(get_harness_config().get("docker_image") or "").strip()
+    cfg = get_harness_config()
+    image = str(cfg.get("docker_image") or "").strip()
     if not image:
         return "error: 未配置 docker_image，请在 config.yaml 中填写 Docker 镜像名称。"
 
     container_name = f"msh-{session_id}"
     abs_workspace = Path(workspace_dir).resolve()
+    volume_args = ["-v", f"{abs_workspace}:/workspace"]
+
+    skills_dir = str(cfg.get("skills_dir") or "").strip()
+    if skills_dir:
+        skills_path = Path(skills_dir).expanduser()
+        if not skills_path.is_dir():
+            return (
+                f"error: config.yaml 中配置的 skills_dir 目录不存在: '{skills_dir}'。"
+                "这是宿主机配置问题，请停止重试并直接向用户汇报。"
+            )
+        abs_skills = skills_path.resolve()
+        volume_args.extend(["-v", f"{abs_skills}:/skills"])
 
     cmd = [
         "docker", "run",
         "-d",
         "--rm",
         "--name", container_name,
-        "-v", f"{abs_workspace}:/workspace",
+        *volume_args,
         "-w", "/workspace",
         image,
         "sleep", "infinity",
