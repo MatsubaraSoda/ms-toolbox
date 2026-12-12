@@ -41,6 +41,7 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web �
 
 ```yaml
 - name: 编程老师
+  effort: medium                          # 思考强度（可选 default / max / xhigh / high / medium / low / minimal / none；留空或 default 则不传顶层 reasoning）
   workspace_dir: D:/path/to/your/project  # 工作区目录（可在网页修改或弹窗选择）
   model: google/gemini-4-carbon           # 模型名称
   provider: google-ai-studio/flex         # 锁定单一上游渠道以保证 KV 缓存命中（非空时固定写入单元素 order 且 allow_fallbacks: false）
@@ -53,7 +54,7 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web �
   provider: deepinfra/fp8/flex
 ```
 
-`harness/subagents.yaml` 采用一致的列表格式配置子会话模型挡位（`name` 与 `model` 必填，`provider` 可选）：
+`harness/subagents.yaml` 采用一致的列表格式配置子会话模型挡位（`name` 与 `model` 必填，`provider` 与 `effort` 可选）：
 
 ```yaml
 - name: low
@@ -63,12 +64,13 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web �
 - name: high
   model: google/gemini-4-hydrogen
   provider: google-ai-studio/flex
+  effort: high
 ```
 
 ## 主要特性
 
 - **多会话并发与同构 Subagent 委派**：所有会话均由内核全局活跃进程表统一托管，支持模块化 Agent 预设（`agents.yaml`）、自定义子会话模型挡位（`subagents.yaml`）与会话复制、重命名、删除；主 Agent 可调用 `subagent` 工具创建或唤醒独立会话执行调查与验证（仅将最终结论带回主对话），派生的子会话实时浮现在左侧边栏，支持随时点开围观流式推理或人工无缝接管。
-- **流式输出与富文本渲染**：支持模型思考链（`reasoning`）与正文的 SSE 实时流式输出（可通过 `stream` 配置切换），内置本地 `markdown-it` 与 `MathJax 4`，支持折叠查看思考过程与分类工具调用详情，支持离线渲染 LaTeX 数学公式。
+- **流式输出、思考强度切换与富文本渲染**：支持模型思考链（`reasoning`）与正文的 SSE 实时流式输出（可通过 `stream` 配置切换），支持配置思考强度（`effort`）顶层基线并通过 `configuration_update` 在不破坏前缀 KV 缓存的前提下中途变档；内置本地 `markdown-it` 与 `MathJax 4`，支持折叠查看思考过程与分类工具调用详情，支持离线渲染 LaTeX 数学公式。
 - **多模态图片交互（输入 / 生图 / 看图）**：支持选择本地图片或直接从剪贴板粘贴截图发送（自动压缩编码并落盘至当前会话 `assets/` 目录回显），同时内置生图预览与按需读取图片供模型查看的多模态工具链。
 - **三件套存档与完整留痕**：所有会话平铺保存在 `harness/sessions/{时间戳}_{uuid}/` 下，分离维护配置元数据 `meta.json`、前端展示轨 `ui_messages.json` 与模型协议轨 `api_messages.json`，并按五位序号落盘每次原始请求与响应流水 `http_logs/00001.json` 及异常堆栈 `error.txt`。
 - **对话控制（停止 / 继续 / 回溯）**：运行期间点击 `⏹` 随时中断（支持父会话取消信号沿 Subagent 调用链自动穿透关停，也支持单独停止某个子会话），遇到手动停止、达到最大步数（`max_steps`）或请求报错时支持一键继续/重试；每轮 `user` 消息通过 `rewind_to` 锚点精确关联双轨历史，支持点击 `↩` 一键回溯截断并将原文本回填输入框。

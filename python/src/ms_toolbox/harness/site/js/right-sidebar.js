@@ -8,11 +8,13 @@ const agentSelect = rightSidebar.querySelector('.agent-select');
 const applyAgentBtn = rightSidebar.querySelector('.apply-agent-btn');
 const openAgentsBtn = rightSidebar.querySelector('.open-agents-btn');
 const configForm = rightSidebar.querySelector('.config-form');
+const effortSelect = configForm.querySelector('[name="effort"]');
+const defaultEffortOption = effortSelect.querySelector('option[value=""]');
 const workspaceInput = configForm.querySelector('[name="workspace_dir"]');
 const workspaceError = configForm.querySelector('.field-error');
 const pickDirBtn = configForm.querySelector('.pick-dir-btn');
 
-const CONFIG_KEYS = ['workspace_dir', 'model', 'provider', 'system_prompt'];
+const CONFIG_KEYS = ['effort', 'workspace_dir', 'model', 'provider', 'system_prompt'];
 
 let agents = [];
 let hasSession = false;
@@ -42,6 +44,9 @@ function fillConfig(cfg) {
 function applyAgent(agent) {
   for (const key of CONFIG_KEYS) {
     if (key in agent) {
+      if (key === 'effort' && (effortSelect.disabled || (defaultEffortOption.disabled && agent.effort === ''))) {
+        continue;
+      }
       configForm.querySelector(`[name="${key}"]`).value = agent[key];
     }
   }
@@ -58,6 +63,15 @@ function syncConfigUI() {
   configForm.disabled = formDisabled;
   agentSelect.disabled = formDisabled || noAgents;
   applyAgentBtn.disabled = formDisabled || noAgents;
+
+  if (!hasSession) {
+    defaultEffortOption.disabled = false;
+    effortSelect.disabled = isRunning;
+  } else {
+    const baseline = savedConfig?.baseline_effort ?? '';
+    defaultEffortOption.disabled = baseline !== '';
+    effortSelect.disabled = baseline === '' ? true : formDisabled;
+  }
 
   configActions.hidden = !hasSession;
   editBtn.hidden = isEditing;
@@ -136,6 +150,8 @@ export function setupNewConfig() {
   savedConfig = null;
   setWorkspaceError('');
   clearConfig();
+  effortSelect.disabled = false;
+  defaultEffortOption.disabled = false;
   if (agents.length > 0) {
     agentSelect.value = agents[0].name;
     applyAgent(agents[0]);

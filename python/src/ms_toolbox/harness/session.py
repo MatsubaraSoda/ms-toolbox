@@ -49,7 +49,18 @@ class Session:
 
     def update_config(self, cfg: dict):
         """更新当前对话设置并落盘保存 meta.json"""
-        self.meta.update(cfg)
+        baseline = self.meta.get("baseline_effort", "")
+        updates = {k: v for k, v in cfg.items() if k not in ("effort", "baseline_effort")}
+        self.meta.update(updates)
+
+        if "effort" in cfg:
+            raw_effort = cfg["effort"]
+            effort = "" if raw_effort in (None, "default") else str(raw_effort)
+            if baseline == "":
+                self.meta["effort"] = ""
+            elif effort:
+                self.meta["effort"] = effort
+
         self.save_meta()
 
     @classmethod
@@ -59,10 +70,16 @@ class Session:
         session_id = f"{time_str}_{uuid.uuid4()}"
         title = title or make_default_title(session_id)
 
+        raw_effort = cfg.get("effort")
+        effort = "" if raw_effort in (None, "default") else str(raw_effort)
+        rest_cfg = {k: v for k, v in cfg.items() if k not in ("effort", "baseline_effort")}
+
         meta = {
             "id": session_id,
             "title": title,
-            **cfg,
+            "effort": effort,
+            "baseline_effort": effort,
+            **rest_cfg,
         }
         session = cls(meta, ui_messages=[], api_messages=[])
         session.save_meta()
@@ -186,6 +203,28 @@ class Session:
     def add_user_message(self, prompt: str, files: list[dict] = None):
         """清理可能残留的旧中断块，保存附件并向双轨消息列表追加用户提问与空 assistant 占位"""
         self.pop_interrupt()
+        rewind_to = len(self.api_messages)
+
+        baseline = self.meta.get("baseline_effort", "")
+        target_effort = self.meta.get("effort", "")
+        active_effort = baseline
+        for msg in reversed(self.api_messages):
+            if "configuration_update" in msg:
+                active_effort = msg["configuration_update"]["reasoning"]["effort"]
+                break
+
+        if baseline and target_effort and target_effort != active_effort:
+            if len(self.api_messages) == 0:
+                self.meta["baseline_effort"] = target_effort
+                self.save_meta()
+            else:
+                self.api_messages.append({
+                    "role": "system",
+                    "content": "",
+                    "configuration_update": {
+                        "reasoning": {"effort": target_effort},
+                    },
+                })
 
         user_content = []
         if prompt:
@@ -194,7 +233,7 @@ class Session:
         user_ui_msg = {
             "role": "user",
             "content": prompt,
-            "rewind_to": len(self.api_messages),
+            "rewind_to": rewind_to,
         }
 
         if files:

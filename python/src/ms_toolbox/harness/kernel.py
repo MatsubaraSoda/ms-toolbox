@@ -73,6 +73,9 @@ def build_request(session: Session) -> tuple[dict, dict]:
                 "order": [meta["provider"]],
                 "allow_fallbacks": False,
             }
+        baseline_effort = meta.get("baseline_effort", "")
+        if baseline_effort:
+            body["reasoning"] = {"effort": baseline_effort}
 
     tools, tool_map = build_tools(
         tool_names=meta["tools"],

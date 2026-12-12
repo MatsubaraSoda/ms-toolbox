@@ -32,7 +32,8 @@
 磁盘不再持久化完整的 `request_body.json`，而是每次进入循环时由 `build_request(session)` 根据 `session.meta` 在内存中动态拼装请求外壳与 `tool_map`：
 
 - **KV 缓存与单一渠道锁定**：当请求目标为 OpenRouter 时，顶层自动注入 `session_id: session.id`；若配置了非空的 `provider`，固定生成 `"provider": {"order": [meta["provider"]], "allow_fallbacks": False}` 锁定单一上游渠道，防止跨供应商漂移导致 KV 缓存失效。
-- **按需挂载 `system` 消息**：`api_messages.json` 不存储 `system` 角色；每步发请求前在内存中动态将 `{"role": "system", "content": session.meta["system_prompt"]}` 拼入 `messages[0]`，因此随时修改 `system_prompt` 均无需重写历史消息数组。
+- **顶层思考强度基线固定**：当请求目标为 OpenRouter 且 `meta["baseline_effort"]` 非空时，顶层固定注入 `"reasoning": {"effort": meta["baseline_effort"]}`（为空即 `default` 时不携带 `reasoning` 字段）。后续轮次中途调整 `effort` 均在 `api_messages` 中通过 `configuration_update` 消息完成，绝不改动请求体顶层 `reasoning`，避免请求前缀变化导致历史 KV 缓存失效。
+- **按需挂载 `system` 消息**：`api_messages.json` 不存储顶置系统提示词；每步发请求前在内存中动态将 `{"role": "system", "content": session.meta["system_prompt"]}` 拼入 `messages[0]`，因此随时修改 `system_prompt` 均无需重写历史消息数组。
 
 ### 2.2 核心执行循环（`run_agent_loop`）
 

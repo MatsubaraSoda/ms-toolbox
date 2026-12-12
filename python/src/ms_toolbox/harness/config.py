@@ -22,7 +22,7 @@ web_provider: tavily
 web_api_key:
 """
 
-TEXT_KEYS = ["workspace_dir", "model", "provider", "system_prompt"]
+TEXT_KEYS = ["effort", "workspace_dir", "model", "provider", "system_prompt"]
 
 
 def get_harness_config() -> dict:
@@ -62,7 +62,10 @@ def get_agents() -> list[dict]:
         agent = {"name": str(item["name"])}
         for key in TEXT_KEYS:
             if key in item:
-                agent[key] = "" if item[key] is None else str(item[key])
+                val = "" if item[key] is None else str(item[key])
+                if key == "effort" and val == "default":
+                    val = ""
+                agent[key] = val
         if "tools" in item:
             agent["tools"] = list(item["tools"] or [])
         agents.append(agent)
@@ -88,6 +91,7 @@ def get_subagents() -> dict[str, dict]:
         subagents[str(item["name"])] = {
             "model": str(item["model"]),
             "provider": "" if item.get("provider") is None else str(item["provider"]),
+            "effort": "" if item.get("effort") in (None, "default") else str(item["effort"]),
         }
 
     return subagents

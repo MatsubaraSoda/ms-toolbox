@@ -36,6 +36,8 @@
 {
   "id": "20261117_205125_07f55bc3-...",
   "title": "11-17 20:51 · 07f55bc3",
+  "effort": "high",
+  "baseline_effort": "medium",
   "workspace_dir": "D:/path/to/project",
   "model": "google/gemini-4-carbon",
   "provider": "google-ai-studio/flex",
@@ -43,6 +45,16 @@
   "system_prompt": "你是一位助手..."
 }
 ```
+
+其中思考强度由两个平铺字符串字段协同维护（历史旧会话缺省时统一按 `""` 兜底兼容）：
+
+- **`baseline_effort`**：会话创建时锁定的顶层思考强度基线（`""` 对应 `default`，或 `max` / `xhigh` / `high` / `medium` / `low` / `minimal` / `none` 7 档之一），专供 `kernel.build_request()` 固定组装请求体顶层 `reasoning.effort`。除会话被 `rewind` 撤回至空历史（`len(api_messages) == 0`）后重发首条消息外，整个会话生命周期内**恒定不变**。
+- **`effort`**：右侧边栏当前保存的目标思考强度（专供前端表单回显，并在下一轮发送 `user` 消息时触发 `configuration_update`）。受双向防呆规则约束：当 `baseline_effort == ""` 时锁定为 `""` 不可修改；当 `baseline_effort` 非空时仅允许在 7 个具体档位间切换，不可退回 `""`（`default`）。
+
+> **设计动机：为什么本地需要多维护一个 `baseline_effort`，而不能只存一个 `effort`？**
+> 1. **保存配置与发送消息存在时间差**：OpenRouter 严禁在 `messages` 中连续出现两条相邻的 `configuration_update`（直接返回 `400`）。因此用户在右侧边栏修改思考强度并点击 `✓` 保存时，不能立即写入 `api_messages`，必须先落盘暂存在 `meta.json` 中，等到真正发送下一条 `user` 消息时再延迟注入。
+> 2. **顶层基线锁定与前端表单回显职责冲突**：前端加载或切换会话时仅读取 `meta.json` 与 `ui_messages.json`（不读取 `api_messages.json`）。若只存一个 `effort` 字段：更新它会导致下一轮请求体顶层 `reasoning.effort` 跟着改变而击穿历史 KV 缓存；不更新它则用户保存后一旦刷新或切换会话，右侧边栏下拉框就会丢失刚保存的档位并跳回初始值。因此拆分为 `baseline_effort`（锁死顶层协议基线，绝不随编辑改动）与 `effort`（记录表单当前档位，驱动下一轮变档），注意 `baseline_effort` 仅存在于本地存档中，不会出现在发往 OpenRouter 的请求字段名里。
+> 3. **场外强改基线应急技巧**：对于不支持 `configuration_update` 的模型，若确需在已有历史中强行切换顶层思考强度（接受 KV 缓存失效），可直接手动编辑对应会话 `meta.json` 中的 `baseline_effort` 与 `effort` 为同一目标值后重新点击加载会话生效，无需重启 `msh`。
 
 ---
 
@@ -78,24 +90,25 @@
 
 ## 4. `api_messages.json` 结构契约（模型协议轨）
 
-`api_messages.json` 顶层直接为 `chat/completions` 历史消息数组（不含 `system`；发请求时由 `kernel.py` 在内存中动态顶置 `meta.system_prompt`）。为屏蔽不同上游模型与网关的协议差异，写入时遵循以下四条约定：
+`api_messages.json` 顶层直接为 `chat/completions` 历史消息数组（不含顶置 `system_prompt`；发请求时由 `kernel.py` 在内存中动态顶置 `meta.system_prompt`）。为屏蔽不同上游模型与网关的协议差异，写入时遵循以下五条约定：
 
 1. **用户图片压缩与编码**：上传的本地图片经 `to_image_url()` 等比缩放至长边不超过 `1568px` 并转为 WebP 格式的 Base64 Data URL，与文本组装为 `content` 数组（`text` + `image_url`）。
 2. **思考签名原样回传（`reasoning_details`）**：当上游响应的 `message` 中包含 `reasoning_details`（如 Gemini `google-vertex/global` 渠道触发工具调用时附带的加密思考签名）时，原封不动存入该条 `assistant` 消息并在后续轮次带回，防止上游校验失败断流。
 3. **工具返回值 JSON 对象包裹**：`role: "tool"` 消息的 `content` 统一包裹为 `json.dumps({"result": tool_result.result})`，避免以 `[` 或 `{` 开头的纯文本（如 `pyproject.toml`）被 OpenRouter / Gemini 协议转换器误当作 JSON 解析而截断丢失；`ui_messages` 中的 `tool.result` 则保留原始纯文本以保证阅读体验。
 4. **工具多模态结果借道 `user` 消息**：主流接口不支持在 `role: "tool"` 中直接回传图片；当一轮所有 `tool_calls` 闭合后，若工具产出了 `pending_user_content`（如 `view_image`），统一追加一条 `role: "user"` 消息携带这些多模态块供模型下一轮查看。
+5. **思考强度中途变档延迟注入（`configuration_update`）**：OpenRouter 禁止出现连续两条相邻的 `configuration_update` 消息。因此保存配置（`update_config`）时仅更新 `meta.effort` 而不写消息轨；待真正调用 `add_user_message()` 发送下一条提问时，逆序扫描 `api_messages` 推导当前已生效的 `active_effort`（无记录则取 `baseline_effort`）。若目标 `effort` 发生变化：当 `api_messages` 为空时直接刷新 `meta.baseline_effort`；当 `api_messages` 非空时，在本轮 `user` 消息紧前面插入一条 `{"role": "system", "content": "", "configuration_update": {"reasoning": {"effort": "<target_effort>"}}}`（`ui_messages` 不展示该协议控制消息）。
 
 ---
 
 ## 5. 双轨对齐与对话回溯（`rewind`）
 
-由于单轮多步工具调用会在 `api_messages` 中产生多组 `assistant` ➔ `tool`（及借道 `user`）消息，且 `interrupt` 块仅存于 `ui_messages` 中，`ui_messages` 与 `api_messages` 的数组长度**并非 1:1 对应**。
+由于单轮多步工具调用会在 `api_messages` 中产生多组 `assistant` ➔ `tool`（及借道 `user`）消息、中途变档会插入协议轨专属的 `configuration_update` 消息，且 `interrupt` 块仅存于 `ui_messages` 中，`ui_messages` 与 `api_messages` 的数组长度**并非 1:1 对应**。
 
 ### `rewind_to` 锚点截断机制
 
-1. **打锚点**：每次调用 `Session.add_user_message()`（清理旧中断块之后、追加新消息之前），将当前 `len(self.api_messages)` 记录到该条 UI `user` 消息的 `"rewind_to"` 字段中。
+1. **打锚点**：每次调用 `Session.add_user_message()`（清理旧中断块之后、**按需插入本轮 `configuration_update` 与追加 `user` 消息之前**），将当前 `len(self.api_messages)` 记录到该条 UI `user` 消息的 `"rewind_to"` 字段中。
 2. **双轨同步截断**：当触发 `Session.rewind(ui_index)` 时，读取目标 `user` 消息的 `rewind_to` 索引并同步切片落盘：
    - `self.ui_messages = self.ui_messages[:ui_index]`
    - `self.api_messages = self.api_messages[:rewind_to]`
 
-由此，该轮提问及之后产生的所有模型回复、工具调用与多模态借道消息在两条轨道上被精确抹除，同时原提问文本返回前端回填至输入框。
+由此，该轮提问（连同其可能附带的 `configuration_update` 控制消息）及之后产生的所有模型回复、工具调用与多模态借道消息在两条轨道上被精确抹除，同时原提问文本返回前端回填至输入框。

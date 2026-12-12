@@ -16,6 +16,9 @@
   .agent-select {
     flex: 1;
     min-width: 0;
+  }
+
+  .field select {
     border: none;
     border-right: 12px solid transparent;
     outline: 1px solid #999;
@@ -27,7 +30,7 @@
     box-sizing: border-box;
   }
 
-  .agent-select:disabled {
+  .field select:disabled {
     opacity: 0.5;
   }
 

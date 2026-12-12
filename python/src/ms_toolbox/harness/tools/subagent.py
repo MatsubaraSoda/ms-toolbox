@@ -82,6 +82,7 @@ def create_subagent_tool(workspace_dir: str):
                 "workspace_dir": workspace_dir,
                 "model": SUBAGENT_MAP[model]["model"],
                 "provider": SUBAGENT_MAP[model]["provider"],
+                "effort": SUBAGENT_MAP[model]["effort"],
                 "tools": list(tools) if tools is not None else [],
                 "system_prompt": system_prompt if system_prompt is not None else "",
             }
