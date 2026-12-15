@@ -43,6 +43,7 @@ class Session:
         self.api_messages = api_messages
 
         self.assets_dir = self.session_dir / "assets"
+        self.powershell_outputs_dir = self.session_dir / "powershell_outputs"
         self.http_dir = self.session_dir / "http_logs"
         self.http_dir.mkdir(parents=True, exist_ok=True)
         self.http_count = len(list(self.http_dir.glob("*.json")))

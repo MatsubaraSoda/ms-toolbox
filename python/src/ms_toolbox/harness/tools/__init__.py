@@ -36,6 +36,7 @@ def build_tools(
     tool_names: list[str],
     container_id: str,
     assets_dir: Path,
+    powershell_outputs_dir: Path,
     workspace_dir: str,
 ) -> tuple[list[dict], dict]:
     from ms_toolbox.harness.tools.subagent import create_subagent_tool
@@ -47,7 +48,7 @@ def build_tools(
         elif name == "bash":
             funcs.append(create_bash_tool(container_id, workspace_dir))
         elif name == "powershell":
-            funcs.append(create_powershell_tool(workspace_dir))
+            funcs.append(create_powershell_tool(workspace_dir, outputs_dir=powershell_outputs_dir))
         elif name == "web":
             funcs.extend(create_web_tools())
         elif name == "image":

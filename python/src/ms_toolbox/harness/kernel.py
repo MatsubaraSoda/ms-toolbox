@@ -81,6 +81,7 @@ def build_request(session: Session) -> tuple[dict, dict]:
         tool_names=meta["tools"],
         container_id=session.id,
         assets_dir=session.assets_dir,
+        powershell_outputs_dir=session.powershell_outputs_dir,
         workspace_dir=meta["workspace_dir"],
     )
     if tools:
