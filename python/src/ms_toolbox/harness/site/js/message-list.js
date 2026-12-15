@@ -67,6 +67,7 @@ function createBlockEl(block, sessionId) {
       web_search: '🌐',
       web_fetch: '🌐',
       bash: '💻',
+      powershell: '💻',
       generate_image: '🖼️',
       view_image: '🖼️',
       subagent: '🤖',

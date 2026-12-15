@@ -5,10 +5,11 @@ from docstring_parser import parse
 from ms_toolbox.harness.tools.base import create_base_tools
 from ms_toolbox.harness.tools.bash import create_bash_tool
 from ms_toolbox.harness.tools.image import create_image_tools
+from ms_toolbox.harness.tools.powershell import create_powershell_tool
 from ms_toolbox.harness.tools.utils import function_to_tool
 from ms_toolbox.harness.tools.web import create_web_tools
 
-TOOL_GROUPS = ("base", "bash", "web", "image", "subagent")
+TOOL_GROUPS = ("base", "bash", "powershell", "web", "image", "subagent")
 
 
 def format_tool_groups_doc(subagent_func, indent: str = "        ") -> str:
@@ -16,6 +17,7 @@ def format_tool_groups_doc(subagent_func, indent: str = "        ") -> str:
     groups = {
         "base": create_base_tools(""),
         "bash": [create_bash_tool("", "")],
+        "powershell": [create_powershell_tool("")],
         "web": create_web_tools(),
         "image": create_image_tools(Path(), ""),
         "subagent": [subagent_func],
@@ -44,6 +46,8 @@ def build_tools(
             funcs.extend(create_base_tools(workspace_dir))
         elif name == "bash":
             funcs.append(create_bash_tool(container_id, workspace_dir))
+        elif name == "powershell":
+            funcs.append(create_powershell_tool(workspace_dir))
         elif name == "web":
             funcs.extend(create_web_tools())
         elif name == "image":

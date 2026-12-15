@@ -1,6 +1,6 @@
 # Harness (msh)
 
-一个用于学习与实践大模型 Agent 原理的轻量级本地 Web UI Harness Toy。当前基于 OpenRouter 驱动，支持多会话并发管理、流式思考与正文展示，以及工作区文件读写、Docker 容器命令执行、联网检索、多模态生图/看图与 Subagent 子会话委派等工具调用。
+一个用于学习与实践大模型 Agent 原理的轻量级本地 Web UI Harness Toy。当前基于 OpenRouter 驱动，支持多会话并发管理、流式思考与正文展示，以及工作区文件读写、容器与宿主机命令执行、联网检索、多模态生图/看图与 Subagent 子会话委派等工具调用。
 
 ## 快速启动
 
@@ -45,7 +45,7 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web �
   workspace_dir: D:/path/to/your/project  # 工作区目录（可在网页修改或弹窗选择）
   model: google/gemini-4-carbon           # 模型名称
   provider: google-ai-studio/flex         # 锁定单一上游渠道以保证 KV 缓存命中（非空时固定写入单元素 order 且 allow_fallbacks: false）
-  tools:                                  # 勾选的工具组（可选 base / bash / web / image / subagent）
+  tools:                                  # 勾选的工具组（可选 base / bash / powershell / web / image / subagent）
     - base
   system_prompt: '你是一位教授基础编程知识的老师...'
 
@@ -87,13 +87,14 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web �
 | `base` | `write_file` | 创建新文件或覆盖写入完整文件内容 |
 | `base` | `edit_file` | 通过精确匹配 `old_str` 并替换为 `new_str` 对文件做局部修改 |
 | `bash` | `bash` | 在挂载当前工作区（及可选全局 `skills_dir` 至 `/skills`）的 Docker 容器（镜像由 `docker_image` 配置）中执行 Bash 命令（首次调用自动启动容器，支持自定义超时时间与后台常驻运行） |
+| `powershell` | `powershell` | 在当前工作区所在的 Windows 宿主机上执行 PowerShell 7（`pwsh`）命令（支持自定义超时时间，超时自动终止整棵子进程树） |
 | `web` | `web_search` | 在互联网上搜索关键词，返回相关网页的标题、链接与摘要（JSON 数组格式） |
 | `web` | `web_fetch` | 提取指定 URL 网页的正文内容（Markdown 格式） |
 | `image` | `generate_image` | 调用生图模型生成图片并落盘至当前会话 `assets/`，在前端直接展开预览 |
 | `image` | `view_image` | 按需读取会话 `assets/` 或工作区内的图片，借道 `user` 消息回传给 Agent 查看 |
 | `subagent` | `subagent` | 创建或唤醒独立会话执行子任务（支持新建会话、多轮追问与中断续跑，共享工作区目录），仅提纯最终结论汇报回当前对话 |
 
-> 环境前提：启用 `bash` 需本机安装并运行 Docker，并在配置中填写 `docker_image`（例如 `nikolaik/python-nodejs:python3.12-nodejs26`）。首次使用前建议先执行 `docker pull <镜像名>` 预拉取镜像，避免首次调用工具时因下载镜像导致超时。
+> 环境前提：启用 `bash` 需本机安装并运行 Docker，并在配置中填写 `docker_image`（例如 `nikolaik/python-nodejs:python3.12-nodejs26`），首次使用前建议先执行 `docker pull <镜像名>` 预拉取镜像，避免首次调用工具时因下载镜像导致超时；启用 `powershell` 需在 Windows 宿主机安装 PowerShell 7（确保 `pwsh` 已加入系统 `PATH`）。
 
 ## 源码导读
 
@@ -117,6 +118,7 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web �
   - `utils.py`：提供统一封装返回值的 `ToolResult`，以及基于 `docstring_parser` 解析 Google 风格 Docstring 自动生成 JSON Schema 的 `function_to_tool()`。
   - `base.py`：实现 4 个基础文件操作函数，通过 `resolve_workspace_path` 校验工作区边界并统一使用相对路径反馈。
   - `bash.py`：按会话管理 `msh-{session_id}` Docker 容器的启动、命令执行（含超长输出首尾截断保护）与销毁。
+  - `powershell.py`：在当前工作区所在的 Windows 宿主机上执行 PowerShell 7 命令（含中文编码兼容、超长输出截断与超时子进程树清理）。
   - `web.py`：封装底层提供商（当前支持 Tavily）暴露 `web_search` 与 `web_fetch` 工具。
   - `image.py`：通过模型挡位映射调用生图接口落盘至 `assets/`，并提供支持双路径查找的 `view_image` 看图工具。
   - `subagent.py`：异步协程工具，基于真实 `session_id` 寻址并通过 `await kernel.run(session)` 驱动子会话，将最终结论或中断状态以类 HTTP 报文格式回传调用方。
