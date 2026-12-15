@@ -5,7 +5,7 @@ from ms_toolbox.harness import kernel
 from ms_toolbox.harness.config import SESSIONS_DIR, get_subagents
 from ms_toolbox.harness.session import Session
 from ms_toolbox.harness.tools import TOOL_GROUPS, format_tool_groups_doc
-from ms_toolbox.harness.tools.run_command import active_containers, stop_container
+from ms_toolbox.harness.tools.bash import active_containers, stop_container
 
 # 启动时一次性读取 subagents.yaml 并固定工具描述，保护运行期 KV 缓存
 SUBAGENT_MAP = get_subagents()

@@ -21,7 +21,7 @@ from ms_toolbox.harness.config import (
     open_config,
 )
 from ms_toolbox.harness.session import Session, list_sessions
-from ms_toolbox.harness.tools.run_command import (
+from ms_toolbox.harness.tools.bash import (
     active_containers,
     stop_all_containers,
     stop_container,

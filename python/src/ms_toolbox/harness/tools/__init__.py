@@ -3,19 +3,19 @@ from pathlib import Path
 from docstring_parser import parse
 
 from ms_toolbox.harness.tools.base import create_base_tools
+from ms_toolbox.harness.tools.bash import create_bash_tool
 from ms_toolbox.harness.tools.image import create_image_tools
-from ms_toolbox.harness.tools.run_command import create_run_command_tool
 from ms_toolbox.harness.tools.utils import function_to_tool
 from ms_toolbox.harness.tools.web import create_web_tools
 
-TOOL_GROUPS = ("base", "run_command", "web", "image", "subagent")
+TOOL_GROUPS = ("base", "bash", "web", "image", "subagent")
 
 
 def format_tool_groups_doc(subagent_func, indent: str = "        ") -> str:
     """遍历全部工具组，自动提取函数名与首句简述，生成动态工具组目录说明"""
     groups = {
         "base": create_base_tools(""),
-        "run_command": [create_run_command_tool("", "")],
+        "bash": [create_bash_tool("", "")],
         "web": create_web_tools(),
         "image": create_image_tools(Path(), ""),
         "subagent": [subagent_func],
@@ -42,8 +42,8 @@ def build_tools(
     for name in tool_names:
         if name == "base":
             funcs.extend(create_base_tools(workspace_dir))
-        elif name == "run_command":
-            funcs.append(create_run_command_tool(container_id, workspace_dir))
+        elif name == "bash":
+            funcs.append(create_bash_tool(container_id, workspace_dir))
         elif name == "web":
             funcs.extend(create_web_tools())
         elif name == "image":

@@ -99,7 +99,7 @@ def exec_in_container(
         cmd = [
             "docker", "exec", "-d",
             container_name,
-            "sh", "-c", f"{command} > {log_path} 2>&1",
+            "bash", "-c", f"{command} > {log_path} 2>&1",
         ]
         subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
         return (
@@ -112,7 +112,7 @@ def exec_in_container(
         "docker", "exec",
         container_name,
         "timeout", str(timeout),
-        "sh", "-c", command,
+        "bash", "-c", command,
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
     stdout = truncate_output(result.stdout)
@@ -153,12 +153,12 @@ def stop_all_containers():
         stop_container(session_id)
 
 
-def create_run_command_tool(session_id: str, workspace_dir: str):
-    def run_command(command: str, timeout: int = 30, background: bool = False) -> str:
-        """在当前工作区对应的 Linux 容器中执行 Shell 命令。
+def create_bash_tool(session_id: str, workspace_dir: str):
+    def bash(command: str, timeout: int = 30, background: bool = False) -> str:
+        """在当前工作区对应的 Linux 容器中执行 Bash 命令。
 
         Args:
-            command (str): 要执行的 Shell 命令（例如 "ls -la" 或 "python3 main.py"）。
+            command (str): 要执行的 Bash 命令（例如 "ls -la" 或 "python3 main.py"）。
             timeout (int, optional): 超时时间（秒），默认为 30。耗时较长的任务（如安装依赖）可调大此值。
             background (bool, optional): 是否在后台常驻运行，默认为 False。启动 Web 服务等不会主动退出的命令时设为 True。
         """
@@ -171,4 +171,4 @@ def create_run_command_tool(session_id: str, workspace_dir: str):
 
         return exec_in_container(session_id, command, timeout, background)
 
-    return run_command
+    return bash

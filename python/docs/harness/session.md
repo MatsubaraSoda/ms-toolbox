@@ -41,7 +41,7 @@
   "workspace_dir": "D:/path/to/project",
   "model": "google/gemini-4-carbon",
   "provider": "google-ai-studio/flex",
-  "tools": ["base", "run_command", "subagent"],
+  "tools": ["base", "bash", "subagent"],
   "system_prompt": "你是一位助手..."
 }
 ```

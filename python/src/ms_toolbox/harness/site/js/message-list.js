@@ -66,7 +66,7 @@ function createBlockEl(block, sessionId) {
     const toolIcons = {
       web_search: '🌐',
       web_fetch: '🌐',
-      run_command: '💻',
+      bash: '💻',
       generate_image: '🖼️',
       view_image: '🖼️',
       subagent: '🤖',
