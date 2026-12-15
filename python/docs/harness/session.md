@@ -23,6 +23,7 @@
 | `ui_messages.json` | `save_messages()`（每次消息或状态变更覆盖保存） | **前端渲染轨**：纯消息列表（`list[dict]`），供外壳界面展示思考、工具、正文与中断块 |
 | `api_messages.json` | `save_messages()`（每次消息或状态变更覆盖保存） | **模型协议轨**：纯历史消息列表（`list[dict]`），供内核组装 `chat/completions` 请求 |
 | `assets/` | 首次上传图片附件或调用生图工具时创建 | 存放当前会话独立的上传图片与生图文件，统一重命名为 `{uuid4}.{ext}`，通过 HTTP `/sessions/{session_id}/assets/{filename}` 暴露预览 |
+| `powershell_outputs/` | `powershell` 工具单次输出超过 `10000` 字符触发截断时懒创建 | 按五位最大序号自增存放未截断的完整命令输出（如 `00001.txt`，UTF-8 无 BOM），并在截断提示中注入文件绝对路径供模型按需回读 |
 | `http_logs/` | `save_http()`（每次收到大模型响应后按序写入） | 存放五位序号文件（如 `00001.json`），记录当次完整 `{"request": ..., "response": ...}` 原始流水 |
 | `error.txt` | `save_error()`（请求或解析响应报错时覆盖写入） | 保存最近一次异常的完整 Python 堆栈信息，便于排查报错现场 |
 

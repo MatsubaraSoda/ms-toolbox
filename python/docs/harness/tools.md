@@ -1,6 +1,6 @@
 # Harness 工具开发与接入契约
 
-本文档记录 Harness 工具函数的同步/异步双模签名、Google Docstring 自动 Schema 解析规则、返回值封装契约（`str` 与 `ToolResult`）、`subagent` 子会话委派规范，以及新增工具组时的完整修改清单。
+本文档记录 Harness 工具函数的同步/异步双模签名、Google Docstring 自动 Schema 解析规则、返回值封装契约（`str` 与 `ToolResult`）、`bash` / `powershell` 命令执行与 `subagent` 子会话委派规范，以及新增工具组时的完整修改清单。
 
 ---
 
@@ -13,7 +13,7 @@ Harness 不要求工具继承任何基类，同时支持**同步函数**与**异
 
 ### 1.1 上下文闭包注入
 
-大模型无需感知的会话级环境参数（如 `session_id`、`workspace_dir`、`assets_dir`），统一通过外层工厂函数（如 `create_base_tools(workspace_dir)`）以闭包形式绑定，**不出现在工具函数的形参列表中**，确保最终暴露给模型的参数列表最小化。
+大模型无需感知的会话级环境参数（如 `session_id`、`workspace_dir`、`assets_dir`、`powershell_outputs_dir`），统一通过外层工厂函数（如 `create_base_tools(workspace_dir)`）以闭包形式绑定，**不出现在工具函数的形参列表中**，确保最终暴露给模型的参数列表最小化。
 
 ### 1.2 Google 风格 Docstring 契约
 
@@ -63,7 +63,7 @@ def bash(command: str, timeout: int = 30, background: bool = False) -> str:
 
 ---
 
-## 3. 安全边界、外部服务与 Subagent 委派约定
+## 3. 安全边界、命令执行、外部服务与 Subagent 委派约定
 
 ### 3.1 工作区路径与会话隔离边界
 
@@ -72,7 +72,25 @@ def bash(command: str, timeout: int = 30, background: bool = False) -> str:
 - **容器 `/skills` 全局挂载边界**：配置全局 `skills_dir` 后，`bash` 启动容器时除挂载工作区至 `/workspace` 外，还会将宿主机技能目录读写挂载至 `/skills`（前置校验目录存在性，防止 Docker 在宿主机错误路径上静默创建空目录）；而宿主机侧的 `base` 工具组（`read_file` 等）与 `image` 工具组（`view_image`）仍严格限制在 `workspace_dir`（及会话 `assets/`）内，阅读 `SKILL.md` 与执行技能脚本统一约定通过 `bash` 完成。
 - **目标会话寻址校验**：`subagent.py` 唤醒已有 `session_id` 时，校验目标目录必须位于 `SESSIONS_DIR` 直接子目录且存在 `meta.json`，同时校验 `not kernel.is_running(session_id)`。
 
-### 3.2 外部提供商与模型挡位契约
+### 3.2 命令执行引擎契约（`bash` 容器沙箱 vs `powershell` 宿主机）
+
+Harness 将命令执行拆分为环境语义明确、按会话勾选隔离的两个独立工具组，依靠工具函数名本身引导模型区分 POSIX Bash 与 Windows PowerShell 7 语法：
+
+| 工具组 / 函数 | 执行环境 | 参数签名 | 核心边界与适用场景 |
+| --- | --- | --- | --- |
+| `bash` | 按会话隔离的 `--rm` Linux Docker 容器（`msh-{session_id}`） | `bash(command, timeout=30, background=False)` | 挂载工作区至 `/workspace`（及可选 `skills_dir` 至 `/skills`）；支持后台常驻运行，适合跨平台开发与轻量 Subagent 隔离探索 |
+| `powershell` | 当前工作区所在的 Windows 宿主机（PowerShell 7 `pwsh`） | `powershell(command, timeout=30)` | 直接访问宿主机工具链与桌面/Win32 环境；不设 `background` 参数以防宿主机残留无容器兜底的后台僵尸进程 |
+
+1. **`bash` 容器生命周期与输出保护（`tools/bash.py`）**：
+   - **按需启动与自愈清理**：模块维护进程内 `active_containers` 集合；每次执行前通过 `docker inspect` 检查容器存活，未运行则自动拉起（`sleep infinity`），在会话删除、Subagent 唤醒发生工作区变更或 `msh` 服务退出时统一执行 `docker rm -f` 彻底销毁。
+   - **后台运行与超时截断**：`background=True` 时通过 `docker exec -d` 将输出重定向至容器内 `/tmp/bg_<hex>.log` 并立即返回日志路径；前台命令通过容器内 `timeout` 控制时长（退出码 `124` 识别超时），分离返回 `stdout:` 与 `stderr:`，单流超过 `10000` 字符时执行首尾各 `5000` 字符的纯内存中间截断。
+2. **`powershell` 宿主机执行、编码兼容与超长懒落盘（`tools/powershell.py`）**：
+   - **静默无窗启动与防挂起**：以 `CREATE_NO_WINDOW`、`stdin=subprocess.DEVNULL` 启动 `pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text`，前置执行 `$ProgressPreference = 'SilentlyContinue'` 抑制进度条 CLIXML 噪音，并注入 `NO_COLOR=1` 消除 ANSI 颜色转义码。
+   - **中文编码双保险**：前置将 `$OutputEncoding` 与控制台输入/输出编码统一设为无 BOM 的 UTF-8（配合 `PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`）；Python 侧 `decode_bytes()` 优先整块按 `utf-8` 解码，遇个别硬编码输出非 UTF-8 的原生老程序时按行降级至 `gbk` 解码，防止单行异常破坏整段中文。
+   - **超时连根强杀进程树**：捕获 `subprocess.TimeoutExpired` 后调用 `taskkill /F /T /PID <pid>` 递归终止整棵子进程树（防止衍生孤儿进程），随后二次 `communicate()` 抢救超时前已写入管道的输出。
+   - **输出流合并与按需懒落盘**：子进程以 `stderr=subprocess.STDOUT` 将标准输出与错误流按真实打印时序合并为单一 `output:` 流；输出 `<= 10000` 字符时纯内存返回（不提前创建空目录），仅当 `> 10000` 字符（含超时抢救分支）时懒创建当前会话的 `powershell_outputs/` 目录，现场扫描已有 `*.txt` 最大序号 `+ 1` 写入五位序号文件（如 `00001.txt`，显式 `utf-8` 无 BOM），并在首尾各 `5000` 字符中间注入客观截断提示（省略字数、单次上限与完整文件绝对路径）供模型按需检索或切片回读。
+
+### 3.3 外部提供商与模型挡位契约
 
 涉及第三方接口或模型挡位映射的工具模块，将厂商请求与长模型名细节收敛在模块顶部或底层适配函数中：
 
@@ -82,7 +100,7 @@ def bash(command: str, timeout: int = 30, background: bool = False) -> str:
 | `tools/image.py` | `model_map` + `generate(...)` | 屏蔽生图接口细节，返回 `[{"bytes": bytes, "media_type": str}, ...]` 或 `"错误：..."` |
 | `tools/subagent.py` | `SUBAGENT_MAP` | 启动时读取 `subagents.yaml` 并固定工具描述，新建子会话时将显式指定的挡位映射为具体的 OpenRouter `model` 与锁定 `provider` |
 
-### 3.3 `subagent` 工具交互与类 HTTP 报文契约
+### 3.4 `subagent` 工具交互与类 HTTP 报文契约
 
 `subagent` 工具赋予 Agent 像人类操作 Web UI 一样创建、配置和驱动独立会话的能力：
 

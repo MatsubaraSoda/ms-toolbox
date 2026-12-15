@@ -72,7 +72,7 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web �
 - **多会话并发与同构 Subagent 委派**：所有会话均由内核全局活跃进程表统一托管，支持模块化 Agent 预设（`agents.yaml`）、自定义子会话模型挡位（`subagents.yaml`）与会话复制、重命名、删除；主 Agent 可调用 `subagent` 工具创建或唤醒独立会话执行调查与验证（仅将最终结论带回主对话），派生的子会话实时浮现在左侧边栏，支持随时点开围观流式推理或人工无缝接管。
 - **流式输出、思考强度切换与富文本渲染**：支持模型思考链（`reasoning`）与正文的 SSE 实时流式输出（可通过 `stream` 配置切换），支持配置思考强度（`effort`）顶层基线并通过 `configuration_update` 在不破坏前缀 KV 缓存的前提下中途变档；内置本地 `markdown-it` 与 `MathJax 4`，支持折叠查看思考过程与分类工具调用详情，支持离线渲染 LaTeX 数学公式。
 - **多模态图片交互（输入 / 生图 / 看图）**：支持选择本地图片或直接从剪贴板粘贴截图发送（自动压缩编码并落盘至当前会话 `assets/` 目录回显），同时内置生图预览与按需读取图片供模型查看的多模态工具链。
-- **三件套存档与完整留痕**：所有会话平铺保存在 `harness/sessions/{时间戳}_{uuid}/` 下，分离维护配置元数据 `meta.json`、前端展示轨 `ui_messages.json` 与模型协议轨 `api_messages.json`，并按五位序号落盘每次原始请求与响应流水 `http_logs/00001.json` 及异常堆栈 `error.txt`。
+- **三件套存档与完整留痕**：所有会话平铺保存在 `harness/sessions/{时间戳}_{uuid}/` 下，分离维护配置元数据 `meta.json`、前端展示轨 `ui_messages.json` 与模型协议轨 `api_messages.json`，并按五位序号落盘每次原始请求与响应流水 `http_logs/00001.json`、按需懒落盘超长命令输出 `powershell_outputs/00001.txt` 及异常堆栈 `error.txt`。
 - **对话控制（停止 / 继续 / 回溯）**：运行期间点击 `⏹` 随时中断（支持父会话取消信号沿 Subagent 调用链自动穿透关停，也支持单独停止某个子会话），遇到手动停止、达到最大步数（`max_steps`）或请求报错时支持一键继续/重试；每轮 `user` 消息通过 `rewind_to` 锚点精确关联双轨历史，支持点击 `↩` 一键回溯截断并将原文本回填输入框。
 - **工作区与容器沙箱**：文件操作工具严格限制在当前会话的 `workspace_dir` 内，自动拦截越界路径访问并返回相对路径提示；命令行工具运行在按会话隔离的 `--rm` Docker 容器（`msh-{session_id}`）中（挂载当前工作区至 `/workspace`，若配置了全局 `skills_dir` 则额外读写挂载至 `/skills`），执行命令前按需检查容器存活状态并自动自愈重拉，在会话删除、工作区变更或服务退出时自动清理。
 
@@ -87,7 +87,7 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web �
 | `base` | `write_file` | 创建新文件或覆盖写入完整文件内容 |
 | `base` | `edit_file` | 通过精确匹配 `old_str` 并替换为 `new_str` 对文件做局部修改 |
 | `bash` | `bash` | 在挂载当前工作区（及可选全局 `skills_dir` 至 `/skills`）的 Docker 容器（镜像由 `docker_image` 配置）中执行 Bash 命令（首次调用自动启动容器，支持自定义超时时间与后台常驻运行） |
-| `powershell` | `powershell` | 在当前工作区所在的 Windows 宿主机上执行 PowerShell 7（`pwsh`）命令（支持自定义超时时间，超时自动终止整棵子进程树） |
+| `powershell` | `powershell` | 在当前工作区所在的 Windows 宿主机上执行 PowerShell 7（`pwsh`）命令（支持自定义超时时间、超时自动终止整棵子进程树，超长输出按需落盘供回读） |
 | `web` | `web_search` | 在互联网上搜索关键词，返回相关网页的标题、链接与摘要（JSON 数组格式） |
 | `web` | `web_fetch` | 提取指定 URL 网页的正文内容（Markdown 格式） |
 | `image` | `generate_image` | 调用生图模型生成图片并落盘至当前会话 `assets/`，在前端直接展开预览 |
@@ -118,7 +118,7 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web �
   - `utils.py`：提供统一封装返回值的 `ToolResult`，以及基于 `docstring_parser` 解析 Google 风格 Docstring 自动生成 JSON Schema 的 `function_to_tool()`。
   - `base.py`：实现 4 个基础文件操作函数，通过 `resolve_workspace_path` 校验工作区边界并统一使用相对路径反馈。
   - `bash.py`：按会话管理 `msh-{session_id}` Docker 容器的启动、命令执行（含超长输出首尾截断保护）与销毁。
-  - `powershell.py`：在当前工作区所在的 Windows 宿主机上执行 PowerShell 7 命令（含中文编码兼容、超长输出截断与超时子进程树清理）。
+  - `powershell.py`：在当前工作区所在的 Windows 宿主机上执行 PowerShell 7 命令（含中文编码兼容、输出流合并、超长输出按需落盘与超时子进程树清理）。
   - `web.py`：封装底层提供商（当前支持 Tavily）暴露 `web_search` 与 `web_fetch` 工具。
   - `image.py`：通过模型挡位映射调用生图接口落盘至 `assets/`，并提供支持双路径查找的 `view_image` 看图工具。
   - `subagent.py`：异步协程工具，基于真实 `session_id` 寻址并通过 `await kernel.run(session)` 驱动子会话，将最终结论或中断状态以类 HTTP 报文格式回传调用方。
@@ -133,5 +133,5 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web �
 | --- | --- |
 | **[内核调度与执行循环契约](./harness/kernel.md)** | LLM OS 四层边界、`build_request` 与 `run_agent_loop` 循环、`running_tasks` 并发与取消穿透、`add_listener` 广播及三端 `interrupt` 对称矩阵 |
 | **[会话存档与双轨消息契约](./harness/session.md)** | `sessions/` 三件套（`meta` / `ui_messages` / `api_messages`）结构、四类内容块、上游协议兼容写入约定及 `rewind_to` 双轨锚点回溯 |
-| **[工具开发与接入契约](./harness/tools.md)** | 同步/异步双模工具签名、Google Docstring 自动 Schema 解析、`ToolResult` 三字段契约、`subagent` 报文规范及新增工具组接入清单 |
+| **[工具开发与接入契约](./harness/tools.md)** | 同步/异步双模工具签名、Google Docstring 自动 Schema 解析、`ToolResult` 三字段契约、`bash` / `powershell` 命令执行规范、`subagent` 报文规范及新增工具组接入清单 |
 | **[Web UI 外壳与前端视图契约](./harness/webui.md)** | `webui.py` 单端口托管与内核挂载、WebSocket 三类消息协议、原生 CSS 嵌套隔离、Coordinator 单向数据流及 `#message-list` 增量流式渲染 |
