@@ -1,70 +1,60 @@
 # Batch 模块
 
-面向旗舰级大模型 Batch 端点（如 OpenRouter `/api/v1/batches`）的异步问答模块。
-每个批次仅提交 **1 个纯文本问题**（一问一答，不带 `tools`），最终将大模型的回答落盘为 Markdown 文件。
+面向旗舰级大模型 Batch 端点（如 OpenRouter `/api/v1/batches`）的异步单轮问答模块。
+每个批次提交 **1 个问题**（支持附加一个 Markdown/纯文本附件，不带 `tools`），最终将提问与回答分别落盘为 `question.md` 与 `answer.md`。
 
 ## 模块文件结构
 
 ```text
 src/ms_toolbox/batch/
-├── __init__.py      # 统一导出 submit, check, wait, list_batches
+├── __init__.py      # 统一导出 submit, check, wait, list_batches, get_batch_items
 ├── config.py        # 读取与同步 BATCH_DIR/config.yaml 配置
-└── client.py        # Batch 客户端交互与结果落盘实现
+├── client.py        # Batch 客户端交互、附件归档与结果落盘实现
+├── gui_ask.py       # batch-ask 提问窗口（基于 Gooey，仅提交 POST）
+└── gui_list.py      # batch-list 列表窗口（基于 wxPython，自动心跳刷新 + 打开 Markdown）
 ```
 
 ## 目录与落盘文件
 
-数据统一存放在 `BATCH_DIR`（`<user_config_dir>/ms-toolbox/batch/`）：
+数据统一存放在 `BATCH_DIR`（默认 `<user_config_dir>/ms-toolbox/batch/`，可通过环境变量 `MS_TOOLBOX_BATCH_DIR` 覆盖）：
 
 ```text
 BATCH_DIR/
 ├── config.yaml                      # 配置：model / url / api_key
-└── 20260415_173000_<uuid4>/         # 任务文件夹，文件夹名即 custom_id
+└── 20260416_173000_<uuid4>/         # 任务文件夹，文件夹名即 custom_id
+    ├── assets/                      # （可选）原样归档的附件副本，如 assets/notes.md
+    ├── meta.json                    # 任务元信息：{"title": "...", "attachment": "assets/..."}
+    ├── question.md                  # 完整提问文本（若含附件，在末尾以 <file name="..."> 拼接）
     ├── request.json                 # POST 发送的请求体
     ├── response.json                # POST / GET 返回的完整 JSON（含 batch_id 与 status）
     └── answer.md                    # 任务 completed 后提取出的回答
 ```
 
+- **标题允许重名**：底层始终以 `{YYYYMMDD_HHMMSS}_{uuid4}`（`custom_id`）作为唯一目录标识；`title` 保存在 `meta.json` 中（未填时自动截取问题首行）。
 - **判断是否已提交 POST**：看文件夹内是否存在 `response.json`。存在则代表服务端已受理，后续只发 `GET` 更新它，绝不重复 `POST`。
 - **判断是否结束**：看 `response.json` 的 `status` 是否在终态集合 `TERMINAL_STATUSES = {"completed", "failed", "expired", "cancelled"}` 中。
 
-## GET 状态处理
+## GUI 桌面入口
 
-| `status` | 客户端下一步 |
-|---|---|
-| `validating`、`in_progress`、`finalizing`、`cancelling` | 稍后再查，不必观察到每个阶段 |
-| `completed` | 停止轮询；检查 `request_counts.failed`，从 `results` 提取回答写入 `answer.md` |
-| `failed` | 停止轮询，查看 `error` |
-| `expired`、`cancelled` | 停止轮询，不假定有完整结果 |
+通过 `[project.scripts]` 提供两个职责分离的桌面窗口：
 
-轮询过程中若遇到 `HTTP 503`（刚创建完服务端尚未同步）或瞬时网络抖动（如 `SSLError`、`Timeout`），捕获异常等待下一轮重试即可，不中断循环。
+1. **`batch-ask`（提问窗口）**
+   - 基于 Gooey 构建，包含 **标题**、**附件**（Markdown/文本文件选择器）、**问题**（多行输入框）。
+   - **仅负责执行 `submit`（`POST`）**，提交成功后即可继续提下一个问题或关闭窗口，绝不在该窗口内轮询 `GET`。
+2. **`batch-list`（全部问题列表窗口）**
+   - 基于 `wxPython` 构建（外观对齐 Gooey 默认配色），按行展示所有已提交任务的 `时间`、`标题`、原始 `status` 以及 **`提问`**、**`回答`** 两个按钮（点击调用系统默认 Markdown 阅读器打开对应的 `question.md` / `answer.md`）。
+   - **智能心跳 + 手动刷新**：窗口打开期间默认每 15 秒检查一次；若存在未完成任务，在后台线程逐个执行单次 `check`（`GET`）并无闪烁更新界面；当所有任务均已进入终态时自动静默休眠（0 网络请求）。
+   - **关窗即停**：关闭 `batch-list` 窗口后计时器与进程立即退出，桌面无此窗口即代表后台没有任何轮询请求在运行。
 
 ## 核心函数（`ms_toolbox.batch`）
 
-实现在 `ms_toolbox.batch.client` 中，并通过 `ms_toolbox.batch` 顶层直接导出。所有函数统一围绕 **`custom_id: str`**（取餐号）交互，仅保留 4 个公开函数：
-
-1. **`submit(content: str) -> str`**（下单）
-   生成 `custom_id`（`{YYYYMMDD_HHMMSS}_{uuid4}`），创建任务目录并写入 `request.json`，发送一次 `POST` 请求，将返回结果写入 `response.json`，最后返回 `custom_id`。
-2. **`check(custom_id: str) -> dict`**（问一次做好没）
-   读取对应目录下的 `response.json` 获取服务端 `batch_id`，调用一次 `GET` 接口并覆盖更新 `response.json`。若最新状态为 `completed` 且尚未生成 `answer.md`，则提取回答写入 `answer.md`。返回最新的响应字典。
-3. **`wait(custom_id: str, interval: int = 10) -> dict`**（在店里等餐）
-   在 `while True` 循环中每隔 `interval` 秒调用一次 `check(custom_id)`，捕获网络抖动与 `503` 错误自动重试，直到 `status` 进入终态后退出循环并返回响应字典。
-4. **`list_batches(show_done: bool = False) -> list[str]`**（查看取餐号列表）
-   扫描 `BATCH_DIR` 下所有已提交（存在 `response.json`）的任务文件夹，返回 `custom_id` 字符串列表：
-   - `show_done=False`（默认）：仅返回尚未完成的任务；**理想情况下（所有任务均已处理完毕）返回空列表 `[]`**。
-   - `show_done=True`：返回全部已提交任务，且**未完成的排在前面，已完成的排在后面**。
-
-## 使用示例
-
-```python
-from ms_toolbox.batch import check, list_batches, submit, wait
-
-# 1. 默认工作流：下单 -> 等餐直到生成 answer.md（中途可随时 Ctrl+C）
-cid = submit("脑筋急转弯：什么门不能关？")
-wait(cid)
-
-# 2. 关掉程序后重新回来，拉取所有尚未完成的任务（全部完成时 list_batches() 为 []）
-tasks = list_batches()
-for t in tasks:
-    check(t)
-```
+1. **`submit(content: str, *, title: str = "", attachment: str | Path | None = None) -> str`**
+   生成 `custom_id`，若有附件则拷贝至 `assets/` 并以 `<file name="...">` 拼入正文末尾，写入 `meta.json`、`question.md`、`request.json`，发送一次 `POST` 请求并将返回结果写入 `response.json`，返回 `custom_id`。
+2. **`check(custom_id: str) -> dict`**
+   读取 `response.json`（若已是终态则直接返回，不再发网络请求），调用一次 `GET` 接口覆盖更新 `response.json`。若最新状态为 `completed` 则提取回答写入 `answer.md`。
+3. **`wait(custom_id: str, interval: int = 10) -> dict`**
+   每隔 `interval` 秒循环调用 `check(custom_id)`，自动容忍 `HTTP 503` 与瞬时网络抖动，直到进入终态后返回响应字典。
+4. **`list_batches(show_done: bool = False) -> list[str]`**
+   扫描 `BATCH_DIR` 下已提交的任务文件夹并返回 `custom_id` 列表；默认仅返回未完成任务（全部完成时为 `[]`）。
+5. **`get_batch_items(show_done: bool = True) -> list[dict]`**
+   返回供列表界面展示的任务摘要字典列表（含 `custom_id`、`title`、`status`、`is_done`、`question_md`、`answer_md`），未完成任务置顶，同组内按提交时间倒序排列。
