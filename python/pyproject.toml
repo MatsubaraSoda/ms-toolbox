@@ -28,6 +28,8 @@ dev = [
 ]
 
 [project.scripts]
+batch-ask = "ms_toolbox.batch.gui_ask:main"
+batch-list = "ms_toolbox.batch.gui_list:main"
 msh = "ms_toolbox.harness.main:run"
 pdf-extract = "ms_toolbox.pdf.main:main"
 
