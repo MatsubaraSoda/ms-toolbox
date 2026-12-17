@@ -16,6 +16,7 @@ uv tool install ms-toolbox
 - **[PDF 工具](docs/pdf.md)** — PDF 瑞士军刀
 - **[Tag 工具](docs/tag.md)** — Comfyui 提示词生成与加工
 - **[Harness](docs/harness.md)** — Toy 级个人 Harness 工具
+- **[VoiceType](docs/voicetype.md)** — 面向 AI 对话的桌面语音转文字输入工具
 
 ## 本地开发
 
