@@ -453,7 +453,7 @@ class GlobalHotkeyListener:
         on_action: Callable[[str], None],
     ) -> None:
         self._bindings = bindings
-        self._id_to_action = {b.hotkey_id: b.action for b in bindings}
+        self._id_to_binding = {b.hotkey_id: b for b in bindings}
         self._on_action = on_action
         self._thread: threading.Thread | None = None
         self._thread_id: int | None = None
@@ -514,9 +514,10 @@ class GlobalHotkeyListener:
                 if ret <= 0:
                     break
                 if msg.message == WM_HOTKEY:
-                    action = self._id_to_action.get(int(msg.wParam))
-                    if action is not None:
-                        self._on_action(action)
+                    binding = self._id_to_binding.get(int(msg.wParam))
+                    if binding is not None:
+                        mask_hotkey_modifiers(binding.modifiers)
+                        self._on_action(binding.action)
         except BaseException as exc:
             self._startup_error = exc
             self._ready_event.set()
@@ -566,6 +567,16 @@ def _fill_vk_event(inp: INPUT, vk: int, *, key_up: bool, extended: bool = False)
     inp.u.ki.dwFlags = flags
     inp.u.ki.time = 0
     inp.u.ki.dwExtraInfo = 0
+
+
+def mask_hotkey_modifiers(modifiers: int) -> None:
+    """触发含 Alt/Win 的全局热键瞬间注入一对 0xE8 掩护键，防止松开 Alt 时激活窗口菜单栏抢走输入框焦点。"""
+    if not (modifiers & (MOD_ALT | MOD_WIN)):
+        return
+    arr = (INPUT * 2)()
+    _fill_vk_event(arr[0], VK_MENU_MASK, key_up=False)
+    _fill_vk_event(arr[1], VK_MENU_MASK, key_up=True)
+    user32.SendInput(2, arr, ctypes.sizeof(INPUT))
 
 
 def _fill_unicode_event(inp: INPUT, code_unit: int, *, key_up: bool) -> None:
