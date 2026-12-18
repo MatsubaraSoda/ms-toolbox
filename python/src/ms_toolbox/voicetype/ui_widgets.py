@@ -1,4 +1,4 @@
-"""仿 Win+H 悬浮面板的 Windows 11 Fluent 配色、应用图标与自绘按钮零件集。"""
+"""仿 Win+H 悬浮面板的 Windows 11 Fluent 配色与自绘按钮零件集。"""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from enum import Enum
 import math
 
-from PySide6.QtCore import QEasingCurve, QRect, QRectF, Qt, QTimer, QVariantAnimation
-from PySide6.QtGui import QColor, QFont, QIcon, QMouseEvent, QPainter, QPen, QPixmap
+from PySide6.QtCore import QEasingCurve, QRectF, Qt, QTimer, QVariantAnimation
+from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import QPushButton, QWidget
 
 ICON_MIC_OUTLINE = "\uE720"
@@ -15,7 +15,6 @@ ICON_MIC_SOLID = "\uEC71"
 ICON_PAUSE = "\uF8AE"
 ICON_SETTINGS = "\uE713"
 ICON_SEND = "\uE724"
-ICON_MINIMIZE = "\uE921"
 ICON_CLOSE = "\uE711"
 ICON_RESET = "\uE777"
 
@@ -85,23 +84,6 @@ def draw_soft_shadow(
     painter.restore()
 
 
-def build_app_icon() -> QIcon:
-    """动态绘制任务栏 Fluent 圆角蓝底麦克风图标（零外部 .ico 文件依赖）。"""
-    pix = QPixmap(64, 64)
-    pix.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pix)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(ACCENT_BLUE)
-    p.drawRoundedRect(QRectF(4, 4, 56, 56), 14.0, 14.0)
-    p.setFont(QFont("Segoe Fluent Icons", 24))
-    p.setPen(QColor("#FFFFFF"))
-    p.drawText(QRect(0, 0, 64, 64), int(Qt.AlignmentFlag.AlignCenter), ICON_MIC_SOLID)
-    p.end()
-    return QIcon(pix)
-
-
 class _HoverButton(QPushButton):
     """无焦点自绘按钮公共基类（统一维护悬停与按下重绘状态）。"""
 
@@ -136,28 +118,22 @@ class _HoverButton(QPushButton):
 
 
 class TitleBarButton(_HoverButton):
-    """28px 标题栏右上角小图标按钮（复用于 [—] 最小化与 [✕] 关闭退出）。"""
+    """28px 标题栏右上角小图标按钮（仿原生 Win+H 柔和浅灰圆角悬停样式）。"""
 
-    def __init__(self, glyph: str, object_name: str, accessible_name: str, is_close: bool, parent: QWidget) -> None:
+    def __init__(self, glyph: str, object_name: str, accessible_name: str, parent: QWidget) -> None:
         super().__init__(object_name, accessible_name, 24, 22, parent)
         self._glyph = glyph
-        self._is_close = is_close
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-        fg = QColor("#3B3B3B")
         if self._pressed or self._hovered:
             p.setPen(Qt.PenStyle.NoPen)
-            if self._is_close:
-                p.setBrush(QColor("#B12618") if self._pressed else ERROR_RED)
-                fg = QColor("#FFFFFF")
-            else:
-                p.setBrush(QColor(0, 0, 0, 22 if self._pressed else 13))
+            p.setBrush(QColor(0, 0, 0, 22 if self._pressed else 13))
             p.drawRoundedRect(QRectF(1, 1, self.width() - 2, self.height() - 2), 4.0, 4.0)
         p.setFont(QFont("Segoe Fluent Icons", 8))
-        p.setPen(fg)
+        p.setPen(QColor("#3B3B3B"))
         p.drawText(self.rect(), int(Qt.AlignmentFlag.AlignCenter), self._glyph)
 
 

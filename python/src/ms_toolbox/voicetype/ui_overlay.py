@@ -1,4 +1,4 @@
-"""仿 Win+H 悬浮状态气泡、设置菜单、主控卡片与顶层无焦点窗口（支持 [—] 最小化与 [✕] 退出）。"""
+"""仿 Win+H 悬浮状态气泡、设置菜单、主控卡片与顶层无焦点工具浮窗（点击 [✕] 静默隐藏）。"""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from ms_toolbox.voicetype.ui_widgets import (
     ERROR_RED,
     ICON_CLOSE,
     ICON_DISABLED,
-    ICON_MINIMIZE,
     ICON_RESET,
     ICON_SEND,
     ICON_SETTINGS,
@@ -26,18 +25,18 @@ from ms_toolbox.voicetype.ui_widgets import (
     MicHeroButton,
     TitleBarButton,
     UIViewModel,
-    build_app_icon,
     draw_soft_shadow,
 )
 
 
 class CalloutBubble(QWidget):
-    """头顶自适应宽度状态气泡（带无缝朝下三角尖角与错误警示徽标）。"""
+    """头顶自适应宽度状态气泡（正常态严格单行胶囊，报错态带警示徽标多行左对齐）。"""
 
     SHADOW_MARGIN = 10
     BEAK_WIDTH = 14.0
     BEAK_HEIGHT = 7.0
     RADIUS = 8.0
+    MAX_SINGLE_LINE_WIDTH = 224
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -45,21 +44,35 @@ class CalloutBubble(QWidget):
         self.setAccessibleName("状态提示气泡")
         self._text = ""
         self._is_error = False
+        self._multiline = False
         self._text_font = QFont("Microsoft YaHei UI", 9)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
     def set_content(self, text: str, is_error: bool = False) -> None:
-        self._text = text.strip()
+        raw = text.strip()
         self._is_error = is_error
-        self.setAccessibleDescription(self._text)
-        if not self._text:
+        self.setAccessibleDescription(raw)
+        if not raw:
+            self._text = ""
+            self._multiline = False
             self.hide()
             return
+
         fm = QFontMetrics(self._text_font)
-        icon_extra = 24 if self._is_error else 0
-        bound = fm.boundingRect(QRect(0, 0, 236 - icon_extra, 200), int(Qt.TextFlag.TextWordWrap), self._text)
-        box_w = max(84, bound.width() + icon_extra + 4) + 30
-        box_h = max(20, bound.height() + 2) + 20
+        if self._is_error or "\n" in raw:
+            self._text = raw
+            icon_extra = 24 if self._is_error else 0
+            bound = fm.boundingRect(QRect(0, 0, 236 - icon_extra, 200), int(Qt.TextFlag.TextWordWrap), self._text)
+            self._multiline = self._is_error or bound.height() > fm.lineSpacing() + 4
+            box_w = max(84, bound.width() + icon_extra + 4) + 30
+            box_h = max(20, bound.height() + 2) + 20
+        else:
+            self._text = fm.elidedText(raw, Qt.TextElideMode.ElideRight, self.MAX_SINGLE_LINE_WIDTH)
+            self._multiline = False
+            text_w = fm.horizontalAdvance(self._text)
+            box_w = max(84, text_w + 4) + 30
+            box_h = max(20, fm.height() + 2) + 20
+
         self.setFixedSize(box_w + self.SHADOW_MARGIN * 2, box_h + int(self.BEAK_HEIGHT) + self.SHADOW_MARGIN * 2)
         self.show()
         self.update()
@@ -117,9 +130,12 @@ class CalloutBubble(QWidget):
             p.drawLine(QPointF(c.x() + d, c.y() - d), QPointF(c.x() - d, c.y() + d))
             text_rect = inner.adjusted(24, 0, 0, 0)
             align = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap)
+        elif self._multiline:
+            text_rect = inner
+            align = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap)
         else:
             text_rect = inner
-            align = int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap)
+            align = int(Qt.AlignmentFlag.AlignCenter)
 
         p.setFont(self._text_font)
         p.setPen(TEXT_PRIMARY)
@@ -140,7 +156,7 @@ class SettingsMenuPopup(QWidget):
         self.setAccessibleName("设置菜单")
         self._can_reset = True
         self._hover_reset = False
-        self.setFixedSize(176 + self.SHADOW_MARGIN * 2, 46 + self.SHADOW_MARGIN * 2)
+        self.setFixedSize(172 + self.SHADOW_MARGIN * 2, 46 + self.SHADOW_MARGIN * 2)
         self.setMouseTracking(True)
 
     def set_can_reset(self, enabled: bool) -> None:
@@ -196,10 +212,9 @@ class SettingsMenuPopup(QWidget):
 
 
 class HeaderDragBar(QWidget):
-    """顶部 28px 拖拽标题栏：严格仅此区域响应窗口拖动，右上角并排 [—] 与 [✕]。"""
+    """顶部 28px 拖拽标题栏：严格仅此区域响应窗口拖动，右上角仅保留 [✕] 隐藏按钮。"""
 
-    minimize_clicked = Signal()
-    close_clicked = Signal()
+    hide_clicked = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -211,16 +226,12 @@ class HeaderDragBar(QWidget):
         self._drag_start_win = (0, 0)
         self._hovered = False
 
-        self.btn_minimize = TitleBarButton(ICON_MINIMIZE, "BtnMinimize", "最小化到任务栏", False, self)
-        self.btn_close = TitleBarButton(ICON_CLOSE, "BtnClose", "退出程序", True, self)
-        self.btn_minimize.clicked.connect(self.minimize_clicked.emit)
-        self.btn_close.clicked.connect(self.close_clicked.emit)
+        self.btn_hide = TitleBarButton(ICON_CLOSE, "BtnHide", "隐藏悬浮面板", self)
+        self.btn_hide.clicked.connect(self.hide_clicked.emit)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        close_x = self.width() - self.btn_close.width() - 5
-        self.btn_minimize.move(close_x - self.btn_minimize.width() - 2, 3)
-        self.btn_close.move(close_x, 3)
+        self.btn_hide.move(self.width() - self.btn_hide.width() - 5, 3)
 
     def enterEvent(self, _event) -> None:
         self._hovered = True
@@ -313,12 +324,12 @@ class MainControlCard(QWidget):
 
 
 class VoiceTypeOverlay(QWidget):
-    """顶层无边框、无焦点置顶、支持任务栏最小化的 VoiceType 悬浮面板窗口。"""
+    """顶层无边框、无焦点置顶、不占任务栏图标的 VoiceType 悬浮面板窗口。"""
 
     record_pause_requested = Signal()
     send_requested = Signal()
     reset_requested = Signal()
-    close_requested = Signal()
+    hide_requested = Signal()
 
     CANVAS_WIDTH = 316
     CANVAS_HEIGHT = 224
@@ -328,7 +339,6 @@ class VoiceTypeOverlay(QWidget):
         super().__init__(None)
         self.setObjectName("VoiceTypeOverlay")
         self.setWindowTitle("VoiceType")
-        self.setWindowIcon(build_app_icon())
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -347,8 +357,7 @@ class VoiceTypeOverlay(QWidget):
         self._vm = UIViewModel()
         self._animate = True
 
-        self.card.header.minimize_clicked.connect(self.minimize_to_taskbar)
-        self.card.header.close_clicked.connect(self._on_close_clicked)
+        self.card.header.hide_clicked.connect(self.hide_panel)
         self.card.btn_mic.clicked.connect(self._on_mic_clicked)
         self.card.btn_send.clicked.connect(self._on_send_clicked)
         self.card.btn_settings.clicked.connect(self._on_settings_clicked)
@@ -356,6 +365,8 @@ class VoiceTypeOverlay(QWidget):
 
         self._reposition_elements()
         self.apply_view_model(self._vm)
+        # 在首次 show() 前预先挂载 WS_EX_TOOLWINDOW，避免首帧在任务栏出现图标闪烁
+        win32.apply_noactivate_toolwindow_topmost(int(self.winId()))
 
     def place_at_bottom_center(self) -> None:
         """将面板放置在主显示器工作区底部居中位置。"""
@@ -364,20 +375,23 @@ class VoiceTypeOverlay(QWidget):
             avail = screen.availableGeometry()
             self.move(avail.center().x() - self.width() // 2, avail.bottom() - self.height() - 48)
 
-    def minimize_to_taskbar(self) -> None:
-        """收起设置菜单并将面板静默最小化进任务栏（不干扰前台输入框焦点）。"""
+    def hide_panel(self) -> None:
+        """收起可能打开的设置菜单并静默隐藏悬浮面板，同时通知控制器处理状态联动。"""
         if self._vm.settings_open:
             self._vm.settings_open = False
             self.apply_view_model(self._vm, animate=self._animate)
-        win32.minimize_noactivate(int(self.winId()))
+        self.hide()
+        self.hide_requested.emit()
 
-    def ensure_restored_noactivate(self) -> None:
-        """当面板处于最小化或隐藏态时，无焦点弹回桌面并恢复置顶。"""
-        win32.restore_noactivate(int(self.winId()))
+    def ensure_shown_noactivate(self) -> None:
+        """当面板处于隐藏态时，无焦点静默唤回桌面并恢复置顶（保护前台输入框光标）。"""
+        if not self.isVisible():
+            self.show()
+        win32.show_noactivate(int(self.winId()))
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        win32.apply_noactivate_taskbar_topmost(int(self.winId()))
+        win32.apply_noactivate_toolwindow_topmost(int(self.winId()))
 
     def nativeEvent(self, event_type, message):
         if event_type in (b"windows_generic_MSG", "windows_generic_MSG"):
@@ -410,10 +424,10 @@ class VoiceTypeOverlay(QWidget):
         self.card.move(card_x, card_y)
         top_y = card_y + self.card.SHADOW_MARGIN - self.POPUP_GAP
 
-        if self.bubble.isVisible():
+        if not self.bubble.isHidden():
             bx = (self.CANVAS_WIDTH - self.bubble.width()) // 2
             self.bubble.move(bx, max(0, top_y - (self.bubble.height() - self.bubble.SHADOW_MARGIN)))
-        if self.settings_popup.isVisible():
+        if not self.settings_popup.isHidden():
             sx = card_x + self.card.SHADOW_MARGIN - self.settings_popup.SHADOW_MARGIN
             self.settings_popup.move(sx, max(0, top_y - (self.settings_popup.height() - self.settings_popup.SHADOW_MARGIN)))
 
@@ -437,7 +451,3 @@ class VoiceTypeOverlay(QWidget):
         self._vm.settings_open = False
         self.apply_view_model(self._vm, animate=self._animate)
         self.reset_requested.emit()
-
-    def _on_close_clicked(self) -> None:
-        self.close_requested.emit()
-        self.close()

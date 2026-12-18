@@ -2,7 +2,7 @@
 
 集中封装四大系统能力，其余业务模块零 ctypes 接触：
 1. 单实例命名互斥锁（SingleInstanceLock）
-2. 无焦点置顶任务栏窗口样式、静默最小化与唤醒、跨屏物理坐标拖动
+2. 无焦点置顶工具浮窗样式（不占任务栏与 Alt+Tab 图标）、静默唤醒与跨屏物理坐标拖动
 3. YAML 快捷键字符串解析与独立后台线程全局热键监听（GlobalHotkeyListener）
 4. 无剪贴板污染的 Unicode 瞬时上屏（SendInput + 0xE8 MenuMaskKey 三明治屏蔽）
 """
@@ -47,7 +47,6 @@ SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 
 SW_SHOWNOACTIVATE = 4
-SW_SHOWMINNOACTIVE = 7
 
 WM_QUIT = 0x0012
 WM_MOUSEACTIVATE = 0x0021
@@ -165,8 +164,6 @@ user32.SetWindowPos.argtypes = [
 user32.SetWindowPos.restype = wintypes.BOOL
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.ShowWindow.restype = wintypes.BOOL
-user32.IsIconic.argtypes = [wintypes.HWND]
-user32.IsIconic.restype = wintypes.BOOL
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.IsWindowVisible.restype = wintypes.BOOL
 user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
@@ -250,17 +247,17 @@ class SingleInstanceLock:
 
 
 # ============================================================================
-# 2. 无焦点任务栏窗口、静默最小化/唤醒与物理坐标拖动
+# 2. 无焦点工具浮窗（隐藏任务栏图标）、静默唤醒与物理坐标拖动
 # ============================================================================
 
 
-def apply_noactivate_taskbar_topmost(hwnd: int) -> None:
-    """设置窗口置顶、在任务栏显示图标，且鼠标点击绝不抢夺前台输入框焦点。"""
+def apply_noactivate_toolwindow_topmost(hwnd: int) -> None:
+    """设置窗口置顶、作为工具浮窗隐藏任务栏与 Alt+Tab 图标，且点击绝不抢夺前台焦点。"""
     if not hwnd:
         return
     h = wintypes.HWND(hwnd)
     ex_style = user32.GetWindowLongPtrW(h, GWL_EXSTYLE)
-    target = (ex_style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST
+    target = (ex_style & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST
     if target != ex_style:
         user32.SetWindowLongPtrW(h, GWL_EXSTYLE, LONG_PTR(target))
     user32.SetWindowPos(
@@ -274,25 +271,14 @@ def apply_noactivate_taskbar_topmost(hwnd: int) -> None:
     )
 
 
-def is_window_minimized(hwnd: int) -> bool:
-    """判断窗口当前是否处于任务栏最小化状态。"""
-    return bool(hwnd and user32.IsIconic(wintypes.HWND(hwnd)))
-
-
-def minimize_noactivate(hwnd: int) -> None:
-    """将窗口静默最小化收进任务栏，不干扰当前活动窗口焦点。"""
-    if hwnd:
-        user32.ShowWindow(wintypes.HWND(hwnd), SW_SHOWMINNOACTIVE)
-
-
-def restore_noactivate(hwnd: int) -> None:
-    """当窗口处于最小化或隐藏态时，无焦点将其弹回桌面并恢复置顶（保护输入框光标）。"""
+def show_noactivate(hwnd: int) -> None:
+    """无焦点静默显示窗口并确保工具浮窗置顶样式（保护前台输入框光标）。"""
     if not hwnd:
         return
     h = wintypes.HWND(hwnd)
-    if user32.IsIconic(h) or not user32.IsWindowVisible(h):
+    if not user32.IsWindowVisible(h):
         user32.ShowWindow(h, SW_SHOWNOACTIVATE)
-        apply_noactivate_taskbar_topmost(hwnd)
+    apply_noactivate_toolwindow_topmost(hwnd)
 
 
 def get_cursor_physical_pos() -> tuple[int, int]:

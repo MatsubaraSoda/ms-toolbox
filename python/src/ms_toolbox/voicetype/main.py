@@ -30,7 +30,7 @@ def _format_mmss(seconds: float) -> str:
     return f"{sec // 60:02d}:{sec % 60:02d}"
 
 
-def _preview_text(text: str, limit: int = 16) -> str:
+def _preview_text(text: str, limit: int = 40) -> str:
     return (text[:limit] + "…") if len(text) > limit else text
 
 
@@ -56,6 +56,7 @@ class VoiceTypeController(QObject):
         self._text_cache: str = ""
         self._error_msg: str = ""
         self._last_mmss: str = ""
+        self._suppress_auto_type: bool = False
 
         self._tick_timer = QTimer(self)
         self._tick_timer.setInterval(250)
@@ -68,6 +69,7 @@ class VoiceTypeController(QObject):
         self._overlay.record_pause_requested.connect(self.handle_record_or_pause)
         self._overlay.send_requested.connect(self.handle_send)
         self._overlay.reset_requested.connect(self.handle_reset)
+        self._overlay.hide_requested.connect(self.handle_hide_requested)
 
         self._sync_ui()
 
@@ -86,12 +88,25 @@ class VoiceTypeController(QObject):
         self._asr_client.close()
 
     def _on_hotkey(self, action: str) -> None:
-        # 无论面板是否已最小化进任务栏，按下任意全局热键均无焦点将其唤回桌面
-        self._overlay.ensure_restored_noactivate()
+        # 无论面板是否已点击 [✕] 隐藏，按下任意全局热键均无焦点将其唤回桌面并立即执行动作
+        self._overlay.ensure_shown_noactivate()
         if action == ACTION_RECORD:
             self.handle_record_or_pause()
         elif action == ACTION_SEND:
             self.handle_send()
+
+    def handle_hide_requested(self) -> None:
+        """右上角 [✕] 隐藏联动：录音态自动暂停保音，转录态拦截本次自动打字仅入缓存。"""
+        if self._state == UIState.RECORDING:
+            self._recorder.pause()
+            self._tick_timer.stop()
+            self._state = UIState.PAUSED
+            dur = self._recorder.duration_seconds
+            print(f"[{_ts()}] [Hide] 面板已隐藏，自动暂停录音 (累计 {dur:.1f}s)")
+            self._sync_ui()
+        elif self._state == UIState.TRANSCRIBING:
+            self._suppress_auto_type = True
+            print(f"[{_ts()}] [Hide] 面板已隐藏，本次转录结果将仅存入缓存（跳过自动上屏）")
 
     def handle_record_or_pause(self) -> None:
         """动作 1 (Alt+Q / 中间主圆钮)：开启新录音、暂停录音或从暂停态尾部续录。"""
@@ -160,6 +175,7 @@ class VoiceTypeController(QObject):
                 return
 
             self._error_msg = ""
+            self._suppress_auto_type = False
             self._state = UIState.TRANSCRIBING
             self._sync_ui()
             print(f"[{_ts()}] [ASR] 正在提交 {dur:.1f}s 音频 ({len(wav_bytes) // 1024} KB) 请求云端转录...")
@@ -210,7 +226,9 @@ class VoiceTypeController(QObject):
             self._on_asr_failed("转录结果清洗后为空文本")
             return
 
-        # 单槽状态切换：清空 audio_buffer -> 写入 text_cache -> 回到 IDLE -> 立即打字上屏
+        # 单槽状态切换：清空 audio_buffer -> 写入 text_cache -> 回到 IDLE
+        suppress = self._suppress_auto_type
+        self._suppress_auto_type = False
         self._recorder.clear()
         self._text_cache = cleaned
         self._error_msg = ""
@@ -220,12 +238,16 @@ class VoiceTypeController(QObject):
         print(
             f"[{_ts()}] [ASR] 转录成功 ({result_obj.elapsed_ms:.0f}ms{cost_info}, {len(cleaned)}字): {cleaned}"
         )
-        self._type_to_active_window(cleaned, is_retype=False)
+        if suppress:
+            print(f"[{_ts()}] [Type] 面板在转录期间已隐藏，文本已存入缓存（未自动打字上屏）")
+        else:
+            self._type_to_active_window(cleaned, is_retype=False)
         self._sync_ui()
 
     def _on_asr_failed(self, err_msg: str) -> None:
         if self._state != UIState.TRANSCRIBING:
             return
+        self._suppress_auto_type = False
         # 网络或接口异常时绝不丢失已录音频，退回 PAUSED 允许一键重试
         self._state = UIState.PAUSED
         self._error_msg = err_msg
@@ -256,11 +278,11 @@ class VoiceTypeController(QObject):
         if self._state == UIState.RECORDING:
             return f"正在录音 {_format_mmss(self._recorder.duration_seconds)}", False
         if self._state == UIState.PAUSED:
-            return f"已暂停 · {_format_mmss(self._recorder.duration_seconds)} 音频待发送", False
+            return f"已暂停 {_format_mmss(self._recorder.duration_seconds)}", False
         if self._state == UIState.TRANSCRIBING:
             return "正在转录...", False
         if self._text_cache:
-            return f"已缓存 ({len(self._text_cache)}字): “{_preview_text(self._text_cache)}”", False
+            return f"已缓存 ({len(self._text_cache)}字): {_preview_text(self._text_cache)}", False
         return "", False
 
     def _sync_ui(self) -> None:
@@ -305,7 +327,7 @@ def run() -> None:
             Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
         )
         app = QApplication(sys.argv)
-        app.setQuitOnLastWindowClosed(True)
+        app.setQuitOnLastWindowClosed(False)
 
         api_key = str(cfg.get("api_key") or "").strip()
         key_status = "已就绪" if api_key else "未配置（发送时将提示填写 api_key）"
@@ -336,7 +358,6 @@ def run() -> None:
             controller.shutdown()
             sys.exit(1)
 
-        overlay.close_requested.connect(app.quit)
 
         # 允许终端 Ctrl+C (SIGINT) 立即平滑唤醒 Qt 主循环并触发退出清理
         sigint_timer = QTimer()
@@ -347,7 +368,7 @@ def run() -> None:
 
         overlay.place_at_bottom_center()
         overlay.show()
-        print("[VoiceType] 悬浮面板已就绪（点击右上角 [—] 最小化至任务栏，点击 [✕] 或按 Ctrl+C 退出）。")
+        print("[VoiceType] 悬浮面板已就绪（点击右上角 [✕] 隐藏面板，按快捷键自动唤出，按 Ctrl+C 退出）。")
 
         exit_code = app.exec()
     finally:
