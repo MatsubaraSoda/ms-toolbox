@@ -67,7 +67,8 @@ class OpenRouterASRClient:
         }
         headers = {
             "Authorization": f"Bearer {self._api_key}",
-            "X-OpenRouter-Title": "ms-toolbox voicetype",
+            "HTTP-Referer": "https://github.com/MatsubaraSoda/ms-toolbox",
+            "X-OpenRouter-Title": "ms-toolbox",
         }
 
         t0 = time.perf_counter()
