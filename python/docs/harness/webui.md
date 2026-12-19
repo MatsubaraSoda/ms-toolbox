@@ -70,7 +70,7 @@
 | `submit_chat` | 在输入框发送消息（含文本或图片附件） | `session_id`, `content`, `files`, `config`（仅新会话首条携带） | 新会话首条先回 `session_loaded`（目录无效回 `workspace_error`），随后经内核广播 `running_state`、`messages`、`stream_delta` |
 | `stop_chat` | 运行中点击 `⏹` 停止按钮 | `session_id` | 调用 `kernel.stop()`，触发 `messages` 与 `running_state` |
 | `continue_chat` | 点击中断提示框的「继续执行 / 点击重试」 | `session_id` | 弹出末尾中断块并调用 `kernel.start()`，触发 `running_state`、`messages`、`stream_delta` |
-| `update_config` | 右侧边栏编辑当前会话配置后点击保存 | `session_id`, `config` | `config_updated`（目录不存在回 `workspace_error`） |
+| `update_config` | 右侧边栏编辑当前会话配置后点击保存 | `session_id`, `config` | `config_updated`（目录不存在回 `workspace_error`；若变更工作区或取消勾选 `bash` 且存在活跃容器则自动销毁容器） |
 | `pick_dir` | 右侧边栏点击 `...` 选择工作区文件夹 | 无 | 选中目录后回 `dir_picked` |
 | `open_settings` | 点击左侧底部 `⚙ 设置` 打开 `config.yaml` | 无 | 无（直接调用系统默认编辑器） |
 | `open_agents` | 点击右侧 `agent` 栏 `⚙` 打开 `agents.yaml` | 无 | 无（直接调用系统默认编辑器） |
