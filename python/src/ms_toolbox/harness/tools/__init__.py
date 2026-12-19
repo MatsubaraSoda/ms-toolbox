@@ -21,7 +21,7 @@ BUILTIN_TOOLS = (
 SHELL_TOOLS = ("pwsh", "bash")
 
 
-def format_tools_doc(subagent_func, indent: str = "        ") -> str:
+def format_tools_doc(subagent_func, indent: str = "") -> str:
     """遍历 8 个扁平内置工具，自动提取函数名与首句简述，生成动态工具清单说明"""
     fs_tools = create_fs_tools(HostFS(""))
     tool_funcs = {
@@ -38,7 +38,7 @@ def format_tools_doc(subagent_func, indent: str = "        ") -> str:
     for name in BUILTIN_TOOLS:
         f = tool_funcs[name]
         desc = parse(f.__doc__).short_description.rstrip("。")
-        lines.append(f'{indent}- "{name}": {desc}')
+        lines.append(f'{indent}- `"{name}"`: {desc}')
     return "\n".join(lines)
 
 

@@ -81,7 +81,7 @@ def get_agents() -> list[dict]:
 
 
 def get_subagents() -> dict[str, dict]:
-    """读取 harness/subagents.yaml，返回有序的模型挡位映射表"""
+    """读取 harness/subagents.yaml，返回以 model 为键的可用子会话模型配置表"""
     if not SUBAGENTS_YAML.exists():
         HARNESS_DIR.mkdir(parents=True, exist_ok=True)
         SUBAGENTS_YAML.write_text("", encoding="utf-8")
@@ -92,11 +92,15 @@ def get_subagents() -> dict[str, dict]:
 
     subagents = {}
     for item in items:
-        if not item or not item.get("name") or not item.get("model"):
+        if not item or not item.get("model"):
             continue
 
-        subagents[str(item["name"])] = {
-            "model": str(item["model"]),
+        model_id = str(item["model"]).strip()
+        if not model_id:
+            continue
+
+        subagents[model_id] = {
+            "model": model_id,
             "provider": "" if item.get("provider") is None else str(item["provider"]),
             "effort": "" if item.get("effort") in (None, "default") else str(item["effort"]),
         }
