@@ -14,6 +14,7 @@ DEFAULT_HARNESS_CONFIG_YAML = """
 port: 8000
 max_steps: 5
 stream: true
+shell_max_output_chars: 50000
 docker_image:
 skills_dir:
 api_key: sk-xx
@@ -42,6 +43,12 @@ def get_harness_config() -> dict:
             yaml.dump(cfg, f)
 
     return cfg
+
+
+def get_shell_max_output_chars() -> int:
+    """获取 Shell 类工具单次返回的最大字符数（留空默认 50000）"""
+    raw = get_harness_config().get("shell_max_output_chars")
+    return 50000 if raw in (None, "") else int(raw)
 
 
 def get_agents() -> list[dict]:

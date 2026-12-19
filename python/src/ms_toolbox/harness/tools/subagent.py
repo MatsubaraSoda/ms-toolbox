@@ -112,7 +112,7 @@ def create_subagent_tool(workspace_dir: str):
             session.update_config(updates)
 
             workspace_changed = Path(old_workspace).resolve() != Path(workspace_dir).resolve()
-            if workspace_changed and session_id in active_containers:
+            if (workspace_changed or "bash" not in session.meta["tools"]) and session_id in active_containers:
                 await asyncio.to_thread(stop_container, session_id)
 
             if prompt:

@@ -81,7 +81,8 @@ def build_request(session: Session) -> tuple[dict, dict]:
         tool_names=meta["tools"],
         container_id=session.id,
         assets_dir=session.assets_dir,
-        powershell_outputs_dir=session.powershell_outputs_dir,
+        pwsh_outputs_dir=session.pwsh_outputs_dir,
+        bash_outputs_dir=session.bash_outputs_dir,
         workspace_dir=meta["workspace_dir"],
     )
     if tools:
@@ -107,10 +108,24 @@ async def run_agent_loop(
         if on_update:
             await on_update()
 
-    step = 0
+    # 进入主循环与发送网络请求前先组装请求外壳与工具表；
+    # 若工具配置校验不通过（如同时勾选了互斥的 pwsh 与 bash），直接记录 error 中断并提前返回
     try:
         request_base, tool_map = build_request(session)
+    except Exception as e:
+        err = traceback.format_exc()
+        print(err)
+        session.save_error(err)
+        ui_assistant["blocks"].append({
+            "type": "interrupt",
+            "reason": "error",
+            "detail": str(e),
+        })
+        await save_and_update()
+        return
 
+    step = 0
+    try:
         while True:
             step += 1
             request_body = {

@@ -220,7 +220,7 @@ async def ws_handler(websocket):
                 session.update_config(cfg)
 
                 workspace_changed = Path(old_workspace).resolve() != Path(workspace_dir).resolve()
-                if workspace_changed and session_id in active_containers:
+                if (workspace_changed or "bash" not in session.meta["tools"]) and session_id in active_containers:
                     await asyncio.to_thread(stop_container, session_id)
 
                 await send_fn({

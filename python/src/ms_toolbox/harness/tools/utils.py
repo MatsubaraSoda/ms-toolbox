@@ -1,5 +1,6 @@
 import base64
 from io import BytesIO
+from pathlib import Path
 
 from docstring_parser import parse
 from PIL import Image
@@ -69,3 +70,16 @@ def function_to_tool(func) -> dict:
     }
 
     return tool
+
+
+def save_full_output(text: str, outputs_dir: Path) -> Path:
+    """按五位递增序号（00001.txt）将超长完整输出落盘至指定目录"""
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+    max_seq = 0
+    for p in outputs_dir.glob("*.txt"):
+        if p.stem.isdigit():
+            max_seq = max(max_seq, int(p.stem))
+    out_file = outputs_dir / f"{max_seq + 1:05d}.txt"
+    out_file.write_text(text, encoding="utf-8")
+    return out_file.resolve()
+

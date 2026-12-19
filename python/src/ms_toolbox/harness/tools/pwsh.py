@@ -3,31 +3,26 @@ import shutil
 import subprocess
 from pathlib import Path
 
-MAX_OUTPUT_CHARS = 10000
+from ms_toolbox.harness.config import get_shell_max_output_chars
+from ms_toolbox.harness.tools.utils import save_full_output
 
-PRELUDE = (
+RUNNER = (
     "$ProgressPreference = 'SilentlyContinue'; "
     "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
-    "try { [Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding } catch {}\n"
+    "try { [Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding } catch {}; "
+    "$__msh_c = $env:MSH_CMD; "
+    "Remove-Item Env:MSH_CMD -ErrorAction SilentlyContinue; "
+    ". ([ScriptBlock]::Create($__msh_c))"
 )
-
-
-def save_full_output(text: str, outputs_dir: Path) -> Path:
-    outputs_dir.mkdir(parents=True, exist_ok=True)
-    max_seq = 0
-    for p in outputs_dir.glob("*.txt"):
-        if p.stem.isdigit():
-            max_seq = max(max_seq, int(p.stem))
-    out_file = outputs_dir / f"{max_seq + 1:05d}.txt"
-    out_file.write_text(text, encoding="utf-8")
-    return out_file.resolve()
 
 
 def truncate_output(
     text: str,
     outputs_dir: Path | None = None,
-    max_chars: int = MAX_OUTPUT_CHARS,
+    max_chars: int | None = None,
 ) -> str:
+    if max_chars is None:
+        max_chars = get_shell_max_output_chars()
     if len(text) <= max_chars:
         return text
 
@@ -73,11 +68,12 @@ def kill_process_tree(pid: int) -> None:
         pass
 
 
-def exec_powershell(
+def exec_pwsh(
     command: str,
     workspace_dir: str,
     timeout: int = 30,
     outputs_dir: Path | None = None,
+    max_chars: int | None = None,
 ) -> str:
     pwsh_path = shutil.which("pwsh")
     if not pwsh_path:
@@ -87,6 +83,10 @@ def exec_powershell(
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["NO_COLOR"] = "1"
+    env["MSH_CMD"] = (
+        command
+        + "\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }"
+    )
 
     cmd = [
         pwsh_path,
@@ -95,7 +95,7 @@ def exec_powershell(
         "-NonInteractive",
         "-ExecutionPolicy", "Bypass",
         "-OutputFormat", "Text",
-        "-Command", PRELUDE + command,
+        "-Command", RUNNER,
     ]
 
     proc = subprocess.Popen(
@@ -113,28 +113,36 @@ def exec_powershell(
     except subprocess.TimeoutExpired:
         kill_process_tree(proc.pid)
         output_bytes, _ = proc.communicate()
-        output = truncate_output(decode_bytes(output_bytes), outputs_dir=outputs_dir)
+        output = truncate_output(
+            decode_bytes(output_bytes),
+            outputs_dir=outputs_dir,
+            max_chars=max_chars,
+        )
         return (
             f"error: 命令执行超时（超过 {timeout} 秒已被终止进程树）。"
             f"耗时较长的任务可调大 timeout。\n"
             f"output:\n{output}"
         )
 
-    output = truncate_output(decode_bytes(output_bytes), outputs_dir=outputs_dir)
+    output = truncate_output(
+        decode_bytes(output_bytes),
+        outputs_dir=outputs_dir,
+        max_chars=max_chars,
+    )
     return (
         f"exit_code: {proc.returncode}\n"
         f"output:\n{output}"
     )
 
 
-def create_powershell_tool(workspace_dir: str, outputs_dir: Path | None = None):
-    def powershell(command: str, timeout: int = 30) -> str:
-        """在当前工作区所在的 Windows 宿主机上执行 PowerShell 7 命令。
+def create_pwsh_tool(workspace_dir: str, outputs_dir: Path | None = None):
+    def pwsh(command: str, timeout: int = 30) -> str:
+        """在当前工作区所在的 Windows 宿主机上执行 PowerShell 7 (pwsh) 命令。
 
         Args:
-            command (str): 要执行的 PowerShell 命令（工作目录已自动设为当前工作区根目录；如需启动 npm run dev 等长期常驻服务，请使用 Start-Process 在独立窗口中启动并立即返回）。
+            command (str): 要执行的 PowerShell 7 命令（工作目录已自动设为当前工作区根目录；如需启动 npm run dev 等长期常驻服务，请使用 Start-Process 在独立窗口中启动并立即返回）。
             timeout (int, optional): 超时时间（秒），默认为 30。耗时较长的任务可调大此值，超时后将自动终止整棵子进程树。
         """
-        return exec_powershell(command, workspace_dir, timeout, outputs_dir=outputs_dir)
+        return exec_pwsh(command, workspace_dir, timeout, outputs_dir=outputs_dir)
 
-    return powershell
+    return pwsh
