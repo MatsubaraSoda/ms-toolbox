@@ -39,6 +39,7 @@ def _reconfigure_stdio() -> None:
     language="chinese",
     encoding="utf-8",
     target=f'"{sys.executable}" -m ms_toolbox.batch.gui_ask',
+    requires_shell=False,
     default_size=(int(540 * _SCALE), int(580 * _SCALE)),
     header_height=int(80 * _SCALE),
     required_cols=1,

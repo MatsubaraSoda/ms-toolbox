@@ -35,10 +35,10 @@ def _mock_response(json_data: dict, status_code: int = 200) -> MagicMock:
 def test_submit(
     isolated_batch_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """测试“发”（submit）：验证提问提交与本地文件落盘契约。
+    """测试“发”（submit）：验证多行提问提交与本地文件落盘契约。
 
     覆盖以下核心行为：
-    1. 普通提问未填标题时，自动截取首行作为标题，并正确落盘 meta.json、question.md、request.json、response.json。
+    1. 多行普通提问（含空行与引号）未填标题时，自动截取首行作为标题，并将完整多行正文无损落盘至 question.md 与 request.json。
     2. 附带 Markdown 附件时，原文件归档至任务目录 assets/ 下，并以 <file name="..."> 标签拼接到提问末尾。
     """
     post_mock = MagicMock(
@@ -50,11 +50,14 @@ def test_submit(
     monkeypatch.setattr(client_mod.requests, "post", post_mock)
 
     # 1. 普通多行提问（无自定义标题、无附件）
-    cid_plain = client_mod.submit("为什么天空是蓝色的？\n请简短回答。")
-    plain_dir = isolated_batch_dir / cid_plain
-    assert (plain_dir / "question.md").read_text(encoding="utf-8") == (
-        "为什么天空是蓝色的？\n请简短回答。"
+    multiline_question = (
+        "为什么天空是蓝色的？\n"
+        "\n"
+        '请分点简短回答，并解释 "瑞利散射" 的基本原理。'
     )
+    cid_plain = client_mod.submit(multiline_question)
+    plain_dir = isolated_batch_dir / cid_plain
+    assert (plain_dir / "question.md").read_text(encoding="utf-8") == multiline_question
     assert json.loads((plain_dir / "meta.json").read_text(encoding="utf-8")) == {
         "title": "为什么天空是蓝色的？",
         "attachment": None,
@@ -62,6 +65,9 @@ def test_submit(
     plain_req = json.loads((plain_dir / "request.json").read_text(encoding="utf-8"))
     assert plain_req["model"] == "test/model-v1"
     assert plain_req["requests"][0]["custom_id"] == cid_plain
+    assert plain_req["requests"][0]["body"]["messages"] == [
+        {"role": "user", "content": multiline_question}
+    ]
     assert json.loads((plain_dir / "response.json").read_text(encoding="utf-8")) == {
         "id": "batch_001",
         "status": "validating",
