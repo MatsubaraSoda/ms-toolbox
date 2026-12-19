@@ -57,7 +57,3 @@ def web_fetch(url: str) -> str:
     """
     cfg = get_harness_config()
     return fetch(cfg["web_provider"], cfg["web_api_key"], url)
-
-
-def create_web_tools() -> list:
-    return [web_search, web_fetch]

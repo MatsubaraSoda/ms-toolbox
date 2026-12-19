@@ -52,7 +52,7 @@ function makeMdEl(content) {
 }
 
 // 创建 assistant 消息内部的单个内容块（thought / tool / text / interrupt）
-function createBlockEl(block, sessionId) {
+function createBlockEl(block) {
   if (block.type === 'thought') {
     const details = makeEl('details');
     details.append(
@@ -64,12 +64,13 @@ function createBlockEl(block, sessionId) {
 
   if (block.type === 'tool') {
     const toolIcons = {
+      read: '📄',
+      write: '✏️',
+      edit: '✏️',
+      pwsh: '💻',
+      bash: '💻',
       web_search: '🌐',
       web_fetch: '🌐',
-      bash: '💻',
-      pwsh: '💻',
-      generate_image: '🖼️',
-      view_image: '🖼️',
       subagent: '🤖',
     };
     const icon = toolIcons[block.name] || '🔧';
@@ -83,24 +84,6 @@ function createBlockEl(block, sessionId) {
       makeEl('summary', '', `${icon} 工具调用: ${block.name}`),
       makeEl('pre', '', toolText)
     );
-
-    if (block.generate_image && block.generate_image.length > 0) {
-      details.open = true;
-      const gallery = makeEl('div', 'tool-images');
-      for (const name of block.generate_image) {
-        const url = `/sessions/${sessionId}/assets/${name}`;
-        const link = makeEl('a');
-        link.href = url;
-        link.target = '_blank';
-
-        const img = makeEl('img');
-        img.src = url;
-        link.appendChild(img);
-        gallery.appendChild(link);
-      }
-      details.appendChild(gallery);
-    }
-
     return details;
   }
 
@@ -176,7 +159,7 @@ function createMessageEl(msg, index, sessionId) {
   } else {
     const blocksEl = makeEl('div', 'message-blocks');
     for (const block of msg.blocks) {
-      blocksEl.appendChild(createBlockEl(block, sessionId));
+      blocksEl.appendChild(createBlockEl(block));
     }
     div.appendChild(blocksEl);
   }
@@ -259,7 +242,7 @@ export function updateMessages(messages, sessionId) {
         needsTypeset = true;
       }
     } else {
-      const blockEl = createBlockEl(block, sessionId);
+      const blockEl = createBlockEl(block);
       blocksEl.insertBefore(blockEl, draftEl || null);
       needsTypeset = true;
     }

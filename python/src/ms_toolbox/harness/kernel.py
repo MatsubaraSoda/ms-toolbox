@@ -4,7 +4,11 @@ import json
 import traceback
 
 from ms_toolbox.harness.config import get_harness_config
-from ms_toolbox.harness.llm import fetch_llm
+from ms_toolbox.harness.llm import (
+    fetch_llm,
+    get_model_modalities,
+    strip_unsupported_images,
+)
 from ms_toolbox.harness.session import Session
 from ms_toolbox.harness.tools.utils import ToolResult
 
@@ -59,12 +63,16 @@ def stop(session_id: str):
         task.cancel()
 
 
-def build_request(session: Session) -> tuple[dict, dict]:
-    """根据当前会话 meta 配置，动态组装请求体外壳与工具映射表"""
+def build_request(session: Session) -> tuple[dict, dict, bool]:
+    """根据当前会话 meta 配置，校验模型模态能力并动态组装请求体外壳与工具映射表"""
     from ms_toolbox.harness.tools import build_tools
 
     meta = session.meta
-    body = {"model": meta["model"]}
+    model_id = meta["model"]
+    modalities = get_model_modalities(model_id)
+    supports_image = "image" in modalities
+
+    body = {"model": model_id}
 
     if "openrouter.ai" in get_harness_config()["url"]:
         body["session_id"] = session.id
@@ -80,15 +88,16 @@ def build_request(session: Session) -> tuple[dict, dict]:
     tools, tool_map = build_tools(
         tool_names=meta["tools"],
         container_id=session.id,
-        assets_dir=session.assets_dir,
         pwsh_outputs_dir=session.pwsh_outputs_dir,
         bash_outputs_dir=session.bash_outputs_dir,
         workspace_dir=meta["workspace_dir"],
+        model_id=model_id,
+        supports_image=supports_image,
     )
     if tools:
         body["tools"] = tools
 
-    return body, tool_map
+    return body, tool_map, supports_image
 
 
 async def run_agent_loop(
@@ -108,10 +117,10 @@ async def run_agent_loop(
         if on_update:
             await on_update()
 
-    # 进入主循环与发送网络请求前先组装请求外壳与工具表；
-    # 若工具配置校验不通过（如同时勾选了互斥的 pwsh 与 bash），直接记录 error 中断并提前返回
+    # 进入主循环与发送网络请求前先校验模型与工具表（如 OpenRouter 模型名存在性、pwsh 与 bash 互斥）；
+    # 校验不通过则直接记录 error 中断并提前返回，不浪费 API 请求
     try:
-        request_base, tool_map = build_request(session)
+        request_base, tool_map, supports_image = await asyncio.to_thread(build_request, session)
     except Exception as e:
         err = traceback.format_exc()
         print(err)
@@ -128,11 +137,12 @@ async def run_agent_loop(
     try:
         while True:
             step += 1
+            api_messages = strip_unsupported_images(session.api_messages, supports_image)
             request_body = {
                 **request_base,
                 "messages": [
                     {"role": "system", "content": session.meta["system_prompt"]},
-                    *session.api_messages,
+                    *api_messages,
                 ],
             }
 
@@ -238,8 +248,6 @@ async def run_agent_loop(
                     "args": func_args,
                     "result": tool_result.result,
                 }
-                if tool_result.details_extra is not None:
-                    tool_block[func_name] = tool_result.details_extra
 
                 pending_tool_calls.pop(0)
                 pending_user_content.extend(tool_result.pending_user_content)

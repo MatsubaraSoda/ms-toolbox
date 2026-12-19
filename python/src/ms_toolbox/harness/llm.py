@@ -10,6 +10,72 @@ from ms_toolbox.harness.config import get_harness_config
 _raw_stream = get_harness_config().get("stream")
 STREAM = True if _raw_stream is None else bool(_raw_stream)
 
+# OpenRouter 进程级模型输入模态缓存（model_id -> {"text", "image", ...}）
+MODEL_MODALITIES: dict[str, set[str]] = {}
+_models_lock = threading.Lock()
+
+
+def _refresh_openrouter_models():
+    """从 OpenRouter 公开目录接口拉取模型列表并刷新进程级模态缓存"""
+    try:
+        response = requests.get("https://openrouter.ai/api/v1/models", timeout=15)
+        response.raise_for_status()
+        data = response.json().get("data") or []
+    except Exception as e:
+        raise RuntimeError(f"拉取 OpenRouter 模型列表失败：{e}") from e
+
+    mapping: dict[str, set[str]] = {}
+    for item in data:
+        mid = item.get("id")
+        if mid:
+            mods = item.get("architecture", {}).get("input_modalities") or ["text"]
+            mapping[str(mid)] = set(mods)
+
+    MODEL_MODALITIES.clear()
+    MODEL_MODALITIES.update(mapping)
+
+
+def get_model_modalities(model_id: str) -> set[str]:
+    """查询指定模型支持的输入模态集合；OpenRouter 渠道下若刷新缓存后仍未命中则报错"""
+    model_id = (model_id or "").strip()
+    if not model_id:
+        raise ValueError("模型名称（model）不能为空。")
+
+    if "openrouter.ai" not in get_harness_config()["url"]:
+        return {"text", "image"}
+
+    with _models_lock:
+        if model_id not in MODEL_MODALITIES:
+            _refresh_openrouter_models()
+        if model_id not in MODEL_MODALITIES:
+            raise ValueError(
+                f"未在 OpenRouter 模型列表中找到模型 '{model_id}'，请检查模型名称是否正确。"
+            )
+        return MODEL_MODALITIES[model_id]
+
+
+def strip_unsupported_images(messages: list[dict], supports_image: bool) -> list[dict]:
+    """若当前模型不支持图像输入，仅在当次内存请求副本中将历史 image_url 内容块替换为占位文本"""
+    if supports_image:
+        return messages
+
+    result = []
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, list) and any(
+            isinstance(part, dict) and part.get("type") == "image_url" for part in content
+        ):
+            new_content = [
+                {"type": "text", "text": "(image omitted: model does not support images)"}
+                if isinstance(part, dict) and part.get("type") == "image_url"
+                else part
+                for part in content
+            ]
+            result.append({**msg, "content": new_content})
+        else:
+            result.append(msg)
+    return result
+
 
 def iter_sse_chunks(lines):
     """过滤空行、心跳注释与结束符，逐个产出解析后的 chunk 字典"""

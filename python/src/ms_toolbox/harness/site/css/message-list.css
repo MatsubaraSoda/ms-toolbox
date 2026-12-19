@@ -91,20 +91,6 @@
     margin: 8px 0 0 0;
   }
 
-  .tool-images {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-top: 8px;
-  }
-
-  .tool-images img {
-    max-width: 100%;
-    max-height: 320px;
-    display: block;
-    border: 1px solid #ccc;
-  }
-
   .interrupt-box {
     margin: 6px 0;
     border: 1px solid #ccc;

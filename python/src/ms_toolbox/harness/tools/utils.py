@@ -7,29 +7,49 @@ from PIL import Image
 
 
 class ToolResult:
-    """统一封装工具执行结果：基础文本、前端 <details> 附加内容、借道 user 的多模态内容"""
+    """统一封装工具执行结果：基础文本与借道 user 消息传递的多模态内容"""
 
-    def __init__(self, result: str, details_extra=None, pending_user_content: list = None):
+    def __init__(self, result: str, pending_user_content: list | None = None):
         self.result = result
-        self.details_extra = details_extra
         self.pending_user_content = pending_user_content or []
 
 
-def convert_image_file_to_base64_data_url(image_file_path: str) -> str:
-    """将图片等比压缩并转换为 WebP 格式的 Base64 Data URL"""
-    with Image.open(image_file_path) as img:
+def get_image_dimensions(raw_bytes: bytes) -> tuple[int, int]:
+    """在内存中校验图片完整性并返回原始宽高 (width, height)"""
+    with Image.open(BytesIO(raw_bytes)) as img:
+        img.load()
+        return img.size
+
+
+def encode_image_bytes(raw_bytes: bytes) -> tuple[str, int, int]:
+    """在内存中统一色彩模式、等比缩放至 1568x1568 并编码为 WebP Base64 Data URL，同时返回原始宽高"""
+    with Image.open(BytesIO(raw_bytes)) as img:
+        width, height = img.size
+        if img.mode not in ("RGB", "RGBA"):
+            target_mode = (
+                "RGBA"
+                if ("A" in img.mode or "transparency" in img.info or img.mode == "P")
+                else "RGB"
+            )
+            img = img.convert(target_mode)
+        else:
+            img.load()
+
         img.thumbnail((1568, 1568))
         buffer = BytesIO()
         img.save(buffer, format="WEBP")
 
     b64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
-    return f"data:image/webp;base64,{b64}"
+    return f"data:image/webp;base64,{b64}", width, height
+
 
 def to_image_url(image_source: str) -> str:
-    """将图片转换为 `chat/completions` 要求的 `image_url` 格式"""
+    """将本地图片路径或远程链接转换为 chat/completions 要求的 image_url 格式"""
     if image_source.startswith(("http://", "https://")):
         return image_source
-    return convert_image_file_to_base64_data_url(image_source)
+    data_url, _, _ = encode_image_bytes(Path(image_source).read_bytes())
+    return data_url
+
 
 def function_to_tool(func) -> dict:
     doc = parse(func.__doc__)
@@ -82,4 +102,3 @@ def save_full_output(text: str, outputs_dir: Path) -> Path:
     out_file = outputs_dir / f"{max_seq + 1:05d}.txt"
     out_file.write_text(text, encoding="utf-8")
     return out_file.resolve()
-

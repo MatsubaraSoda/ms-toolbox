@@ -4,7 +4,7 @@ from pathlib import Path
 from ms_toolbox.harness import kernel
 from ms_toolbox.harness.config import SESSIONS_DIR, get_subagents
 from ms_toolbox.harness.session import Session
-from ms_toolbox.harness.tools import TOOL_GROUPS, format_tool_groups_doc
+from ms_toolbox.harness.tools import BUILTIN_TOOLS, SHELL_TOOLS, format_tools_doc
 from ms_toolbox.harness.tools.bash import active_containers, stop_container
 
 # 启动时一次性读取 subagents.yaml 并固定工具描述，保护运行期 KV 缓存
@@ -63,11 +63,17 @@ def create_subagent_tool(workspace_dir: str):
             return "错误：新建会话时 prompt 不能为空。请传入任务指令，或传入已有 session_id 恢复中断会话。"
 
         if tools is not None:
-            invalid = [t for t in tools if t not in TOOL_GROUPS]
+            invalid = [t for t in tools if t not in BUILTIN_TOOLS]
             if invalid:
                 return (
-                    f"错误：包含不支持的工具组名称 {invalid}。"
-                    f"注意请传工具组名而非单个函数名，可选工具组：{list(TOOL_GROUPS)}"
+                    f"错误：包含不支持的工具名称 {invalid}。"
+                    f"可选内置工具：{list(BUILTIN_TOOLS)}"
+                )
+            active_shells = [t for t in dict.fromkeys(tools) if t in SHELL_TOOLS]
+            if len(active_shells) > 1:
+                return (
+                    f"错误：同一会话不可同时启用多个终端工具（当前传入: {', '.join(active_shells)}），"
+                    "请只保留其一。"
                 )
 
         if not session_id:
@@ -135,7 +141,7 @@ def create_subagent_tool(workspace_dir: str):
 
         return format_subagent_result(session)
 
-    groups_doc = format_tool_groups_doc(subagent, indent="        ")
+    tools_doc = format_tools_doc(subagent, indent="        ")
     subagent.__doc__ = (
         "创建或唤醒一个独立会话（Subagent）来执行子任务，仅将最终结论带回当前对话。\n\n"
         "目标会话与当前会话共享同一个工作区目录（如需交接代码、文档或图片，请在 prompt 中告知工作区相对路径）。\n"
@@ -148,9 +154,9 @@ def create_subagent_tool(workspace_dir: str):
         "    session_id (str, optional): 目标会话 ID。留空表示新建独立会话；传入已有 ID 表示唤醒对应会话，默认为空字符串。\n"
         "    title (str, optional): 会话标题，便于在会话列表中识别子任务用途。新建时留空则自动生成；唤醒时传入非空字符串则更新标题。\n"
         "    system_prompt (str, optional): 目标会话的系统提示词。新建时不传默认为空白提示词；唤醒时不传则保持原配置不变，传入字符串则覆盖更新。\n"
-        "    tools (list[str], optional): 为目标会话启用的工具组名称列表（注意传组名而非单个函数名）。"
-        "新建时不传默认为空列表（无工具纯对话）；唤醒时不传则保持原工具组不变，传入列表则覆盖更新。可选工具组及其包含的工具如下：\n"
-        f"{groups_doc}\n"
+        "    tools (list[str], optional): 为目标会话启用的内置工具名称列表（注意 pwsh 与 bash 互斥不可同时传入）。"
+        "新建时不传默认为空列表（无工具纯对话）；唤醒时不传则保持原工具配置不变，传入列表则覆盖更新。可选工具如下：\n"
+        f"{tools_doc}\n"
         f"    model (str, optional): {_MODEL_DOC}\n"
     )
 
