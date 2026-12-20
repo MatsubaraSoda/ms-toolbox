@@ -1,4 +1,4 @@
-"""OpenRouter 统一语音转写（STT）客户端（原生 Auto 多语种识别）。"""
+"""OpenRouter 统一语音转写（STT）客户端（原生 Auto 多语种识别 + ZDR 隐私硬锁）。"""
 
 from __future__ import annotations
 
@@ -8,6 +8,16 @@ import time
 from typing import Any
 
 import requests
+
+from ms_toolbox.voicetype.config import ASRRequestConfig
+
+# OpenRouter 协议层隐私硬锁（不可降级）：
+# - zdr=True: 仅允许路由至 Zero Data Retention（零数据留存，推理后即刻销毁不落盘）节点
+# - data_collection="deny": 严禁路由至任何留存用户数据或用于模型训练的提供商
+OPENROUTER_PRIVACY_PROVIDER: dict[str, Any] = {
+    "zdr": True,
+    "data_collection": "deny",
+}
 
 
 class ASRError(RuntimeError):
@@ -25,22 +35,9 @@ class TranscriptionResult:
 
 
 class OpenRouterASRClient:
-    """基于 requests.Session 连接池的 OpenRouter STT 客户端。"""
+    """基于 requests.Session 连接池复用的 OpenRouter STT 客户端。"""
 
-    def __init__(
-        self,
-        *,
-        api_key: str,
-        url: str,
-        model: str,
-        timeout_connect: float = 10.0,
-        timeout_read: float = 45.0,
-        session: requests.Session | None = None,
-    ) -> None:
-        self._api_key = api_key.strip()
-        self._url = url.strip()
-        self._model = model.strip()
-        self._timeout = (float(timeout_connect), float(timeout_read))
+    def __init__(self, *, session: requests.Session | None = None) -> None:
         self._owns_session = session is None
         self._session = session if session is not None else requests.Session()
 
@@ -49,35 +46,45 @@ class OpenRouterASRClient:
         if self._owns_session:
             self._session.close()
 
-    def transcribe_wav(self, wav_bytes: bytes) -> TranscriptionResult:
-        """将内存 WAV 字节流发往 OpenRouter 转录为纯文本（不传 language，启用原生 Auto 检测）。"""
-        if not self._api_key:
+    def transcribe_wav(self, wav_bytes: bytes, config: ASRRequestConfig) -> TranscriptionResult:
+        """按当次运行时配置将内存 WAV 字节流发往 OpenRouter 转录为纯文本（不传 language，强制启用 ZDR 隐私硬锁）。"""
+        api_key = config.api_key.strip()
+        url = config.url.strip()
+        model = config.model.strip()
+
+        if not api_key:
             raise ASRError("未配置 API Key，请在 config.yaml 中填写 api_key")
+        if not url:
+            raise ASRError("未配置接口地址，请在 config.yaml 中填写 url")
+        if not model:
+            raise ASRError("未配置模型标识，请在 config.yaml 中填写 model")
         if not wav_bytes:
             raise ASRError("待转录的音频数据为空")
 
         b64_audio = base64.b64encode(wav_bytes).decode("ascii")
         payload: dict[str, Any] = {
-            "model": self._model,
+            "model": model,
             "input_audio": {
                 "data": b64_audio,
                 "format": "wav",
             },
             "response_format": "json",
+            "provider": dict(OPENROUTER_PRIVACY_PROVIDER),
         }
         headers = {
-            "Authorization": f"Bearer {self._api_key}",
+            "Authorization": f"Bearer {api_key}",
             "HTTP-Referer": "https://github.com/MatsubaraSoda/ms-toolbox",
             "X-OpenRouter-Title": "ms-toolbox",
         }
+        timeout = (float(config.timeout_connect), float(config.timeout_read))
 
         t0 = time.perf_counter()
         try:
             resp = self._session.post(
-                self._url,
+                url,
                 json=payload,
                 headers=headers,
-                timeout=self._timeout,
+                timeout=timeout,
             )
         except requests.Timeout as exc:
             raise ASRError("云端请求超时，音频已保留可按发送键重试") from exc
@@ -113,7 +120,7 @@ class OpenRouterASRClient:
 
         return TranscriptionResult(
             text=raw_text.strip(),
-            model=self._model,
+            model=model,
             elapsed_ms=elapsed_ms,
             cost_usd=cost_usd,
         )

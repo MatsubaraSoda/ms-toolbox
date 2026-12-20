@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime
 import signal
 import sys
@@ -12,7 +13,13 @@ from PySide6.QtWidgets import QApplication
 
 from ms_toolbox.voicetype import win32
 from ms_toolbox.voicetype.asr_client import ASRError, OpenRouterASRClient, TranscriptionResult
-from ms_toolbox.voicetype.config import VOICETYPE_CONFIG_YAML, get_voicetype_config
+from ms_toolbox.voicetype.config import (
+    ASRRequestConfig,
+    ConfigError,
+    VOICETYPE_CONFIG_YAML,
+    get_voicetype_config,
+    load_asr_request_config,
+)
 from ms_toolbox.voicetype.recorder import AudioRecorder, RecorderError, get_default_mic_name
 from ms_toolbox.voicetype.ui_overlay import VoiceTypeOverlay
 from ms_toolbox.voicetype.ui_widgets import UIState, UIViewModel
@@ -46,11 +53,14 @@ class VoiceTypeController(QObject):
         overlay: VoiceTypeOverlay,
         recorder: AudioRecorder,
         asr_client: OpenRouterASRClient,
+        *,
+        config_loader: Callable[[], ASRRequestConfig] = load_asr_request_config,
     ) -> None:
         super().__init__()
         self._overlay = overlay
         self._recorder = recorder
         self._asr_client = asr_client
+        self._config_loader = config_loader
 
         self._state: UIState = UIState.IDLE
         self._text_cache: str = ""
@@ -174,15 +184,27 @@ class VoiceTypeController(QObject):
                 self._sync_ui()
                 return
 
-            self._error_msg = ""
             self._suppress_auto_type = False
+            try:
+                asr_cfg = self._config_loader()
+            except ConfigError as exc:
+                self._state = UIState.PAUSED
+                self._error_msg = str(exc)
+                print(f"[{_ts()}] [Config Error] {exc} (音频已保留在内存，修改配置后可按发送键重试)")
+                self._sync_ui()
+                return
+
+            self._error_msg = ""
             self._state = UIState.TRANSCRIBING
             self._sync_ui()
-            print(f"[{_ts()}] [ASR] 正在提交 {dur:.1f}s 音频 ({len(wav_bytes) // 1024} KB) 请求云端转录...")
+            print(
+                f"[{_ts()}] [ASR] 正在提交 {dur:.1f}s 音频 ({len(wav_bytes) // 1024} KB) "
+                f"-> {asr_cfg.model} (ZDR)..."
+            )
 
             worker = threading.Thread(
                 target=self._run_asr_worker,
-                args=(wav_bytes,),
+                args=(wav_bytes, asr_cfg),
                 name="VoiceTypeASRWorker",
                 daemon=True,
             )
@@ -207,9 +229,9 @@ class VoiceTypeController(QObject):
         print(f"[{_ts()}] [Reset] 已清空当前缓存，回到初始待命态")
         self._sync_ui()
 
-    def _run_asr_worker(self, wav_bytes: bytes) -> None:
+    def _run_asr_worker(self, wav_bytes: bytes, asr_cfg: ASRRequestConfig) -> None:
         try:
-            result = self._asr_client.transcribe_wav(wav_bytes)
+            result = self._asr_client.transcribe_wav(wav_bytes, asr_cfg)
         except ASRError as exc:
             self._asr_failed.emit(str(exc))
         except Exception as exc:
@@ -236,7 +258,8 @@ class VoiceTypeController(QObject):
 
         cost_info = f" | 费用: ${result_obj.cost_usd:.6f}" if result_obj.cost_usd is not None else ""
         print(
-            f"[{_ts()}] [ASR] 转录成功 ({result_obj.elapsed_ms:.0f}ms{cost_info}, {len(cleaned)}字): {cleaned}"
+            f"[{_ts()}] [ASR] 转录成功 ({result_obj.model}, {result_obj.elapsed_ms:.0f}ms{cost_info}, "
+            f"{len(cleaned)}字): {cleaned}"
         )
         if suppress:
             print(f"[{_ts()}] [Type] 面板在转录期间已隐藏，文本已存入缓存（未自动打字上屏）")
@@ -313,7 +336,12 @@ def run() -> None:
     controller: VoiceTypeController | None = None
 
     try:
-        cfg = get_voicetype_config()
+        try:
+            cfg = get_voicetype_config()
+        except ConfigError as exc:
+            print(f"[VoiceType] 配置文件错误 ({VOICETYPE_CONFIG_YAML}): {exc}")
+            sys.exit(1)
+
         try:
             b_rec = win32.HotkeyBinding.from_spec(1, str(cfg["hotkey_record"]), ACTION_RECORD)
             b_send = win32.HotkeyBinding.from_spec(2, str(cfg["hotkey_send"]), ACTION_SEND)
@@ -331,20 +359,14 @@ def run() -> None:
 
         api_key = str(cfg.get("api_key") or "").strip()
         key_status = "已就绪" if api_key else "未配置（发送时将提示填写 api_key）"
-        print(f"[VoiceType] 配置文件: {VOICETYPE_CONFIG_YAML}")
+        print(f"[VoiceType] 配置文件: {VOICETYPE_CONFIG_YAML} (发送转录时支持热读取)")
         print(f"[VoiceType] 默认麦克风: {get_default_mic_name()}")
-        print(f"[VoiceType] 模型: {cfg['model']} | API Key: {key_status}")
+        print(f"[VoiceType] 当前模型: {cfg['model']} | API Key: {key_status} | 隐私硬锁: ZDR + 拒绝数据收集")
         print(f"[VoiceType] 快捷键: [{b_rec.label}] 录音/暂停 | [{b_send.label}] 发送/重打")
 
         overlay = VoiceTypeOverlay()
         recorder = AudioRecorder()
-        asr_client = OpenRouterASRClient(
-            api_key=api_key,
-            url=str(cfg["url"]),
-            model=str(cfg["model"]),
-            timeout_connect=float(cfg["timeout_connect"]),
-            timeout_read=float(cfg["timeout_read"]),
-        )
+        asr_client = OpenRouterASRClient()
         controller = VoiceTypeController(overlay, recorder, asr_client)
 
         hotkey_listener = win32.GlobalHotkeyListener(
