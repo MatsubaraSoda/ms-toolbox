@@ -13,4 +13,5 @@ wheels/
 .venv
 
 # IDE
-.vscode
+.vscode/*
+!.vscode/settings.json

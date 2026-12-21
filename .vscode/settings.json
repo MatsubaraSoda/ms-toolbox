@@ -1,0 +1,18 @@
+{
+  "files.associations": {
+    "**/web/harness/**/*.css": "tailwindcss"
+  },
+  "[typescript]": {
+    "editor.quickSuggestions": {
+      "strings": "on"
+    }
+  },
+  "tailwindCSS.experimental.configFile": {
+    "web/harness/src/index.css": "web/harness/**"
+  },
+  "tailwindCSS.experimental.classRegex": [
+    "\\.className\\s*=\\s*[\"'`]([^\"'`]*)[\"'`]",
+    ["\\.classList\\.(?:add|remove|toggle|replace)\\(([^)]*)\\)", "[\"'`]([^\"'`]*)[\"'`]"],
+    "/\\*\\s+tw\\s+\\*/\\s*[\"'`]([^\"'`]*)[\"'`]"
+  ]
+}

@@ -1,0 +1,7 @@
+@import "tailwindcss";
+
+/* 基础配色：组件按用途选色，在这里统一调整色阶。 */
+@theme inline {
+  --color-background: var(--color-neutral-100);
+  --color-foreground: var(--color-neutral-900);
+}
