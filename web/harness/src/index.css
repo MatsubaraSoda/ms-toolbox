@@ -2,8 +2,9 @@
 
 /* 基础配色：组件按用途选色，在这里统一调整色阶。 */
 @theme inline {
-  --color-background: var(--color-neutral-100);
+  --color-background: var(--color-white);
+  --color-sidebar: var(--color-neutral-100);
   --color-foreground: var(--color-neutral-900);
   --color-muted-foreground: var(--color-neutral-500);
-  --color-border: var(--color-neutral-300);
+  --color-border: var(--color-neutral-200);
 }

@@ -31,7 +31,7 @@ export function createSessions() {
   // 新建对话
   const newSessionButton = document.createElement("button");
   newSessionButton.type = "button";
-  newSessionButton.className = "flex h-10 items-center justify-center gap-2 rounded-lg border border-border text-sm";
+  newSessionButton.className = "flex h-9 items-center px-2.5 gap-2 rounded-lg border border-foreground/10 bg-background text-sm hover:border-foreground/25 transition-colors";
 
   const newSessionIcon = createElement(Plus);
   newSessionIcon.classList.add("size-4");

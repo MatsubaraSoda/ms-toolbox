@@ -3,7 +3,7 @@ import { createElement, Settings } from "lucide";
 import { createShell } from "./shell";
 import { createSessions } from "./sessions";
 
-document.body.className = "text-foreground";
+document.body.className = "bg-background text-foreground";
 
 const shell = createShell();
 const sessions = createSessions();

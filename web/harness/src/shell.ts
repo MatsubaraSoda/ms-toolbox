@@ -6,12 +6,12 @@ export function createShell() {
     throw new Error("Missing #shell in index.html");
   }
 
-  shell.className = "h-dvh grid grid-cols-[280px_minmax(0,1fr)] divide-x divide-border overflow-hidden data-collapsed:grid-cols-1";
+  shell.className = "h-dvh grid grid-cols-[260px_minmax(0,1fr)] divide-x divide-border overflow-hidden data-collapsed:grid-cols-1";
   let isSidebarCollapsed = false;
 
   // 侧边栏
   const sidebar = document.createElement("aside");
-  sidebar.className = "flex min-h-0 flex-col bg-background data-collapsed:hidden";
+  sidebar.className = "flex min-h-0 flex-col bg-sidebar data-collapsed:hidden";
 
   const sidebarHeader = document.createElement("header");
   sidebarHeader.className = "flex h-12 shrink-0 items-center justify-between border-b border-border px-4";
