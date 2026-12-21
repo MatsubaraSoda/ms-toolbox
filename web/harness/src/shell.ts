@@ -6,11 +6,12 @@ export function createShell() {
     throw new Error("Missing #shell in index.html");
   }
 
-  shell.className = "grid h-dvh grid-cols-[280px_minmax(0,1fr)] divide-x divide-border overflow-hidden";
+  shell.className = "h-dvh grid grid-cols-[280px_minmax(0,1fr)] divide-x divide-border overflow-hidden data-collapsed:grid-cols-1";
+  let isSidebarCollapsed = false;
 
   // 侧边栏
   const sidebar = document.createElement("aside");
-  sidebar.className = "flex min-h-0 flex-col bg-background";
+  sidebar.className = "flex min-h-0 flex-col bg-background data-collapsed:hidden";
 
   const sidebarHeader = document.createElement("header");
   sidebarHeader.className = "flex h-12 shrink-0 items-center justify-between border-b border-border px-4";
@@ -19,16 +20,15 @@ export function createShell() {
   appName.textContent = "MatsubaraSoda Harness";
   appName.className = "font-semibold";
 
-  const sidebarCloseButton = document.createElement("button");
-  sidebarCloseButton.type = "button";
-  sidebarCloseButton.className = "flex items-center justify-center";
-  sidebarCloseButton.title = "折叠侧边栏";
+  const sidebarToggleButton = document.createElement("button");
+  sidebarToggleButton.type = "button";
+  sidebarToggleButton.className = "flex shrink-0 items-center justify-center text-muted-foreground hover:text-foreground";
+  sidebarToggleButton.title = "折叠侧边栏";
 
   const sidebarToggleIcon = createElement(PanelLeft);
   sidebarToggleIcon.classList.add("size-4");
-
-  sidebarCloseButton.append(sidebarToggleIcon);
-  sidebarHeader.append(appName, sidebarCloseButton);
+  sidebarToggleButton.append(sidebarToggleIcon);
+  sidebarHeader.append(appName, sidebarToggleButton);
 
   const sidebarActions = document.createElement("div");
   sidebarActions.className = "flex shrink-0 flex-col p-4";
@@ -47,13 +47,22 @@ export function createShell() {
   main.className = "flex min-h-0 min-w-0 flex-col";
 
   const mainHeader = document.createElement("header");
-  mainHeader.className = "flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border px-4";
+  mainHeader.className = "flex h-12 shrink-0 items-center gap-2 border-b border-border px-4";
 
   const mainView = document.createElement("div");
   mainView.className = "min-h-0 flex-1";
 
   main.append(mainHeader, mainView);
   shell.append(sidebar, main);
+
+  sidebarToggleButton.addEventListener("click", () => {
+    isSidebarCollapsed = !isSidebarCollapsed;
+
+    shell.toggleAttribute("data-collapsed", isSidebarCollapsed);
+    sidebar.toggleAttribute("data-collapsed", isSidebarCollapsed);
+    sidebarToggleButton.title = isSidebarCollapsed ? "展开侧边栏" : "折叠侧边栏";
+    isSidebarCollapsed ? mainHeader.prepend(sidebarToggleButton) : sidebarHeader.append(sidebarToggleButton);
+  })
 
   return { sidebarActions, sidebarContent, sidebarFooter, mainHeader, mainView };
 }

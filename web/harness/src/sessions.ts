@@ -61,13 +61,13 @@ export function createSessions() {
   // 当前对话标题
   const activeSession = sessions.find((session) => session.id === activeSessionId);
   const sessionTitle = document.createElement("span");
-  sessionTitle.className = "truncate";
+  sessionTitle.className = "flex-1 truncate";
   sessionTitle.textContent = activeSession?.title ?? "未选择对话";
 
   // 当前对话设置
   const sessionSettingsButton = document.createElement("button");
   sessionSettingsButton.type = "button";
-  sessionSettingsButton.className = "flex shrink-0 items-center justify-center";
+  sessionSettingsButton.className = "flex shrink-0 items-center justify-center text-muted-foreground hover:text-foreground";
   sessionSettingsButton.title = "当前对话设置";
 
   const sessionSettingsIcon = createElement(Settings2);
