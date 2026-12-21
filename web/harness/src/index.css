@@ -4,4 +4,5 @@
 @theme inline {
   --color-background: var(--color-neutral-100);
   --color-foreground: var(--color-neutral-900);
+  --color-border: var(--color-neutral-300);
 }
