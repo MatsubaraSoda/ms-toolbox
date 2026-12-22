@@ -126,12 +126,26 @@ class StreamAssembler:
         if delta.get("reasoning"):
             self.reasoning += delta["reasoning"]
 
+        # OpenRouter 统一将各厂商的“思考内容 + 防篡改签名”编码在 reasoning_details 中，但流式分片形态各异：
+        # - Gemini 将正文（reasoning.text）与加密签名（reasoning.encrypted 的 data）拆成两个不同 type 的块；
+        # - Claude 则共用同一个 reasoning.text 槽位：首帧可能仅含元数据（无 text），中间帧推 text，
+        #   思考结束时的尾帧则单独下发 signature（同样无 text），若直接硬取 detail["text"] 会触发 KeyError，
+        #   且若漏存 signature 会导致下一轮回传工具结果时上游校验签名失败（400 Invalid signature）；
+        # - OpenAI 推理模型则通过 reasoning.summary（summary 字段）与 reasoning.encrypted（data 字段）分片下发。
+        # 因此统一对各类增量负载字段做按需安全拼接，并补齐后续帧可能迟到的元数据字段。
         for detail in delta.get("reasoning_details") or []:
-            key = (detail["type"], detail["index"])
+            key = (detail["type"], detail.get("index", 0))
             if key not in self.reasoning_details:
                 self.reasoning_details[key] = dict(detail)
-            elif detail["type"] == "reasoning.text":
-                self.reasoning_details[key]["text"] += detail["text"]
+                continue
+
+            target = self.reasoning_details[key]
+            for field in ("text", "summary", "data", "signature"):
+                if detail.get(field):
+                    target[field] = (target.get(field) or "") + detail[field]
+            for meta_field in ("id", "format"):
+                if detail.get(meta_field) and not target.get(meta_field):
+                    target[meta_field] = detail[meta_field]
 
         for tc in delta.get("tool_calls") or []:
             idx = tc["index"]

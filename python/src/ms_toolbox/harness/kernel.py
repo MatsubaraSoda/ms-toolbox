@@ -192,10 +192,12 @@ async def run_agent_loop(
             if msg.get("tool_calls"):
                 assistant_message["tool_calls"] = msg["tool_calls"]
                 pending_tool_calls = list(zip(assistant_message["tool_calls"], parsed_args_list))
-            # google-vertex/global 渠道的特殊要求：
-            # 当 Gemini 思考模型发起工具调用（tool_calls）时，响应里会附带加密的思考签名 reasoning_details。
-            # google-ai-studio/flex 对此校验较宽松，但 google-vertex/global 强制要求下一轮回传消息历史时
-            # 必须原封不动带回该字段，否则上游服务器会拒绝响应甚至直接断开连接。
+            # 思考模型的防篡改签名回传要求（Anthropic Claude 全渠道 & Google Gemini 的 google-vertex 渠道）：
+            # 当开启思考的模型发起工具调用（tool_calls）时，响应的 reasoning_details 中会附带加密思考签名
+            # （例如 Claude 挂在 reasoning.text 上的 signature 字段，或 Gemini 独立的 reasoning.encrypted 块）。
+            # google-ai-studio/flex 对此校验较宽松，但 Anthropic Claude（含官方与 Vertex 等所有渠道）以及
+            # Gemini 的 google-vertex/global 渠道均强制要求下一轮回传消息历史时必须原封不动带回完整
+            # reasoning_details，否则上游会因签名缺失或校验失败而报错拒收（400 Invalid signature）甚至断开连接。
             if msg.get("reasoning_details"):
                 assistant_message["reasoning_details"] = msg["reasoning_details"]
 
