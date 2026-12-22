@@ -1,12 +1,13 @@
 import "./index.css";
 import { createElement, Settings } from "lucide";
+import { mockSessions } from "./mock";
 import { createShell } from "./shell";
 import { createSessions } from "./sessions";
 
 document.body.className = "bg-background text-foreground";
 
 const shell = createShell();
-const sessions = createSessions();
+const sessions = createSessions(mockSessions);
 
 // 应用设置（暂未实现）
 const appSettingsButton = document.createElement("button");

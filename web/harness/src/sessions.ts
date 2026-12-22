@@ -1,31 +1,11 @@
 import { createElement, Plus, Settings2 } from "lucide";
 
-interface Session {
+export interface Session {
   id: string;
   title: string;
 }
 
-export function createSessions() {
-  // Mock 数据：观察不同长度的标题和列表滚动效果。
-  const sessions: Session[] = [
-    { id: "1", title: "阿巴阿巴阿巴" },
-    { id: "2", title: "超级长长长长长长长长长长长长长长长长的标题" },
-    { id: "3", title: "TypeScript 原生 DOM 操作" },
-    { id: "4", title: "Tailwind CSS v4 布局练习" },
-    { id: "5", title: "Harness 前端架构重构" },
-    { id: "6", title: "如何实现流式 Markdown 渲染？" },
-    { id: "7", title: "新对话" },
-    { id: "8", title: "新对话" },
-    { id: "9", title: "A" },
-    { id: "10", title: "examples/demo-app/src/components/ConversationList.ts" },
-    { id: "11", title: "📝 明天的开发计划" },
-    { id: "12", title: "VeryLongSessionTitleWithoutAnySpacesForTestingTruncation" },
-  ];
-
-  for (let i = sessions.length + 1; i <= 50; i++) {
-    sessions.push({ id: String(i), title: `模拟对话 ${i}` });
-  }
-
+export function createSessions(sessions: Session[]) {
   let activeSessionId: string | null = sessions[0]?.id ?? null;
 
   // 新建对话
@@ -41,13 +21,17 @@ export function createSessions() {
   const sessionList = document.createElement("ul");
   sessionList.className = "flex flex-col gap-1";
 
+  const sessionItems = new Map<string, HTMLLIElement>();
+
   for (const session of sessions) {
     const sessionItem = document.createElement("li");
-    sessionItem.className = "flex h-8 shrink-0 items-center rounded-lg text-muted-foreground hover:text-foreground hover:bg-foreground/5";
+    sessionItem.className = "flex h-8 shrink-0 items-center rounded-lg text-muted-foreground hover:text-foreground hover:bg-foreground/5 data-active:text-foreground data-active:bg-foreground/10";
+    sessionItems.set(session.id, sessionItem);
 
     const sessionButton = document.createElement("button");
     sessionButton.type = "button";
     sessionButton.className = "flex h-full min-w-0 flex-1 items-center px-2.5 text-sm";
+    sessionButton.addEventListener("click", () => selectSession(session.id));
 
     const sessionItemTitle = document.createElement("span");
     sessionItemTitle.className = "truncate";
@@ -59,10 +43,8 @@ export function createSessions() {
   }
 
   // 当前对话标题
-  const activeSession = sessions.find((session) => session.id === activeSessionId);
   const sessionTitle = document.createElement("span");
-  sessionTitle.className = "flex-1 truncate";
-  sessionTitle.textContent = activeSession?.title ?? "未选择对话";
+  sessionTitle.className = "flex-1 text-sm truncate";
 
   // 当前对话设置
   const sessionSettingsButton = document.createElement("button");
@@ -73,6 +55,20 @@ export function createSessions() {
   const sessionSettingsIcon = createElement(Settings2);
   sessionSettingsIcon.classList.add("size-4");
   sessionSettingsButton.append(sessionSettingsIcon);
+
+  // 切换当前对话：activeSessionId 只在这里修改，保证标题和列表高亮同步更新。
+  function selectSession(id: string | null) {
+    activeSessionId = id;
+
+    const activeSession = sessions.find((session) => session.id === activeSessionId);
+    sessionTitle.textContent = activeSession?.title ?? "未选择对话";
+
+    for (const [itemId, item] of sessionItems) {
+      item.toggleAttribute("data-active", itemId === activeSessionId);
+    }
+  }
+
+  selectSession(activeSessionId);
 
   return { newSessionButton, sessionList, sessionTitle, sessionSettingsButton };
 }
