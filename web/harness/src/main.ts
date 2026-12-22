@@ -11,7 +11,7 @@ const sessions = createSessions();
 // 应用设置（暂未实现）
 const appSettingsButton = document.createElement("button");
 appSettingsButton.type = "button";
-appSettingsButton.className = "flex h-10 items-center justify-center gap-2 rounded-lg text-sm";
+appSettingsButton.className = "flex h-9 items-center px-2.5 gap-2 rounded-lg text-sm text-muted-foreground hover:text-foreground hover:bg-foreground/5";
 
 const appSettingsIcon = createElement(Settings);
 appSettingsIcon.classList.add("size-4");

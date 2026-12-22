@@ -6,7 +6,7 @@ export function createShell() {
     throw new Error("Missing #shell in index.html");
   }
 
-  shell.className = "h-dvh grid grid-cols-[260px_minmax(0,1fr)] divide-x divide-border overflow-hidden data-collapsed:grid-cols-1";
+  shell.className = "h-dvh grid grid-cols-[260px_minmax(0,1fr)] divide-x divide-foreground/10 overflow-hidden data-collapsed:grid-cols-1";
   let isSidebarCollapsed = false;
 
   // 侧边栏
@@ -14,7 +14,7 @@ export function createShell() {
   sidebar.className = "flex min-h-0 flex-col bg-sidebar data-collapsed:hidden";
 
   const sidebarHeader = document.createElement("header");
-  sidebarHeader.className = "flex h-12 shrink-0 items-center justify-between border-b border-border px-4";
+  sidebarHeader.className = "flex h-12 shrink-0 items-center justify-between border-b border-foreground/10 px-4";
 
   const appName = document.createElement("span");
   appName.textContent = "MatsubaraSoda Harness";
@@ -38,7 +38,7 @@ export function createShell() {
   sidebarContent.className = "min-h-0 flex-1 px-4 overflow-y-auto scrollbar-thin scrollbar-thumb-transparent hover:scrollbar-thumb-muted-foreground/35";
 
   const sidebarFooter = document.createElement("footer");
-  sidebarFooter.className = "flex shrink-0 flex-col border-t border-border p-4";
+  sidebarFooter.className = "flex shrink-0 flex-col border-t border-foreground/10 px-4 py-2 mt-2";
 
   sidebar.append(sidebarHeader, sidebarActions, sidebarContent, sidebarFooter);
 
@@ -47,7 +47,7 @@ export function createShell() {
   main.className = "flex min-h-0 min-w-0 flex-col";
 
   const mainHeader = document.createElement("header");
-  mainHeader.className = "flex h-12 shrink-0 items-center gap-2 border-b border-border px-4";
+  mainHeader.className = "flex h-12 shrink-0 items-center gap-2 border-b border-foreground/10 px-4";
 
   const mainView = document.createElement("div");
   mainView.className = "min-h-0 flex-1";
