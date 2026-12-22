@@ -1,4 +1,4 @@
-import { createElement, PanelLeft } from "lucide";
+import { createElement, PanelLeft, Paperclip, Folder, ArrowUp } from "lucide";
 
 export function createShell() {
   const shell = document.querySelector<HTMLElement>("#shell");
@@ -49,10 +49,56 @@ export function createShell() {
   const mainHeader = document.createElement("header");
   mainHeader.className = "flex h-12 shrink-0 items-center gap-2 border-b border-foreground/10 px-4";
 
-  const mainView = document.createElement("div");
-  mainView.className = "min-h-0 flex-1";
+  const mainContent = document.createElement("div");
+  mainContent.className = "min-h-0 flex-1";
 
-  main.append(mainHeader, mainView);
+  const mainFooter = document.createElement("div");
+  mainFooter.className = "flex flex-col items-center shrink-0 px-4 pb-6";
+
+  const composer = document.createElement("div");
+  composer.className = "w-full max-w-180 flex flex-col rounded-2xl border border-foreground/15 focus-within:border-foreground/25";
+
+  const composerInput = document.createElement("textarea");
+  composerInput.className = "field-sizing-content max-h-48 w-full resize-none px-4 py-3 outline-none overflow-y-auto scrollbar-thin scrollbar-thumb-transparent hover:scrollbar-thumb-muted-foreground/35";
+  composerInput.placeholder = "输入内容...";
+
+  const composerToolbar = document.createElement("div");
+  composerToolbar.className = "flex items-center px-4 pb-2 gap-3";
+
+  const attachmentButton = document.createElement("button");
+  attachmentButton.type = "button";
+  attachmentButton.className = "flex shrink-0 items-center justify-center text-muted-foreground hover:text-foreground";
+  attachmentButton.title = "添加附件";
+
+  const attachmentIcon = createElement(Paperclip);
+  attachmentIcon.classList.add("size-4");
+  attachmentButton.append(attachmentIcon);
+
+  const workspaceDirButton = document.createElement("button");
+  workspaceDirButton.type = "button";
+  workspaceDirButton.className = "flex shrink-0 items-center justify-center text-muted-foreground hover:text-foreground gap-1 text-sm";
+
+  const workspaceDirIcon = createElement(Folder);
+  workspaceDirIcon.classList.add("size-4");
+  workspaceDirButton.append(workspaceDirIcon, "ms-toolbox-harness");
+
+  const sendButton = document.createElement("button");
+  sendButton.type = "button";
+  sendButton.className = "ml-auto flex size-8 shrink-0 items-center justify-center rounded-full bg-muted-foreground text-background hover:bg-foreground";
+  sendButton.title = "发送";
+
+  const sendIcon = createElement(ArrowUp);
+  sendIcon.classList.add("size-4");
+  sendButton.append(sendIcon);
+
+  composerToolbar.append(attachmentButton, workspaceDirButton, sendButton);
+  composer.append(composerInput, composerToolbar);
+
+  const usageBar = document.createElement("div");
+  
+  mainFooter.append(composer, usageBar);
+
+  main.append(mainHeader, mainContent, mainFooter);
   shell.append(sidebar, main);
 
   sidebarToggleButton.addEventListener("click", () => {
@@ -64,5 +110,5 @@ export function createShell() {
     isSidebarCollapsed ? mainHeader.prepend(sidebarToggleButton) : sidebarHeader.append(sidebarToggleButton);
   })
 
-  return { sidebarActions, sidebarContent, sidebarFooter, mainHeader, mainView };
+  return { sidebarActions, sidebarContent, sidebarFooter, mainHeader, mainView: mainContent };
 }
