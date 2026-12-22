@@ -84,6 +84,13 @@ def build_request(session: Session) -> tuple[dict, dict, bool]:
         baseline_effort = meta.get("baseline_effort", "")
         if baseline_effort:
             body["reasoning"] = {"effort": baseline_effort}
+        # Anthropic Claude 显式缓存特别处理：
+        # 与 OpenAI / Gemini 默认自动开启隐式缓存不同，Claude 全系列（含 Anthropic 官方、Google Vertex、
+        # Bedrock、Azure 等渠道）默认关闭缓存，必须显式声明 cache_control 才会写入并复用前缀 KV 缓存。
+        # OpenRouter 支持专门针对 Claude 模型（含 ~anthropic/ 动态别名）在请求体顶层注入 cache_control，
+        # 由网关自动将断点打在末尾可缓存块上并随多轮对话推进（默认 5 分钟 TTL，不污染通用 api_messages）。
+        if model_id.lstrip("~").startswith("anthropic/"):
+            body["cache_control"] = {"type": "ephemeral"}
 
     tools, tool_map = build_tools(
         tool_names=meta["tools"],

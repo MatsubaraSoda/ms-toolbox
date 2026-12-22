@@ -33,7 +33,7 @@
 
 - **模型存在性与多模态能力校验**：调用 `llm.get_model_modalities(model_id)` 查询 OpenRouter `/api/v1/models` 进程级模态缓存（缓存未命中时自动拉取刷新一次；若刷新后仍不存在该 `model_id` 则直接抛出 `ValueError` 拦截，非 `openrouter.ai` 渠道则默认视为支持 `{"text", "image"}`），据此得出 `supports_image = "image" in modalities`。
 - **扁平工具组装与终端互斥闸门**：调用 `build_tools()` 组装当前勾选的内置工具（静默忽略未知旧工具名；若同时包含 `pwsh` 与 `bash` 多个终端工具则直接抛出 `ValueError` 拦截；并根据是否启用 `bash` 自动为 `read`/`write`/`edit` 注入 `ContainerFS` 或 `HostFS`，同时透传 `supports_image`）。
-- **KV 缓存与单一渠道锁定**：当请求目标为 OpenRouter 时，顶层自动注入 `session_id: session.id`；若配置了非空的 `provider`，固定生成 `"provider": {"order": [meta["provider"]], "allow_fallbacks": False}` 锁定单一上游渠道，防止跨供应商漂移导致 KV 缓存失效。
+- **KV 缓存与单一渠道锁定**：当请求目标为 OpenRouter 时，顶层自动注入 `session_id: session.id`；若配置了非空的 `provider`，固定生成 `"provider": {"order": [meta["provider"]], "allow_fallbacks": False}` 锁定单一上游渠道，防止跨供应商漂移导致 KV 缓存失效；此外，针对默认关闭隐式缓存的 Anthropic Claude 系列模型（`anthropic/` 或 `~anthropic/`），顶层额外自动注入 `"cache_control": {"type": "ephemeral"}`（默认 5 分钟 TTL 自动推进断点，不侵入通用 `api_messages`）。
 - **顶层思考强度基线固定**：当请求目标为 OpenRouter 且 `meta["baseline_effort"]` 非空时，顶层固定注入 `"reasoning": {"effort": meta["baseline_effort"]}`（为空即 `default` 时不携带 `reasoning` 字段）。后续轮次中途调整 `effort` 均在 `api_messages` 中通过 `configuration_update` 消息完成，绝不改动请求体顶层 `reasoning`，避免请求前缀变化导致历史 KV 缓存失效。
 - **按需挂载 `system` 消息与纯文本模型历史图片动态降级**：`api_messages.json` 不存储顶置系统提示词；每步发请求前先通过 `strip_unsupported_images(session.api_messages, supports_image)` 在**当次内存请求副本**中按需将不支持图像输入模型的历史 `image_url` 内容块替换为占位文本 `(image omitted: model does not support images)`（绝不修改磁盘上的 `api_messages.json`，确保中途切纯文本模型不报 `400` 且随时切回视觉模型时历史图片完好），再将 `{"role": "system", "content": session.meta["system_prompt"]}` 动态拼入 `messages[0]`。
 
