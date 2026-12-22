@@ -39,15 +39,15 @@ export function createSessions() {
 
   // 对话列表
   const sessionList = document.createElement("ul");
-  sessionList.className = "flex flex-col px-4 pt-2";
+  sessionList.className = "flex flex-col gap-1";
 
   for (const session of sessions) {
     const sessionItem = document.createElement("li");
-    sessionItem.className = "flex h-8 shrink-0 items-center rounded-lg";
+    sessionItem.className = "flex h-8 shrink-0 items-center rounded-lg text-muted-foreground hover:text-foreground hover:bg-foreground/5";
 
     const sessionButton = document.createElement("button");
     sessionButton.type = "button";
-    sessionButton.className = "flex h-full min-w-0 flex-1 items-center px-3 text-sm";
+    sessionButton.className = "flex h-full min-w-0 flex-1 items-center px-2.5 text-sm";
 
     const sessionItemTitle = document.createElement("span");
     sessionItemTitle.className = "truncate";

@@ -18,7 +18,7 @@ export function createShell() {
 
   const appName = document.createElement("span");
   appName.textContent = "MatsubaraSoda Harness";
-  appName.className = "font-semibold";
+  appName.className = "font-semibold tracking-tight";
 
   const sidebarToggleButton = document.createElement("button");
   sidebarToggleButton.type = "button";
@@ -31,11 +31,11 @@ export function createShell() {
   sidebarHeader.append(appName, sidebarToggleButton);
 
   const sidebarActions = document.createElement("div");
-  sidebarActions.className = "flex shrink-0 flex-col p-4";
+  sidebarActions.className = "flex shrink-0 flex-col px-4 pt-4 pb-6";
 
   // 只有内容区占用剩余高度并独立滚动。
   const sidebarContent = document.createElement("div");
-  sidebarContent.className = "min-h-0 flex-1 overflow-y-auto";
+  sidebarContent.className = "min-h-0 flex-1 px-4 overflow-y-auto scrollbar-thin scrollbar-thumb-transparent hover:scrollbar-thumb-muted-foreground/35";
 
   const sidebarFooter = document.createElement("footer");
   sidebarFooter.className = "flex shrink-0 flex-col border-t border-border p-4";
