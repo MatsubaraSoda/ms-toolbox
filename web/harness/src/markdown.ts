@@ -1,12 +1,39 @@
 import MarkdownIt from "markdown-it";
 import texmath from "markdown-it-texmath";
+import hljs from "highlight.js/lib/common";
+import dockerfile from "highlight.js/lib/languages/dockerfile";
+import dos from "highlight.js/lib/languages/dos";
+import latex from "highlight.js/lib/languages/latex";
+import powershell from "highlight.js/lib/languages/powershell";
 
-// 使用最简 markdown-it 配置，借用 texmath 的 dollars 规则在词法阶段保护 $ / $$ 公式，
-// 渲染时原样输出给浏览器端 MathJax 4 排版（传入轻量占位 engine 避免触发 require("katex")）。
+// 在 common 精选集（约 37 种主流语言）基础上补充高频语言，保持体积克制且离线完备。
+hljs.registerLanguage("powershell", powershell);
+hljs.registerLanguage("dockerfile", dockerfile);
+hljs.registerLanguage("dos", dos);
+hljs.registerLanguage("latex", latex);
+
+// 使用最简 markdown-it 配置：
+// - 通过原生 highlight 回调接入 highlight.js（仅高亮显式声明且已注册的语言，未标注语言保持纯文本）；
+// - 借用 texmath 的 dollars 规则在词法阶段保护 $ / $$ 公式，渲染时原样输出给浏览器端 MathJax 4 排版。
 const md = new MarkdownIt().use(texmath, {
   delimiters: "dollars",
   engine: {
     renderToString: (tex: string) => tex,
+  },
+});
+
+md.set({
+  highlight(str, lang) {
+    const normalized = lang.trim().toLowerCase();
+    const code = str.replace(/\n$/, "");
+    if (normalized && hljs.getLanguage(normalized)) {
+      const highlighted = hljs.highlight(code, {
+        language: normalized,
+        ignoreIllegals: true,
+      }).value;
+      return `<pre><code class="hljs language-${md.utils.escapeHtml(normalized)}">${highlighted}</code></pre>`;
+    }
+    return `<pre><code class="hljs">${md.utils.escapeHtml(code)}</code></pre>`;
   },
 });
 

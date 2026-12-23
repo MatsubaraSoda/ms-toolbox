@@ -94,21 +94,53 @@ const MARKDOWN_SHOWCASE = `# Markdown 常见语法渲染测试
 | \`markdown-it\` | 解析 CommonMark 与表格 | 已接入 | $O(n)$ |
 | \`texmath\` | 词法阶段保护 \`$\` / \`$$\` | 已接入 | $O(n)$ |
 | \`mathjax@4\` | 浏览器离线 CHTML + 右键菜单 | 已接入 | 异步排版 |
-| 代码高亮 | 语法着色（下一阶段按需接入） | 预留结构 | — |
+| \`highlight.js\` | 块级代码语法高亮 | 已接入 | $O(n)$ |
 
 ---
 
-## 代码块占位样式测试
+## 代码块语法高亮测试
 
 \`\`\`ts
-export function renderMarkdown(source: string): string {
-  return md.render(source);
+// dom.ts - 轻量 DOM 构建辅助函数
+export function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className = "",
+  ...children: (Node | string)[]
+): HTMLElementTagNameMap[K] {
+  const element = document.createElement(tag);
+  element.className = className;
+  element.append(...children);
+  return element;
 }
 \`\`\`
 
 \`\`\`python
-def greet(name: str) -> str:
-    return f"Hello, {name}!"
+from dataclasses import dataclass
+
+@dataclass
+class Session:
+    id: str
+    title: str
+    turns: int = 0
+
+def summarize(session: Session) -> str:
+    return f"[{session.id}] {session.title} ({session.turns} turns)"
+\`\`\`
+
+\`\`\`pwsh
+# 在 Windows 宿主机验证构建与类型检查
+Set-Location web\\harness
+npm run build
+\`\`\`
+
+\`\`\`
+web/harness/
+├── index.html
+├── vite.config.ts
+└── src/
+    ├── index.css
+    ├── markdown.ts
+    └── session-messages.ts
 \`\`\`
 `;
 

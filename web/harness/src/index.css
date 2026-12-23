@@ -2,16 +2,42 @@
 @import "@fontsource-variable/noto-sans";
 @import "@fontsource-variable/noto-sans-sc";
 @import "@fontsource-variable/noto-sans-jp";
+@import "highlight.js/styles/github.css";
 @plugin "@tailwindcss/typography";
 
 /* 基础配色：组件按用途选色，在这里统一调整色阶。 */
 @theme inline {
   --font-sans: "Noto Sans Variable", "Noto Sans SC Variable", "Noto Sans JP Variable", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", "Noto Sans SC Variable", "Noto Sans JP Variable", monospace;
 
   --color-background: var(--color-white);
   --color-sidebar: var(--color-neutral-100);
   --color-foreground: var(--color-neutral-900);
   --color-muted-foreground: var(--color-neutral-500);
+}
+
+/* 块级代码：覆盖 prose 默认黑底，改用与侧边栏一致的浅灰底，文字着色交给 highlight.js 主题 */
+.prose pre {
+  background-color: var(--color-sidebar);
+  color: var(--color-foreground);
+  border: 1px solid color-mix(in oklab, var(--color-foreground) 10%, transparent);
+}
+.prose pre code.hljs {
+  background: transparent;
+  padding: 0;
+  overflow-x: visible;
+}
+
+/* 行内代码：GitHub 风格淡灰底，去掉 prose 默认前后反引号 */
+.prose :not(pre) > code {
+  font-weight: 400;
+  background-color: var(--color-sidebar);
+  padding: 0.15em 0.35em;
+  border-radius: 0.375rem;
+}
+.prose :not(pre) > code::before,
+.prose :not(pre) > code::after {
+  content: none;
 }
 
 /* 防止超长块级公式撑破对话容器，允许公式局部横向滚动 */
