@@ -47,56 +47,154 @@ export function createShell() {
   mainHeader.className = "flex h-12 shrink-0 items-center border-b border-foreground/10 px-4";
 
   // 主区域中部
+  // scroll-pb-8：输入文字触发自动滚屏追随光标时，浏览器默认只让光标贴边；预留 32px 底部滚动内边距，确保文本框底边圆角和容器底部留白完整露出。
   const mainContent = document.createElement("div");
-  mainContent.className = "min-h-0 flex-1 flex justify-center";
+  mainContent.className = "min-h-0 flex-1 flex justify-center overflow-y-auto scroll-pb-8 scrollbar-thin scrollbar-thumb-transparent hover:scrollbar-thumb-muted-foreground/35";
 
-  const mainSessionSettingsPanel = document.createElement("section");
-  mainSessionSettingsPanel.className = "w-full max-w-180 flex flex-col gap-1";
+  const sessionSettings = document.createElement("section");
+  sessionSettings.className = "w-full max-w-180 h-fit flex flex-col gap-2 py-6 px-4";
+
+  const sessionSettingsPreset = el("fieldset", "shrink-0 flex min-w-0 flex-col gap-2");
+  const sessionSettingsConfig = el("fieldset", "shrink-0 flex min-w-0 flex-col gap-2");
+
+  // 智能体预设
+  const agentSelect = el(
+    "select",
+    "flex h-9 items-center px-2.5 rounded-lg shrink-0 border border-foreground/5 focus-within:border-foreground/10 outline-0",
+    el("option", "", "【默认】")
+  )
+  const agent = el(
+    "label",
+    "shrink-0 flex flex-col gap-1.5",
+    el("span", "tracking-tight text-muted-foreground text-sm", "agent"),
+    agentSelect
+  )
+
+  // 思考强度
+  const effortSelect = el(
+    "select",
+    "flex h-9 items-center px-2.5 rounded-lg shrink-0 border border-foreground/5 focus-within:border-foreground/10 outline-0",
+    el("option", "", "default"),
+    el("option", "", "max"),
+    el("option", "", "xhigh"),
+    el("option", "", "high"),
+    el("option", "", "medium"),
+    el("option", "", "low"),
+    el("option", "", "minimal"),
+    el("option", "", "none"),
+  );
+  const effort = el(
+    "label",
+    "shrink-0 flex flex-col gap-1.5",
+    el("span", "tracking-tight text-muted-foreground text-sm", "effort"),
+    effortSelect
+  );
+
+  // 项目文件夹
+  const workspaceDirInput = el(
+    "input",
+    "flex h-9 items-center px-2.5 rounded-lg shrink-0 border border-foreground/5 focus-within:border-foreground/10 outline-0",
+  );
+  workspaceDirInput.type = "text";
+  const workspaceDir = el(
+    "label",
+    "shrink-0 flex flex-col gap-1.5",
+    el("span", "tracking-tight text-muted-foreground text-sm", "workspace_dir"),
+    workspaceDirInput
+  );
 
   // 模型
-  const model = el(
-    "div",
-    "flex flex-col gap-1.5",
-    el("span", "tracking-tight text-muted-foreground text-sm", "model"),
-    el(
-      "button",
-      "flex h-9 items-center px-2.5 rounded-lg shrink-0 hover:bg-foreground/5 text-sm border border-foreground/5 focus-within:border-foreground/10",
-      el("span", "", "deepseek"),
-      icon(ChevronDown, "size-4 ml-auto")
-    )
+  const modelInput = el(
+    "input",
+    "flex h-9 items-center px-2.5 rounded-lg shrink-0 border border-foreground/5 focus-within:border-foreground/10 outline-0",
   );
+  modelInput.type = "text";
+  const model = el(
+    "label",
+    "shrink-0 flex flex-col gap-1.5",
+    el("span", "tracking-tight text-muted-foreground text-sm", "model"),
+    modelInput
+  );
+
+  // 提供商
+  const providerInput = el(
+    "input",
+    "flex h-9 items-center px-2.5 rounded-lg shrink-0 border border-foreground/5 focus-within:border-foreground/10 outline-0",
+  );
+  providerInput.type = "text";
+  const provider = el(
+    "label",
+    "shrink-0 flex flex-col gap-1.5",
+    el("span", "tracking-tight text-muted-foreground text-sm", "provider"),
+    providerInput
+  );
+
+  // 内置工具，八个
+  // read write edit pwsh bash web_search web_fetch subagent
+  const mockTools = [
+    { id: "read" },
+    { id: "write" },
+    { id: "edit" },
+    { id: "pwsh" },
+    { id: "bash" },
+    { id: "web_search"},
+    { id: "web_fetch" },
+    { id: "subagent" },
+  ];
+
+  const tools = el(
+    "fieldset",
+    "shrink-0 flex min-w-0 flex-col gap-1",
+    el("legend", "mb-1.5 tracking-tight text-muted-foreground text-sm", "tools")
+  );
+
+  for (const tool of mockTools) {
+    const toolInput = el("input", "size-4 accent-foreground");
+    toolInput.type = "checkbox";
+    toolInput.name = "tools";
+    toolInput.value = tool.id;
+
+    const toolOption = el(
+      "label",
+      "flex min-h-9 items-center gap-2 rounded-lg px-2.5 text-sm cursor-pointer transition-colors hover:bg-foreground/5 has-checked:bg-foreground/10 has-disabled:cursor-not-allowed has-disabled:opacity-50",
+      toolInput,
+      tool.id
+    );
+
+    tools.append(toolOption);
+  }
 
   // 系统提示词
   const systemPrompt = el(
-    "div",
-    "flex flex-col gap-1.5",
-    el("span", "tracking-tight text-muted-foreground text-sm", "system prompt"),
+    "label",
+    "shrink-0 flex flex-col gap-1.5",
+    el("span", "tracking-tight text-muted-foreground text-sm", "system_prompt"),
     el(
       "textarea",
-      "min-h-12 h-24 w-full outline-none overflow-y-auto scrollbar-thin scrollbar-thumb-transparent hover:scrollbar-thumb-muted-foreground/35 border border-foreground/5 focus-within:border-foreground/10 rounded-lg px-2 py-1 text-sm bg-foreground/5"
+      "field-sizing-content min-h-80 w-full resize-none outline-none border border-foreground/5 focus-within:border-foreground/10 rounded-lg px-2 py-1 text-sm bg-foreground/5"
     )
   );
 
-  mainSessionSettingsPanel.append(model, systemPrompt);
-  mainContent.append(mainSessionSettingsPanel);
+  sessionSettingsPreset.append(agent);
+  sessionSettingsConfig.append(effort, workspaceDir, model, provider, tools, systemPrompt);
+  sessionSettings.append(sessionSettingsPreset, sessionSettingsConfig);
+  mainContent.append(sessionSettings);
 
   // 主区域底部 composer usageBar
   const mainFooter = document.createElement("div");
-  mainFooter.className = "flex flex-col items-center shrink-0 px-4 pb-6";
+  mainFooter.className = "flex flex-col items-center shrink-0 px-4 py-6 bg-background";
 
   const composer = document.createElement("div");
   composer.className = "w-full max-w-180 flex flex-col rounded-2xl border border-foreground/15 focus-within:border-foreground/25";
 
-  const composerInput = document.createElement("textarea");
-  composerInput.className = "field-sizing-content max-h-48 w-full resize-none px-4 pt-4 pb-2 outline-none overflow-y-auto scrollbar-thin scrollbar-thumb-transparent hover:scrollbar-thumb-muted-foreground/35";
-  composerInput.placeholder = "输入内容...";
+  const composerTextArea = document.createElement("textarea");
+  composerTextArea.className = "field-sizing-content max-h-48 w-full resize-none px-4 pt-4 pb-2 outline-none overflow-y-auto scrollbar-thin scrollbar-thumb-transparent hover:scrollbar-thumb-muted-foreground/35";
+  composerTextArea.placeholder = "输入内容...";
 
   const composerToolbar = document.createElement("div");
-  composerToolbar.className = "flex items-center px-4 pb-2";
+  composerToolbar.className = "flex items-center px-2 pb-2";
 
   const attachmentButton = iconButton(Paperclip, "添加附件");
-
-  const workspaceDirButton = iconButton(Folder, "更改项目文件夹");
 
   const sendButton = document.createElement("button");
   sendButton.type = "button";
@@ -107,8 +205,8 @@ export function createShell() {
   sendIcon.classList.add("size-4");
   sendButton.append(sendIcon);
 
-  composerToolbar.append(attachmentButton, workspaceDirButton, sendButton);
-  composer.append(composerInput, composerToolbar);
+  composerToolbar.append(attachmentButton, sendButton);
+  composer.append(composerTextArea, composerToolbar);
 
   const usageBar = document.createElement("div");
 
