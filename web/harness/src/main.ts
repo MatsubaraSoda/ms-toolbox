@@ -1,13 +1,17 @@
 import "./index.css";
 import { createElement, Settings } from "lucide";
-import { mockSessions } from "./mock";
+import { mockSessions, mockTools } from "./mock";
 import { createShell } from "./shell";
 import { createSessions } from "./sessions";
+import { createSessionMessages } from "./session-messages";
+import { createSessionSettings } from "./session-settings";
 
 document.body.className = "bg-background text-foreground";
 
 const shell = createShell();
 const sessions = createSessions(mockSessions);
+const sessionMessages = createSessionMessages();
+const sessionSettings = createSessionSettings(mockTools);
 
 // 应用设置（暂未实现）
 const appSettingsButton = document.createElement("button");
@@ -25,3 +29,11 @@ shell.sidebarFooter.append(appSettingsButton);
 
 // 组装主区域
 shell.mainHeader.append(sessions.sessionTitle, sessions.sessionMessagesButton, sessions.sessionSettingsButton);
+shell.mainContent.replaceChildren(sessionMessages);
+
+sessions.sessionMessagesButton.addEventListener("click", () => {
+  shell.mainContent.replaceChildren(sessionMessages);
+});
+sessions.sessionSettingsButton.addEventListener("click", () => {
+  shell.mainContent.replaceChildren(sessionSettings);
+});

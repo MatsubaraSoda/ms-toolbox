@@ -1,4 +1,5 @@
 import type { Session } from "./sessions";
+import type { Tool } from "./session-settings";
 
 // 暂时模拟后端返回的对话列表：观察不同长度的标题和列表滚动效果。
 export const mockSessions: Session[] = [
@@ -19,3 +20,15 @@ export const mockSessions: Session[] = [
 for (let i = mockSessions.length + 1; i <= 50; i++) {
   mockSessions.push({ id: String(i), title: `模拟对话 ${i}` });
 }
+
+// 暂时模拟后端返回的内置工具列表：read write edit pwsh bash web_search web_fetch subagent
+export const mockTools: Tool[] = [
+  { id: "read" },
+  { id: "write" },
+  { id: "edit" },
+  { id: "pwsh" },
+  { id: "bash" },
+  { id: "web_search" },
+  { id: "web_fetch" },
+  { id: "subagent" },
+];
