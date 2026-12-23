@@ -23,5 +23,5 @@ shell.sidebarActions.append(sessions.newSessionButton);
 shell.sidebarContent.append(sessions.sessionList);
 shell.sidebarFooter.append(appSettingsButton);
 
-// 组装主区域，mainView 暂时留白
-shell.mainHeader.append(sessions.sessionTitle, sessions.sessionSettingsButton);
+// 组装主区域
+shell.mainHeader.append(sessions.sessionTitle, sessions.sessionMessagesButton, sessions.sessionSettingsButton);

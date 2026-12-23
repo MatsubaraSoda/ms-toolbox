@@ -1,4 +1,6 @@
-import { createElement, PanelLeft, Paperclip, Folder, ArrowUp } from "lucide";
+import { el } from "./dom";
+import { icon, iconButton } from "./ui";
+import { createElement, PanelLeft, Paperclip, Folder, ArrowUp, ChevronDown } from "lucide";
 
 export function createShell() {
   const shell = document.querySelector<HTMLElement>("#shell");
@@ -20,14 +22,8 @@ export function createShell() {
   appName.textContent = "MatsubaraSoda Harness";
   appName.className = "font-semibold tracking-tight";
 
-  const sidebarToggleButton = document.createElement("button");
-  sidebarToggleButton.type = "button";
-  sidebarToggleButton.className = "flex shrink-0 items-center justify-center text-muted-foreground hover:text-foreground";
-  sidebarToggleButton.title = "折叠侧边栏";
+  const sidebarToggleButton = iconButton(PanelLeft, "折叠侧边栏");
 
-  const sidebarToggleIcon = createElement(PanelLeft);
-  sidebarToggleIcon.classList.add("size-4");
-  sidebarToggleButton.append(sidebarToggleIcon);
   sidebarHeader.append(appName, sidebarToggleButton);
 
   const sidebarActions = document.createElement("div");
@@ -46,12 +42,45 @@ export function createShell() {
   const main = document.createElement("main");
   main.className = "flex min-h-0 min-w-0 flex-col";
 
+  // 主区域顶部
   const mainHeader = document.createElement("header");
-  mainHeader.className = "flex h-12 shrink-0 items-center gap-2 border-b border-foreground/10 px-4";
+  mainHeader.className = "flex h-12 shrink-0 items-center border-b border-foreground/10 px-4";
 
+  // 主区域中部
   const mainContent = document.createElement("div");
-  mainContent.className = "min-h-0 flex-1";
+  mainContent.className = "min-h-0 flex-1 flex justify-center";
 
+  const mainSessionSettingsPanel = document.createElement("section");
+  mainSessionSettingsPanel.className = "w-full max-w-180 flex flex-col gap-1";
+
+  // 模型
+  const model = el(
+    "div",
+    "flex flex-col gap-1.5",
+    el("span", "tracking-tight text-muted-foreground text-sm", "model"),
+    el(
+      "button",
+      "flex h-9 items-center px-2.5 rounded-lg shrink-0 hover:bg-foreground/5 text-sm border border-foreground/5 focus-within:border-foreground/10",
+      el("span", "", "deepseek"),
+      icon(ChevronDown, "size-4 ml-auto")
+    )
+  );
+
+  // 系统提示词
+  const systemPrompt = el(
+    "div",
+    "flex flex-col gap-1.5",
+    el("span", "tracking-tight text-muted-foreground text-sm", "system prompt"),
+    el(
+      "textarea",
+      "min-h-12 h-24 w-full outline-none overflow-y-auto scrollbar-thin scrollbar-thumb-transparent hover:scrollbar-thumb-muted-foreground/35 border border-foreground/5 focus-within:border-foreground/10 rounded-lg px-2 py-1 text-sm bg-foreground/5"
+    )
+  );
+
+  mainSessionSettingsPanel.append(model, systemPrompt);
+  mainContent.append(mainSessionSettingsPanel);
+
+  // 主区域底部 composer usageBar
   const mainFooter = document.createElement("div");
   mainFooter.className = "flex flex-col items-center shrink-0 px-4 pb-6";
 
@@ -59,28 +88,15 @@ export function createShell() {
   composer.className = "w-full max-w-180 flex flex-col rounded-2xl border border-foreground/15 focus-within:border-foreground/25";
 
   const composerInput = document.createElement("textarea");
-  composerInput.className = "field-sizing-content max-h-48 w-full resize-none px-4 py-3 outline-none overflow-y-auto scrollbar-thin scrollbar-thumb-transparent hover:scrollbar-thumb-muted-foreground/35";
+  composerInput.className = "field-sizing-content max-h-48 w-full resize-none px-4 pt-4 pb-2 outline-none overflow-y-auto scrollbar-thin scrollbar-thumb-transparent hover:scrollbar-thumb-muted-foreground/35";
   composerInput.placeholder = "输入内容...";
 
   const composerToolbar = document.createElement("div");
-  composerToolbar.className = "flex items-center px-4 pb-2 gap-3";
+  composerToolbar.className = "flex items-center px-4 pb-2";
 
-  const attachmentButton = document.createElement("button");
-  attachmentButton.type = "button";
-  attachmentButton.className = "flex shrink-0 items-center justify-center text-muted-foreground hover:text-foreground";
-  attachmentButton.title = "添加附件";
+  const attachmentButton = iconButton(Paperclip, "添加附件");
 
-  const attachmentIcon = createElement(Paperclip);
-  attachmentIcon.classList.add("size-4");
-  attachmentButton.append(attachmentIcon);
-
-  const workspaceDirButton = document.createElement("button");
-  workspaceDirButton.type = "button";
-  workspaceDirButton.className = "flex shrink-0 items-center justify-center text-muted-foreground hover:text-foreground gap-1 text-sm";
-
-  const workspaceDirIcon = createElement(Folder);
-  workspaceDirIcon.classList.add("size-4");
-  workspaceDirButton.append(workspaceDirIcon, "ms-toolbox-harness");
+  const workspaceDirButton = iconButton(Folder, "更改项目文件夹");
 
   const sendButton = document.createElement("button");
   sendButton.type = "button";
@@ -95,7 +111,7 @@ export function createShell() {
   composer.append(composerInput, composerToolbar);
 
   const usageBar = document.createElement("div");
-  
+
   mainFooter.append(composer, usageBar);
 
   main.append(mainHeader, mainContent, mainFooter);
@@ -110,5 +126,5 @@ export function createShell() {
     isSidebarCollapsed ? mainHeader.prepend(sidebarToggleButton) : sidebarHeader.append(sidebarToggleButton);
   })
 
-  return { sidebarActions, sidebarContent, sidebarFooter, mainHeader, mainView: mainContent };
+  return { sidebarHeader, sidebarActions, sidebarContent, sidebarFooter, mainHeader, mainContent, mainFooter };
 }

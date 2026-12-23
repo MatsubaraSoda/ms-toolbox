@@ -1,4 +1,6 @@
-import { createElement, Plus, Settings2 } from "lucide";
+import { el } from "./dom";
+import { iconButton } from "./ui";
+import { createElement, Plus, Settings2, MessageSquare } from "lucide";
 
 export interface Session {
   id: string;
@@ -43,18 +45,16 @@ export function createSessions(sessions: Session[]) {
   }
 
   // 当前对话标题
-  const sessionTitle = document.createElement("span");
-  sessionTitle.className = "flex-1 text-sm truncate";
+  const sessionTitle = el(
+    "span",
+    "flex-1 text-sm truncate"
+  );
+
+  // 当前对话内容
+  const sessionMessagesButton = iconButton(MessageSquare, "当前对话内容");
 
   // 当前对话设置
-  const sessionSettingsButton = document.createElement("button");
-  sessionSettingsButton.type = "button";
-  sessionSettingsButton.className = "flex shrink-0 items-center justify-center text-muted-foreground hover:text-foreground";
-  sessionSettingsButton.title = "当前对话设置";
-
-  const sessionSettingsIcon = createElement(Settings2);
-  sessionSettingsIcon.classList.add("size-4");
-  sessionSettingsButton.append(sessionSettingsIcon);
+  const sessionSettingsButton = iconButton(Settings2, "当前对话设置");
 
   // 切换当前对话：activeSessionId 只在这里修改，保证标题和列表高亮同步更新。
   function selectSession(id: string | null) {
@@ -70,5 +70,5 @@ export function createSessions(sessions: Session[]) {
 
   selectSession(activeSessionId);
 
-  return { newSessionButton, sessionList, sessionTitle, sessionSettingsButton };
+  return { newSessionButton, sessionList, sessionTitle, sessionMessagesButton, sessionSettingsButton };
 }
