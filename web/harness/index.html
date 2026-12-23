@@ -4,6 +4,40 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>MatsubaraSoda Harness</title>
+    <script>
+      window.MathJax = {
+        loader: {
+          paths: {
+            fonts: "[mathjax]",
+          },
+          load: ["[tex]/mhchem"],
+        },
+        tex: {
+          inlineMath: [["$", "$"]],
+          displayMath: [["$$", "$$"]],
+          packages: { "[+]": ["mhchem"] },
+        },
+        output: {
+          fontPath: "[mathjax]/mathjax-newcm-font",
+        },
+        options: {
+          ignoreHtmlClass: "mathjax-ignore",
+          processHtmlClass: "mathjax-process",
+          enableEnrichment: false,
+          enableSpeech: false,
+          enableBraille: false,
+          enableExplorer: false,
+          menuOptions: {
+            settings: {
+              enrich: false,
+              speech: false,
+              braille: false,
+            },
+          },
+        },
+      };
+    </script>
+    <script defer src="/mathjax/tex-chtml.js"></script>
   </head>
   <body>
     <div id="shell"></div>

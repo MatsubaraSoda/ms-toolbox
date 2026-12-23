@@ -2,6 +2,7 @@
 @import "@fontsource-variable/noto-sans";
 @import "@fontsource-variable/noto-sans-sc";
 @import "@fontsource-variable/noto-sans-jp";
+@plugin "@tailwindcss/typography";
 
 /* 基础配色：组件按用途选色，在这里统一调整色阶。 */
 @theme inline {
@@ -11,4 +12,10 @@
   --color-sidebar: var(--color-neutral-100);
   --color-foreground: var(--color-neutral-900);
   --color-muted-foreground: var(--color-neutral-500);
+}
+
+/* 防止超长块级公式撑破对话容器，允许公式局部横向滚动 */
+.math-block {
+  overflow-x: auto;
+  overflow-y: hidden;
 }
