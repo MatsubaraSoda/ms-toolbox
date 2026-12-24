@@ -41,37 +41,50 @@ export function createSessions(callbacks: SessionsCallbacks) {
   const sessionSettingsButton = iconButton(Settings2, "当前对话设置");
   sessionSettingsButton.addEventListener("click", () => callbacks.onShowSettings());
 
-  function group(title: string, sessions: Session[], active: Session | undefined, select: (id: string) => void) {
-    const items: HTMLLIElement[] = [];
+  function group(
+    title: string,
+    items: Session[],
+    active: Session | undefined,
+    select: (id: string) => void
+  ) {
+    const listItems: HTMLLIElement[] = [];
 
-    for (const session of sessions) {
-      const sessionItem = el(
+    for (const item of items) {
+      const li = el(
         "li",
         "flex h-8 shrink-0 items-center rounded-lg text-muted-foreground hover:text-foreground hover:bg-foreground/5 data-active:text-foreground data-active:bg-foreground/10 transition-colors"
       );
-      sessionItem.toggleAttribute("data-active", session === active);
+      li.toggleAttribute("data-active", item === active);
 
-      const sessionButton = el(
+      const button = el(
         "button",
         "flex h-full min-w-0 flex-1 items-center px-2.5 text-sm cursor-pointer",
-        el("span", "truncate", session.title)
+        el("span", "truncate", item.title)
       );
-      sessionButton.type = "button";
-      sessionButton.addEventListener("click", () => select(session.id));
+      button.type = "button";
+      button.addEventListener("click", () => select(item.id));
 
-      sessionItem.append(sessionButton);
-      items.push(sessionItem);
+      li.append(button);
+      listItems.push(li);
     }
 
-    return el("section", "mb-6",
+    return el(
+      "section",
+      "mb-6",
       el("h2", "px-2.5 mb-2 text-xs font-medium text-muted-foreground", title),
-      el("ul", "flex flex-col gap-1", ...items)
+      el("ul", "flex flex-col gap-1", ...listItems)
     );
   }
 
-  function render(sessions: Session[], scenes: Session[], active?: Session) {
+  function render(
+    sessions: Session[],
+    workbench: Session[],
+    playgrounds: Session[],
+    active?: Session
+  ) {
     sessionList.replaceChildren(
-      group("Playground", scenes, active, callbacks.onSelectScene),
+      group("样式锻造台", workbench, active, callbacks.onSelectScene),
+      group("场景与排版", playgrounds, active, callbacks.onSelectScene),
       group("对话", sessions, active, callbacks.onSelectSession)
     );
     sessionTitle.textContent = active?.title ?? "新建对话";

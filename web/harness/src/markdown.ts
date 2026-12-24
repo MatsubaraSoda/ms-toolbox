@@ -74,36 +74,42 @@ function waitForMathJaxStartup(): Promise<MathJaxGlobal | undefined> {
 }
 
 let typesetting = false;
-let nextTarget: HTMLElement | null = null;
+const pendingTargets = new Set<HTMLElement>();
 
 export function renderMarkdown(source: string): string {
   return md.render(source);
 }
 
-export function clearMath(el: HTMLElement): void {
-  window.MathJax?.typesetClear?.([el]);
+export function clearMath(container: HTMLElement): void {
+  for (const target of pendingTargets) {
+    if (target === container || container.contains(target)) {
+      pendingTargets.delete(target);
+    }
+  }
+  window.MathJax?.typesetClear?.([container]);
 }
 
 export function typesetMath(el: HTMLElement): void {
-  if (typesetting) {
-    nextTarget = el;
-    return;
-  }
+  pendingTargets.add(el);
+  if (typesetting) return;
+  flushMathQueue();
+}
 
+function flushMathQueue(): void {
   typesetting = true;
   // 延后到微任务再执行，确保调用方紧随其后的同步 DOM 挂载（如切视图）已经完成。
   Promise.resolve()
     .then(() => waitForMathJaxStartup())
     .then((mj) => {
-      if (!mj?.typesetPromise || !el.isConnected) return;
-      return mj.typesetPromise([el]);
+      const targets = [...pendingTargets].filter((node) => node.isConnected);
+      pendingTargets.clear();
+      if (!mj?.typesetPromise || targets.length === 0) return;
+      return mj.typesetPromise(targets);
     })
     .finally(() => {
       typesetting = false;
-      if (nextTarget) {
-        const target = nextTarget;
-        nextTarget = null;
-        typesetMath(target);
+      if (pendingTargets.size > 0) {
+        flushMathQueue();
       }
     });
 }

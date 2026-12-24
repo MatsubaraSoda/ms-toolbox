@@ -1,4 +1,4 @@
-import type { Message } from "./session-messages";
+import type { Message } from "./messages/types";
 import type { Session } from "./sessions";
 import type { AgentPreset, SessionMeta, Tool } from "./session-settings";
 

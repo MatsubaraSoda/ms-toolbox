@@ -69,18 +69,42 @@ main > header:has(.playback:not([hidden])) > span {
 @container (width < 232px) {
   .playback > span { display: none; }
 }
-.message-detail > summary::-webkit-details-marker { display: none; }
-.message-detail[open] > summary svg:last-child { transform: rotate(90deg); }
-.message-detail article { color: inherit; }
+/* 折叠块（思考过程 / 工具调用）：隐藏浏览器原生三角，展开时旋转自定义箭头 */
+.message-detail > summary {
+  list-style: none;
+}
+.message-detail > summary::-webkit-details-marker {
+  display: none;
+}
+.message-detail[open] > summary [data-chevron] {
+  transform: rotate(90deg);
+}
+.message-detail .prose {
+  color: inherit;
+}
+
+/* 正在思考中的文字扫光动画 */
 .thinking {
-  background: linear-gradient(105deg, #737373 36%, #ccc 48%, #737373 60%) 100% 0 / 240% 100%;
+  background: linear-gradient(
+      105deg,
+      var(--color-muted-foreground) 36%,
+      color-mix(in oklab, var(--color-muted-foreground) 35%, var(--color-background)) 48%,
+      var(--color-muted-foreground) 60%
+    )
+    100% 0 / 240% 100%;
   background-clip: text;
   color: transparent;
   animation: thought-sweep 1.8s linear infinite;
 }
-@keyframes thought-sweep { to { background-position: -70% 0; } }
+@keyframes thought-sweep {
+  to {
+    background-position: -70% 0;
+  }
+}
+
+/* 流式正文末尾闪烁光标 */
 .streaming:empty::after,
-.streaming > :is(p,h1,h2,h3):last-child::after {
+.streaming > :is(p, h1, h2, h3):last-child::after {
   content: "";
   display: inline-block;
   height: 1em;
@@ -90,10 +114,15 @@ main > header:has(.playback:not([hidden])) > span {
   background: currentColor;
   animation: caret-blink 1s ease-in-out infinite alternate;
 }
-@keyframes caret-blink { to { opacity: 0.25; } }
+@keyframes caret-blink {
+  to {
+    opacity: 0.25;
+  }
+}
+
+/* Playground 暂停时冻结扫光、旋转与光标动画 */
 [data-frozen] :is(.thinking, .animate-spin),
 [data-frozen] .streaming *::after,
-[data-frozen] .streaming::after { animation-play-state: paused; }
-@media (prefers-reduced-motion: reduce) {
-  .thinking, .message-detail .animate-spin, .streaming *::after, .streaming::after { animation: none; }
+[data-frozen] .streaming::after {
+  animation-play-state: paused;
 }

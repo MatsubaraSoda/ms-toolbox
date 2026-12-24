@@ -6,10 +6,19 @@ import { mockAgents, mockSessions, mockTools, type MockSession } from "./mock";
 import { createShell } from "./shell";
 import { createSessions, type SessionView } from "./sessions";
 import { createPlayground } from "./playground";
-import { scenes, type Scene } from "./playground-scenes";
+import {
+  playbackScenes,
+  scenes,
+  workbenchScenes,
+  type Scene,
+} from "./playground-scenes";
 import { createComposer } from "./composer";
-import { createSessionMessages } from "./session-messages";
-import { createSessionSettings, type SessionConfig, type SessionMeta } from "./session-settings";
+import { createSessionMessages } from "./messages/message-list";
+import {
+  createSessionSettings,
+  type SessionConfig,
+  type SessionMeta,
+} from "./session-settings";
 
 document.body.className = "bg-background text-foreground";
 
@@ -18,21 +27,27 @@ const sessionStore: MockSession[] = mockSessions.map((session) => ({
   ...session,
   meta: { ...session.meta, tools: [...session.meta.tools] },
 }));
-type Selection = { kind: "draft" } | { kind: "session"; item: MockSession } | { kind: "scene"; item: Scene };
+
+type Selection =
+  | { kind: "draft" }
+  | { kind: "session"; item: MockSession }
+  | { kind: "scene"; item: Scene };
+
 let selection: Selection = { kind: "draft" };
 let currentView: SessionView = "settings";
 let nextSessionNumber = 1;
+let activeHash = "";
 
 const shell = createShell();
 
 const sessions = createSessions({
   onNewSession: () => enterNewSession(),
   onSelectSession: (id) => {
-    const item = sessionStore.find(session => session.id === id);
+    const item = sessionStore.find((session) => session.id === id);
     if (item) select({ kind: "session", item });
   },
   onSelectScene: (id) => {
-    const item = scenes.find(scene => scene.id === id);
+    const item = scenes.find((scene) => scene.id === id);
     if (item) select({ kind: "scene", item });
   },
   onShowMessages: () => showView("messages"),
@@ -43,14 +58,26 @@ const composer = createComposer({
   onSend: (text) => handleSend(text),
 });
 
-const sessionMessages = createSessionMessages(() => playground.resume());
-const playground = createPlayground((messages, playing, seek) => {
-  const view = shell.mainContent;
-  const atBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 48;
-  sessionMessages.root.toggleAttribute("data-frozen", !playing);
-  sessionMessages.render(messages);
-  if (seek || atBottom) view.scrollTop = view.scrollHeight;
+const sessionMessages = createSessionMessages(() => {
+  if (selection.kind === "scene" && "steps" in selection.item) {
+    playground.resume();
+  }
 });
+
+const playground = createPlayground(
+  (messages, playing, seek) => {
+    const view = shell.mainContent;
+    const atBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 48;
+    sessionMessages.root.toggleAttribute("data-frozen", !playing);
+    sessionMessages.render(messages);
+    if (seek || atBottom) view.scrollTop = view.scrollHeight;
+  },
+  (stepIndex) => {
+    if (selection.kind !== "scene" || !("steps" in selection.item)) return;
+    const hash = formatHash(selection, stepIndex);
+    updateHash(hash, true);
+  }
+);
 
 const sessionSettings = createSessionSettings({
   tools: mockTools,
@@ -81,6 +108,29 @@ shell.mainHeader.append(
 );
 shell.mainFooter.append(composer.root);
 
+// 记录当前页面滚动位置，改代码触发 Vite 刷新时可以原地恢复
+shell.mainContent.addEventListener("scroll", () => {
+  const key = `harness:scroll:${window.location.hash || "#draft"}`;
+  sessionStorage.setItem(key, String(shell.mainContent.scrollTop));
+});
+
+function formatHash(target: Selection, stepIndex = 0): string {
+  if (target.kind === "draft") return "#draft";
+  if (target.kind === "session") return `#session/${target.item.id}`;
+  if (stepIndex > 0) return `#playground/${target.item.id}/${stepIndex + 1}`;
+  return `#playground/${target.item.id}`;
+}
+
+function updateHash(hash: string, replace = false): void {
+  activeHash = hash;
+  if (window.location.hash === hash) return;
+  if (replace) {
+    window.history.replaceState(null, "", hash);
+  } else {
+    window.history.pushState(null, "", hash);
+  }
+}
+
 function showView(view: SessionView) {
   // 新建对话草稿态只展示设置页
   const nextView: SessionView = selection.kind === "draft" ? "settings" : view;
@@ -97,7 +147,14 @@ function showView(view: SessionView) {
   sessions.setActiveView(currentView);
 }
 
-function select(next: Selection) {
+interface SelectOptions {
+  initialStep?: number;
+  syncHash?: boolean;
+}
+
+function select(next: Selection, options: SelectOptions = {}) {
+  const { initialStep = 0, syncHash = true } = options;
+
   sessionSettings.cancelEditing();
   selection = next;
   shell.closeNarrowSidebar();
@@ -105,22 +162,82 @@ function select(next: Selection) {
   sessionMessages.reset();
   sessionMessages.root.removeAttribute("data-frozen");
   shell.mainFooter.hidden = next.kind === "scene";
-  sessions.render(sessionStore, scenes, next.kind === "draft" ? undefined : next.item);
+
+  sessions.render(
+    sessionStore,
+    workbenchScenes,
+    playbackScenes,
+    next.kind === "draft" ? undefined : next.item
+  );
+
+  if (syncHash) {
+    updateHash(formatHash(next, initialStep));
+  }
+
   if (next.kind === "draft") {
     sessionSettings.setupNew();
     showView("settings");
+    shell.mainContent.scrollTop = 0;
   } else {
     showView("messages");
     if (next.kind === "session") {
       sessionSettings.setupSaved(next.item.meta);
       sessionMessages.render(next.item.messages);
+      shell.mainContent.scrollTop = 0;
     } else if ("steps" in next.item) {
-      playground.load(next.item.steps);
+      playground.load(next.item.steps, initialStep);
+      if (initialStep === 0) {
+        shell.mainContent.scrollTop = 0;
+      }
+    } else if ("groups" in next.item) {
+      sessionMessages.renderGroups(next.item.groups);
+      shell.mainContent.scrollTop = 0;
     } else {
       sessionMessages.setMarkdown(next.item.markdown);
+      shell.mainContent.scrollTop = 0;
     }
   }
-  shell.mainContent.scrollTop = 0;
+}
+
+function restoreFromHash(restoreScroll = false): void {
+  const currentHash = window.location.hash || "#draft";
+  if (!restoreScroll && currentHash === activeHash) return;
+  activeHash = currentHash;
+
+  const raw = window.location.hash.replace(/^#\/?/, "");
+  const parts = raw ? raw.split("/") : [];
+
+  let restoredPlaybackStep = false;
+
+  if (parts[0] === "playground" && parts[1]) {
+    const scene = scenes.find((item) => item.id === parts[1]);
+    if (scene) {
+      const parsedStep = parts[2] ? Number.parseInt(parts[2], 10) : 1;
+      const initialStep =
+        Number.isFinite(parsedStep) && parsedStep > 1 ? parsedStep - 1 : 0;
+      restoredPlaybackStep = "steps" in scene && initialStep > 0;
+      select({ kind: "scene", item: scene }, { initialStep, syncHash: false });
+    } else {
+      select({ kind: "draft" }, { syncHash: false });
+    }
+  } else if (parts[0] === "session" && parts[1]) {
+    const session = sessionStore.find((item) => item.id === parts[1]);
+    if (session) {
+      select({ kind: "session", item: session }, { syncHash: false });
+    } else {
+      select({ kind: "draft" }, { syncHash: false });
+    }
+  } else {
+    select({ kind: "draft" }, { syncHash: false });
+  }
+
+  if (restoreScroll && !restoredPlaybackStep) {
+    const key = `harness:scroll:${window.location.hash || "#draft"}`;
+    const saved = Number(sessionStorage.getItem(key));
+    if (Number.isFinite(saved) && saved > 0) {
+      shell.mainContent.scrollTop = saved;
+    }
+  }
 }
 
 function enterNewSession() {
@@ -177,5 +294,8 @@ function handleSaveConfig(config: SessionConfig) {
   sessionSettings.setupSaved(activeSession.meta);
 }
 
-// 刚打开页面时直接进入「新建对话」状态
-enterNewSession();
+window.addEventListener("hashchange", () => restoreFromHash());
+window.addEventListener("popstate", () => restoreFromHash());
+
+// 启动时根据 URL Hash 恢复上次停留的页面（默认进入「新建对话」）
+restoreFromHash(true);
