@@ -1,8 +1,10 @@
 import asyncio
 import inspect
 import json
+import time
 import traceback
 
+from ms_toolbox.harness import llm
 from ms_toolbox.harness.config import get_harness_config
 from ms_toolbox.harness.llm import (
     fetch_llm,
@@ -15,8 +17,45 @@ from ms_toolbox.harness.tools.utils import ToolResult
 # 全局活跃会话进程表（session_id -> asyncio.Task）
 running_tasks: dict[str, asyncio.Task] = {}
 
+# 活跃会话流式内存草稿与单调递增序号（session_id -> draft dict / int）
+_session_drafts: dict[str, dict[str, str]] = {}
+_session_seqs: dict[str, int] = {}
+
 # 已挂载的外壳层事件监听器列表
 _listeners: list[dict] = []
+
+
+def _accepts_positional_args(fn, count: int) -> bool:
+    params = inspect.signature(fn).parameters.values()
+    positional = [
+        p for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+    return has_varargs or len(positional) >= count
+
+
+def _next_seq(session_id: str) -> int:
+    seq = _session_seqs.get(session_id, 0) + 1
+    _session_seqs[session_id] = seq
+    return seq
+
+
+def _clear_draft(session_id: str):
+    _session_drafts.pop(session_id, None)
+
+
+def get_draft(session_id: str) -> tuple[dict[str, str] | None, int]:
+    """返回指定会话当前未落盘的流式草稿副本与最新序号"""
+    draft = _session_drafts.get(session_id)
+    seq = _session_seqs.get(session_id, 0)
+    return (dict(draft) if draft is not None else None), seq
+
+
+def clear_session_state(session_id: str):
+    """清理指定会话的草稿与序号缓存（供删除会话时调用）"""
+    _session_drafts.pop(session_id, None)
+    _session_seqs.pop(session_id, None)
 
 
 def add_listener(on_running_change=None, on_update=None, on_delta=None):
@@ -25,6 +64,7 @@ def add_listener(on_running_change=None, on_update=None, on_delta=None):
         "on_running_change": on_running_change,
         "on_update": on_update,
         "on_delta": on_delta,
+        "delta_takes_seq": _accepts_positional_args(on_delta, 4) if on_delta else False,
     })
 
 
@@ -40,10 +80,13 @@ async def _notify_update(session: Session):
             await listener["on_update"](session)
 
 
-async def _notify_delta(session_id: str, block_type: str, delta: str):
+async def _notify_delta(session_id: str, block_type: str, delta: str, seq: int):
     for listener in _listeners:
         if listener["on_delta"]:
-            await listener["on_delta"](session_id, block_type, delta)
+            if listener["delta_takes_seq"]:
+                await listener["on_delta"](session_id, block_type, delta, seq)
+            else:
+                await listener["on_delta"](session_id, block_type, delta)
 
 
 def is_running(session_id: str) -> bool:
@@ -118,6 +161,8 @@ async def run_agent_loop(
     ui_assistant = session.ui_messages[-1]
     pending_tool_calls: list[tuple[dict, dict]] = []
     pending_user_content: list[dict] = []
+    active_tool_block: dict | None = None
+    on_delta_takes_seq = _accepts_positional_args(on_delta, 3) if on_delta else False
 
     async def save_and_update():
         session.save_messages()
@@ -153,8 +198,35 @@ async def run_agent_loop(
                 ],
             }
 
+            thought_start: float | None = None
+            thought_end: float | None = None
+
+            async def wrapped_on_delta(block_type: str, delta: str):
+                nonlocal thought_start, thought_end
+                if not delta:
+                    return
+                if llm.STREAM:
+                    if block_type == "thought" and thought_start is None:
+                        thought_start = time.monotonic()
+                    elif block_type == "text" and thought_start is not None and thought_end is None:
+                        thought_end = time.monotonic()
+
+                draft = _session_drafts.setdefault(session.id, {"thought": "", "text": ""})
+                if block_type in draft:
+                    draft[block_type] += delta
+                seq = _next_seq(session.id)
+
+                if on_delta:
+                    if on_delta_takes_seq:
+                        await on_delta(block_type, delta, seq)
+                    else:
+                        await on_delta(block_type, delta)
+
             try:
-                response_body = await fetch_llm(request_body, on_delta=on_delta)
+                response_body = await fetch_llm(request_body, on_delta=wrapped_on_delta)
+                stream_thought_seconds = response_body.pop("_thought_seconds", None)
+                if thought_start is not None and thought_end is None:
+                    thought_end = time.monotonic()
 
                 # 拿到响应后第一时间落盘，防止后续解析字段报错导致丢失现场
                 session.save_http(request_body, response_body)
@@ -180,6 +252,7 @@ async def run_agent_loop(
                     for tc in msg.get("tool_calls") or []
                 ]
             except Exception as e:
+                _clear_draft(session.id)
                 err = traceback.format_exc()
                 print(err)
                 session.save_error(err)
@@ -211,16 +284,24 @@ async def run_agent_loop(
             session.api_messages.append(assistant_message)
 
             if msg.get("reasoning"):
-                ui_assistant["blocks"].append({
+                thought_block = {
                     "type": "thought",
                     "content": msg["reasoning"],
-                })
+                }
+                if llm.STREAM:
+                    if stream_thought_seconds is not None:
+                        thought_block["seconds"] = stream_thought_seconds
+                    elif thought_start is not None and thought_end is not None:
+                        thought_block["seconds"] = max(1, round(thought_end - thought_start))
+                ui_assistant["blocks"].append(thought_block)
 
             if msg.get("content"):
                 ui_assistant["blocks"].append({
                     "type": "text",
                     "content": msg["content"],
                 })
+
+            _clear_draft(session.id)
 
             if "tool_calls" not in assistant_message:
                 break
@@ -232,6 +313,18 @@ async def run_agent_loop(
                 call_id = tool_call["id"]
                 func_name = tool_call["function"]["name"]
 
+                tool_block = {
+                    "type": "tool",
+                    "call_id": call_id,
+                    "name": func_name,
+                    "args": func_args,
+                    "result": "",
+                    "status": "running",
+                }
+                ui_assistant["blocks"].append(tool_block)
+                active_tool_block = tool_block
+                await save_and_update()
+
                 tool_func = tool_map.get(func_name)
                 if tool_func is None:
                     available = ", ".join(tool_map.keys()) or "（当前未启用任何工具）"
@@ -239,12 +332,14 @@ async def run_agent_loop(
                         f"工具 '{func_name}' 不存在或未在当前会话中启用。"
                         f"当前可用工具：{available}。请核对工具列表后使用合法工具或直接作答。"
                     )
+                    tool_status = "failed"
                 else:
                     try:
                         if inspect.iscoroutinefunction(tool_func):
                             tool_result = await tool_func(**func_args)
                         else:
                             tool_result = await asyncio.to_thread(tool_func, **func_args)
+                        tool_status = "completed"
                     except Exception:
                         error_detail = traceback.format_exc()
                         tool_result = (
@@ -254,16 +349,14 @@ async def run_agent_loop(
                             "2. 如果看起来是工具本身的 Python 代码写错了（即 Harness 存在 Bug），"
                             "请不要重试，直接停止并向我汇报这个 Bug！"
                         )
+                        tool_status = "failed"
 
                 if not isinstance(tool_result, ToolResult):
                     tool_result = ToolResult(str(tool_result))
 
-                tool_block = {
-                    "type": "tool",
-                    "name": func_name,
-                    "args": func_args,
-                    "result": tool_result.result,
-                }
+                tool_block["result"] = tool_result.result
+                tool_block["status"] = tool_status
+                active_tool_block = None
 
                 pending_tool_calls.pop(0)
                 pending_user_content.extend(tool_result.pending_user_content)
@@ -291,7 +384,6 @@ async def run_agent_loop(
                     })
                     pending_user_content.clear()
 
-                ui_assistant["blocks"].append(tool_block)
                 await save_and_update()
 
             if max_steps > 0 and step >= max_steps:
@@ -303,19 +395,28 @@ async def run_agent_loop(
                 break
 
     except asyncio.CancelledError:
+        _clear_draft(session.id)
+        stop_msg = "用户手动停止了工具执行"
         for tool_call, func_args in pending_tool_calls:
-            stop_msg = "用户手动停止了工具执行"
+            call_id = tool_call["id"]
             session.api_messages.append({
                 "role": "tool",
-                "tool_call_id": tool_call["id"],
+                "tool_call_id": call_id,
                 "content": json.dumps({"result": stop_msg}, ensure_ascii=False),
             })
-            ui_assistant["blocks"].append({
-                "type": "tool",
-                "name": tool_call["function"]["name"],
-                "args": func_args,
-                "result": stop_msg,
-            })
+            if active_tool_block is not None and active_tool_block.get("call_id") == call_id:
+                active_tool_block["result"] = stop_msg
+                active_tool_block["status"] = "cancelled"
+                active_tool_block = None
+            else:
+                ui_assistant["blocks"].append({
+                    "type": "tool",
+                    "call_id": call_id,
+                    "name": tool_call["function"]["name"],
+                    "args": func_args,
+                    "result": stop_msg,
+                    "status": "cancelled",
+                })
 
         if pending_user_content:
             session.api_messages.append({
@@ -339,8 +440,8 @@ async def run_agent_loop(
 
 def start(session: Session) -> asyncio.Task:
     """非阻塞启动指定会话的后台任务并登记到 running_tasks（供 Web UI 等异步入口调用）"""
-    async def handle_delta(block_type: str, delta: str):
-        await _notify_delta(session.id, block_type, delta)
+    async def handle_delta(block_type: str, delta: str, seq: int):
+        await _notify_delta(session.id, block_type, delta, seq)
 
     async def handle_update():
         await _notify_update(session)
@@ -358,6 +459,7 @@ def start(session: Session) -> asyncio.Task:
                 on_update=handle_update,
             )
         finally:
+            _clear_draft(session.id)
             if running_tasks.get(session.id) is task:
                 running_tasks.pop(session.id, None)
             cleaned = True

@@ -77,9 +77,9 @@
 
 | `type` | 必填字段 | 可选字段 | 契约与渲染说明 |
 | --- | --- | --- | --- |
-| `thought` | `content` (`str`) | 无 | 模型思考过程；Web UI 渲染为折叠 `<details>`（`💭 思考过程`） |
+| `thought` | `content` (`str`) | `seconds` (`int`) | 模型思考过程；流式模式下记录思考耗时秒数 `seconds`，非流式模式省略 |
 | `text` | `content` (`str`) | 无 | 模型回复正文；Web UI 直接按 Markdown + MathJax 渲染，`subagent` 工具提取最后一个 `text` 块作为最终结论汇报 |
-| `tool` | `name` (`str`), `args` (`dict`), `result` (`str`) | 无 | 展示工具调用入参 JSON 与纯文本执行结果 |
+| `tool` | `call_id` (`str`), `name` (`str`), `args` (`dict`), `result` (`str`), `status` (`"running"` \| `"completed"` \| `"failed"` \| `"cancelled"`) | 无 | 工具执行前先落 `running` 块，完成后原地更新 `status` 与 `result` |
 | `interrupt` | `reason` (`"max_steps"` \| `"stopped"` \| `"error"`) | `detail` (`str`) | 仅可能出现在末尾 `assistant` 消息的最后一项，标记本轮循环暂停原因 |
 
 围绕末尾 `interrupt` 块，`Session` 提供以下安全操作约定：

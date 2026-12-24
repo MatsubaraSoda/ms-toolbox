@@ -7,6 +7,7 @@ import traceback
 from http import HTTPStatus
 from pathlib import Path
 from tkinter import Tk, filedialog
+from urllib.parse import urlparse
 
 from websockets.asyncio.server import serve
 from websockets.datastructures import Headers
@@ -21,6 +22,7 @@ from ms_toolbox.harness.config import (
     open_config,
 )
 from ms_toolbox.harness.session import Session, list_sessions
+from ms_toolbox.harness.tools import BUILTIN_TOOLS
 from ms_toolbox.harness.tools.bash import (
     active_containers,
     stop_all_containers,
@@ -31,27 +33,52 @@ from ms_toolbox.harness.tools.bash import (
 SITE_DIR = (Path(__file__).parent / "site").resolve()
 mimetypes.add_type("text/javascript", ".js")
 
+_ALLOWED_WS_ORIGINS = {"localhost", "127.0.0.1", "::1"}
+
 # 记录当前所有在线的 Web UI 客户端连接
 webui_clients: set = set()
 
 
+def _is_allowed_origin(origin: str) -> bool:
+    hostname = (urlparse(origin).hostname or "").lower()
+    return hostname in _ALLOWED_WS_ORIGINS
+
+
+def _session_exists(session_id: str) -> bool:
+    if not session_id or not isinstance(session_id, str):
+        return False
+    sessions_root = get_sessions_dir().resolve()
+    target_dir = (sessions_root / session_id).resolve()
+    return target_dir.parent == sessions_root and (target_dir / "meta.json").is_file()
+
+
 def serve_site(_, request):
-    if request.headers.get("Upgrade", "").lower() != "websocket":
-        if request.path.startswith("/sessions/"):
-            rel_path = request.path.removeprefix("/sessions/")
-            base_dir = get_sessions_dir().resolve()
-        else:
-            rel_path = "index.html" if request.path == "/" else request.path.lstrip("/")
-            base_dir = SITE_DIR
+    is_websocket = request.headers.get("Upgrade", "").lower() == "websocket"
+    if is_websocket:
+        origin = request.headers.get("Origin")
+        if origin is not None and not _is_allowed_origin(origin):
+            return Response(
+                HTTPStatus.FORBIDDEN,
+                "Forbidden",
+                Headers([("Content-Type", "text/plain; charset=utf-8")]),
+                b"Forbidden Origin",
+            )
+        return None
 
-        file_path = (base_dir / rel_path).resolve()
+    if request.path.startswith("/sessions/"):
+        rel_path = request.path.removeprefix("/sessions/")
+        base_dir = get_sessions_dir().resolve()
+    else:
+        rel_path = "index.html" if request.path == "/" else request.path.lstrip("/")
+        base_dir = SITE_DIR
 
-        if file_path.is_relative_to(base_dir) and file_path.is_file():
-            content_type, _ = mimetypes.guess_type(file_path)
-            headers = Headers([("Content-Type", content_type or "application/octet-stream")])
-            return Response(HTTPStatus.OK, "OK", headers, file_path.read_bytes())
-        return Response(HTTPStatus.NOT_FOUND, "Not Found", Headers(), b"")
-    return None
+    file_path = (base_dir / rel_path).resolve()
+
+    if file_path.is_relative_to(base_dir) and file_path.is_file():
+        content_type, _ = mimetypes.guess_type(file_path)
+        headers = Headers([("Content-Type", content_type or "application/octet-stream")])
+        return Response(HTTPStatus.OK, "OK", headers, file_path.read_bytes())
+    return Response(HTTPStatus.NOT_FOUND, "Not Found", Headers(), b"")
 
 
 def pick_directory() -> str:
@@ -94,12 +121,13 @@ async def _on_running_change():
     })
 
 
-async def _on_delta(session_id: str, block_type: str, delta: str):
+async def _on_delta(session_id: str, block_type: str, delta: str, seq: int):
     await broadcast_to_frontend({
         "type": "stream_delta",
         "session_id": session_id,
         "block_type": block_type,
         "delta": delta,
+        "seq": seq,
     })
 
 
@@ -125,75 +153,124 @@ def start_chat(session: Session, prompt: str, files: list[dict] | None):
     kernel.start(session)
 
 
-def continue_chat(session: Session):
+def continue_chat(session: Session) -> bool:
     """若会话处于中断状态，移除末尾中断块并交由内核继续执行"""
     if session.pop_interrupt():
         kernel.start(session)
+        return True
+    return False
 
 
 async def ws_handler(websocket):
     async def send_fn(data: dict):
         await send_to_frontend(websocket, data)
 
+    async def send_error(request_type: str, message: str):
+        await send_fn({
+            "type": "error",
+            "request_type": request_type,
+            "message": message,
+        })
+
     async def send_init_state():
         await send_fn({
             "type": "init_state",
             "agents": get_agents(),
+            "tools": list(BUILTIN_TOOLS),
             "sessions": list_sessions(),
             "running_sessions": kernel.get_running_sessions(),
         })
 
     webui_clients.add(websocket)
     try:
-        # 连接建立后，发送 Agent 预设列表、历史对话列表、运行中对话列表
+        # 连接建立后，发送 Agent 预设列表、内置工具列表、历史对话列表、运行中对话列表
         await send_init_state()
 
         async for data in receive_from_frontend(websocket):
-            msg_type = data["type"]
+            msg_type = data.get("type")
+            if not msg_type:
+                await send_error("", "缺少请求类型 type")
+                continue
 
             if msg_type == "init_session":
                 await send_init_state()
 
             elif msg_type == "load_session":
-                session_id = data["session_id"]
+                session_id = data.get("session_id")
+                if not session_id:
+                    await send_error(msg_type, "缺少 session_id")
+                    continue
+                if not _session_exists(session_id):
+                    await send_error(msg_type, f"会话不存在: {session_id}")
+                    continue
+
                 session = Session.load(session_id)
+                draft, draft_seq = kernel.get_draft(session_id)
                 await send_fn({
                     "type": "session_loaded",
                     "session_id": session_id,
                     "meta": session.meta,
                     "messages": session.ui_messages,
                     "sessions": list_sessions(),
+                    "draft": draft,
+                    "draft_seq": draft_seq,
                 })
 
             elif msg_type == "copy_session":
-                Session.copy(data["session_id"])
+                session_id = data.get("session_id")
+                if not session_id:
+                    await send_error(msg_type, "缺少 session_id")
+                    continue
+                if not _session_exists(session_id):
+                    await send_error(msg_type, f"会话不存在: {session_id}")
+                    continue
+
+                Session.copy(session_id)
                 await send_fn({
                     "type": "session_copied",
                     "sessions": list_sessions(),
                 })
 
             elif msg_type == "rename_session":
-                session_id = data["session_id"]
-                title = data["title"].strip()
-                if kernel.is_running(session_id) or not title:
+                session_id = data.get("session_id")
+                raw_title = data.get("title")
+                if not session_id:
+                    await send_error(msg_type, "缺少 session_id")
+                    continue
+                if not isinstance(raw_title, str) or not raw_title.strip():
+                    await send_error(msg_type, "会话标题不能为空")
+                    continue
+                if not _session_exists(session_id):
+                    await send_error(msg_type, f"会话不存在: {session_id}")
+                    continue
+                if kernel.is_running(session_id):
+                    await send_error(msg_type, "会话正在运行中，无法重命名")
                     continue
 
                 session = Session.load(session_id)
-                session.rename(title)
+                session.rename(raw_title.strip())
                 await send_fn({
                     "type": "session_renamed",
                     "sessions": list_sessions(),
                 })
 
             elif msg_type == "delete_session":
-                session_id = data["session_id"]
+                session_id = data.get("session_id")
+                if not session_id:
+                    await send_error(msg_type, "缺少 session_id")
+                    continue
+                if not _session_exists(session_id):
+                    await send_error(msg_type, f"会话不存在: {session_id}")
+                    continue
                 if kernel.is_running(session_id):
+                    await send_error(msg_type, "会话正在运行中，无法删除")
                     continue
 
                 if session_id in active_containers:
                     await asyncio.to_thread(stop_container, session_id)
 
                 Session.delete(session_id)
+                kernel.clear_session_state(session_id)
                 await send_fn({
                     "type": "session_deleted",
                     "session_id": session_id,
@@ -201,12 +278,22 @@ async def ws_handler(websocket):
                 })
 
             elif msg_type == "update_config":
-                session_id = data["session_id"]
+                session_id = data.get("session_id")
+                cfg = data.get("config")
+                if not session_id:
+                    await send_error(msg_type, "缺少 session_id")
+                    continue
+                if not isinstance(cfg, dict):
+                    await send_error(msg_type, "缺少配置参数 config")
+                    continue
+                if not _session_exists(session_id):
+                    await send_error(msg_type, f"会话不存在: {session_id}")
+                    continue
                 if kernel.is_running(session_id):
+                    await send_error(msg_type, "会话正在运行中，无法修改配置")
                     continue
 
-                cfg = data["config"]
-                workspace_dir = cfg["workspace_dir"].strip()
+                workspace_dir = str(cfg.get("workspace_dir", "")).strip()
                 if not workspace_dir or not Path(workspace_dir).is_dir():
                     await send_fn({
                         "type": "workspace_error",
@@ -231,11 +318,17 @@ async def ws_handler(websocket):
 
             elif msg_type == "submit_chat":
                 session_id = data.get("session_id")
+                if "content" not in data:
+                    await send_error(msg_type, "缺少消息内容 content")
+                    continue
 
                 # 新对话的第一条消息：先校验工作区目录，再创建目录与初始文件并锁定 session_id
                 if session_id is None:
-                    cfg = data["config"]
-                    workspace_dir = cfg["workspace_dir"].strip()
+                    cfg = data.get("config")
+                    if not isinstance(cfg, dict):
+                        await send_error(msg_type, "新建会话缺少配置参数 config")
+                        continue
+                    workspace_dir = str(cfg.get("workspace_dir", "")).strip()
                     if not workspace_dir or not Path(workspace_dir).is_dir():
                         await send_fn({
                             "type": "workspace_error",
@@ -251,9 +344,15 @@ async def ws_handler(websocket):
                         "meta": session.meta,
                         "messages": session.ui_messages,
                         "sessions": list_sessions(),
+                        "draft": None,
+                        "draft_seq": 0,
                     })
                 else:
+                    if not _session_exists(session_id):
+                        await send_error(msg_type, f"会话不存在: {session_id}")
+                        continue
                     if kernel.is_running(session_id):
+                        await send_error(msg_type, "会话正在运行中，请等待当前回复完成或点击停止")
                         continue
                     session = Session.load(session_id)
 
@@ -261,24 +360,49 @@ async def ws_handler(websocket):
 
             elif msg_type == "stop_chat":
                 session_id = data.get("session_id")
-                if session_id:
-                    kernel.stop(session_id)
+                if not session_id:
+                    await send_error(msg_type, "缺少 session_id")
+                    continue
+                kernel.stop(session_id)
 
             elif msg_type == "continue_chat":
-                session_id = data["session_id"]
+                session_id = data.get("session_id")
+                if not session_id:
+                    await send_error(msg_type, "缺少 session_id")
+                    continue
+                if not _session_exists(session_id):
+                    await send_error(msg_type, f"会话不存在: {session_id}")
+                    continue
                 if kernel.is_running(session_id):
+                    await send_error(msg_type, "会话正在运行中，无需继续")
                     continue
 
                 session = Session.load(session_id)
-                continue_chat(session)
+                if not continue_chat(session):
+                    await send_error(msg_type, "当前会话未处于中断状态，无法继续")
 
             elif msg_type == "rewind_session":
-                session_id = data["session_id"]
+                session_id = data.get("session_id")
+                ui_index = data.get("ui_index")
+                if not session_id:
+                    await send_error(msg_type, "缺少 session_id")
+                    continue
+                if not isinstance(ui_index, int) or isinstance(ui_index, bool):
+                    await send_error(msg_type, "缺少或非法的 ui_index")
+                    continue
+                if not _session_exists(session_id):
+                    await send_error(msg_type, f"会话不存在: {session_id}")
+                    continue
                 if kernel.is_running(session_id):
+                    await send_error(msg_type, "会话正在运行中，无法回溯")
                     continue
 
                 session = Session.load(session_id)
-                content = session.rewind(data["ui_index"])
+                if not (0 <= ui_index < len(session.ui_messages)) or session.ui_messages[ui_index].get("role") != "user":
+                    await send_error(msg_type, "无效的回溯位置")
+                    continue
+
+                content = session.rewind(ui_index)
                 await send_fn({
                     "type": "session_rewound",
                     "session_id": session_id,
@@ -306,6 +430,9 @@ async def ws_handler(websocket):
                     "type": "agents_updated",
                     "agents": get_agents(),
                 })
+
+            else:
+                await send_error(str(msg_type), f"未知的请求类型: {msg_type}")
 
     except ConnectionClosed:
         print("客户端已断开连接")

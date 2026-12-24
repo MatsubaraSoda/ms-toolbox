@@ -112,6 +112,8 @@ def isolated_msh_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     orig_listeners = list(kernel._listeners)
     kernel._listeners.clear()
     kernel.running_tasks.clear()
+    kernel._session_drafts.clear()
+    kernel._session_seqs.clear()
 
     # 预先填充默认测试模型模态，避免测试期间向外网请求 OpenRouter /models
     llm.MODEL_MODALITIES.clear()
@@ -126,6 +128,8 @@ def isolated_msh_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     finally:
         kernel._listeners[:] = orig_listeners
         kernel.running_tasks.clear()
+        kernel._session_drafts.clear()
+        kernel._session_seqs.clear()
         llm.MODEL_MODALITIES.clear()
 
 

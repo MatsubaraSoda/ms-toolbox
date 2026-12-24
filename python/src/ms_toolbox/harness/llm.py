@@ -1,6 +1,7 @@
 import asyncio
 import json
 import threading
+import time
 
 import requests
 
@@ -236,6 +237,9 @@ async def _fetch_stream(url: str, headers: dict, request_body: dict, on_delta=No
 
     threading.Thread(target=pump_sse, daemon=True).start()
 
+    thought_start: float | None = None
+    thought_end: float | None = None
+
     try:
         while True:
             chunk = await queue.get()
@@ -246,16 +250,27 @@ async def _fetch_stream(url: str, headers: dict, request_body: dict, on_delta=No
 
             assembler.feed(chunk)
 
-            if on_delta and chunk.get("choices"):
+            if chunk.get("choices"):
                 delta = chunk["choices"][0].get("delta") or {}
                 if delta.get("reasoning"):
-                    await on_delta("thought", delta["reasoning"])
-                if delta.get("content"):
+                    if thought_start is None:
+                        thought_start = time.monotonic()
+                    if on_delta:
+                        await on_delta("thought", delta["reasoning"])
+                if delta.get("content") or delta.get("tool_calls"):
+                    if thought_start is not None and thought_end is None:
+                        thought_end = time.monotonic()
+                if delta.get("content") and on_delta:
                     await on_delta("text", delta["content"])
     finally:
         stop_event.set()
 
-    return assembler.build()
+    result = assembler.build()
+    if thought_start is not None and "choices" in result:
+        if thought_end is None:
+            thought_end = time.monotonic()
+        result["_thought_seconds"] = max(1, round(thought_end - thought_start))
+    return result
 
 
 async def fetch_llm(request_body: dict, on_delta=None) -> dict:

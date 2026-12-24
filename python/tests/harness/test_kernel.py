@@ -83,10 +83,12 @@ def test_normal_turn(fake_llm, make_session):
 
         reloaded = Session.load(session.id)
         assert reloaded.get_interrupt() is None
-        assert reloaded.ui_messages[-1]["blocks"] == [
-            {"type": "thought", "content": "先思考"},
-            {"type": "text", "content": "你好！"},
-        ]
+        blocks = reloaded.ui_messages[-1]["blocks"]
+        assert len(blocks) == 2
+        assert blocks[0]["type"] == "thought"
+        assert blocks[0]["content"] == "先思考"
+        assert isinstance(blocks[0]["seconds"], int) and blocks[0]["seconds"] >= 1
+        assert blocks[1] == {"type": "text", "content": "你好！"}
         assert reloaded.api_messages[-1] == {
             "role": "assistant",
             "content": "你好！",

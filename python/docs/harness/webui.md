@@ -8,13 +8,13 @@
 
 ### 1.1 单端口托管与内核事件挂载（`webui.py`）
 
-`webui.py` 利用 `websockets` 库的 `process_request` 钩子，在同一个端口上同时提供 HTTP 静态资源服务（映射 `site/` 前端文件与 `/sessions/{session_id}/assets/` 会话图片）和 WebSocket 实时双向通信。
+`webui.py` 利用 `websockets` 库的 `process_request` 钩子，在同一个端口上同时提供 HTTP 静态资源服务（映射 `site/` 前端文件与 `/sessions/{session_id}/assets/` 会话图片）和 WebSocket 实时双向通信。对于 WebSocket 升级请求，若携带 `Origin` 请求头，仅允许 hostname 为 `localhost`、`127.0.0.1` 或 `::1`（任意端口）的来源，其余外域 `Origin` 直接返回 `403 Forbidden` 拒绝握手（无 `Origin` 头的非浏览器客户端正常放行）。
 
 后端不私有维护会话运行状态，而是统一调用 `kernel.is_running` / `kernel.start` / `kernel.stop`，并在模块加载时通过 `kernel.add_listener()` 挂载三个广播回调，使人类对话与 `subagent` 派生的子会话在网页端拥有 100% 一致的实时体验：
 
 - `on_running_change` ➔ 向所有在线连接广播 `running_state`；
 - `on_update(session)` ➔ 向所有在线连接广播 `messages`（同步最新会话列表与消息块）；
-- `on_delta(session_id, block_type, delta)` ➔ 向所有在线连接广播 `stream_delta`。
+- `on_delta(session_id, block_type, delta, seq)` ➔ 向所有在线连接广播带单调序号 `seq` 的 `stream_delta`。
 
 ### 1.2 零构建前端四大区域 1:1 映射（`site/`）
 
@@ -80,7 +80,7 @@
 
 | `type` | 发送时机 | 附带字段（除 `type` 外） |
 | --- | --- | --- |
-| `session_loaded` | `load_session` 读取完毕，或新会话首条 `submit_chat` 创建会话后 | `session_id`, `meta`, `messages`（UI 消息数组）, `sessions` |
+| `session_loaded` | `load_session` 读取完毕，或新会话首条 `submit_chat` 创建会话后 | `session_id`, `meta`, `messages`（UI 消息数组）, `sessions`, `draft`（`{"thought": str, "text": str} \| None`）, `draft_seq`（`int`） |
 | `session_copied` | `copy_session` 复制会话目录并生成新标题后 | `sessions` |
 | `session_renamed` | `rename_session` 更新会话标题并落盘后 | `sessions` |
 | `session_deleted` | `delete_session` 清理容器与本地会话目录后 | `session_id`, `sessions` |
@@ -93,11 +93,12 @@
 
 | `type` | 发送方式 | 发送时机 | 附带字段（除 `type` 外） |
 | --- | --- | --- | --- |
-| `init_state` | 单发 | WebSocket 连接刚建立时，或收到 `init_session` 时 | `agents`, `sessions`, `running_sessions` |
+| `init_state` | 单发 | WebSocket 连接刚建立时，或收到 `init_session` 时 | `agents`, `tools`（内置工具名列表 `BUILTIN_TOOLS`）, `sessions`, `running_sessions` |
 | `messages` | 广播 | 内核触发 `on_update`（会话首帧进入循环及每次 `save_messages()` 后） | `session_id`, `data`（UI 消息数组）, `sessions` |
-| `stream_delta` | 广播 | 内核触发 `on_delta`（流式输出思考或正文增量时） | `session_id`, `block_type`（`"thought"` \| `"text"`）, `delta` |
+| `stream_delta` | 广播 | 内核触发 `on_delta`（流式输出思考或正文增量时） | `session_id`, `block_type`（`"thought"` \| `"text"`）, `delta`, `seq`（单调递增序号 `int`） |
 | `running_state` | 广播 | 内核触发 `on_running_change`（任务加入或退出 `running_tasks` 时） | `running_sessions` |
 | `workspace_error` | 单发 | 新会话首条 `submit_chat` 或 `update_config` 校验工作区目录不存在时 | `message` |
+| `error` | 单发 | 客户端请求被拒绝时（运行中操作、缺少参数、目标会话不存在等） | `request_type`, `message` |
 
 ---
 
