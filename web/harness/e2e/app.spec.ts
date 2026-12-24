@@ -219,6 +219,44 @@ test("停止与继续、失败重试", async ({ page }) => {
   await expect(main(page).getByText("已处理：[fail] 重试测试")).toBeVisible();
 });
 
+test("工具执行完后显示等待响应；断流自动重试且半截内容清零", async ({ page }) => {
+  await newChat(page, "[recover] 读取后总结");
+  const hint = main(page).locator("[data-waiting]");
+  await expect(main(page).getByText("已读取文件")).toBeVisible();
+  await expect(hint).toHaveText("等待响应…");
+  await shot(page, "20-waiting-after-tool");
+
+  await release("recover1");
+  await expect(main(page).getByText("残缺的半截结论")).toBeVisible();
+  await expect(hint).toHaveCount(0);
+
+  await release("recover2");
+  await expect(hint).toHaveText("网络波动，正在自动重试 (1/3)…");
+  await expect(main(page).getByText("残缺的半截结论")).toHaveCount(0);
+  await shot(page, "21-retrying");
+  // 刷新后仍能拿到重试状态
+  await page.reload();
+  await expect(hint).toHaveText("网络波动，正在自动重试 (1/3)…");
+
+  await release("recover3");
+  await expect(main(page).getByText("重试后的完整结论。")).toBeVisible();
+  await expect(stopButton(page)).toBeHidden();
+  await expect(hint).toHaveCount(0);
+  await expect(main(page).getByText("已读取文件")).toHaveCount(1);
+  await expect(main(page).getByText("请求失败")).toHaveCount(0);
+});
+
+test("自动重试耗尽后落入错误面板", async ({ page }) => {
+  await newChat(page, "[exhaust] 上游一直故障");
+  const hint = main(page).locator("[data-waiting]");
+  for (const attempt of [1, 2, 3]) {
+    await expect(hint).toHaveText(`网络波动，正在自动重试 (${attempt}/3)…`, { timeout: 20_000 });
+  }
+  await expect(main(page).getByText("请求失败")).toBeVisible({ timeout: 20_000 });
+  await expect(main(page).getByRole("button", { name: "重试" })).toBeVisible();
+  await expect(hint).toHaveCount(0);
+});
+
 test("回溯同时截断 UI 轨与协议轨", async ({ page }) => {
   const id = await newChat(page, "第一轮问题");
   await expect(main(page).getByText("已处理：第一轮问题")).toBeVisible();

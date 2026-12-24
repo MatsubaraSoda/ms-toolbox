@@ -45,7 +45,8 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 
 - **结构共享**：`message-list.ts` 按引用复用 DOM。`share()` 让内容未变的消息与块沿用旧引用，从而保留折叠展开状态。不要原地修改 State。
 - **流式去重**：`session_loaded` 给出 `draft` + `draft_seq`；`stream_delta.seq <= seq` 丢弃。`messages` 快照清空草稿但保留 `seq`。未加载会话的增量忽略。
-- **重连**：`init_state` 将各会话的草稿与序号归零（服务端可能已重启），`main.ts` 随即对当前会话发 `load_session`。
+- **自动重试**：`retry_state.retry` 非空时丢弃半截草稿并把 `seq` 推进到事件携带值；是否在重试完全以后端事件与 `session_loaded.retry` 为准。
+- **重连**：`init_state` 将各会话的草稿、序号与重试状态归零（服务端可能已重启），`main.ts` 随即对当前会话发 `load_session`。
 - **路由**：仅 `#draft` 与 `#session/<id>`；加载不存在的会话回到 `#draft`。切换、首次载入、从设置页返回或发送后 `pin()` 贴底并跟随（同时重置记录的滚动位置，避免异步 `scroll` 事件被误判为上滚）；用户上滚或点开折叠块后暂停，滚回底部恢复。内容与视口高度变化由 `ResizeObserver` 补滚。
 
 ## 视图约定
@@ -58,7 +59,7 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 - 工具块仅 `running` 默认展开；`failed` 折叠显示红色标题。
 - `subagent` 工具块按参数与返回报文头细分动词；已知子会话 ID 时显示其标题与「查看子会话」按钮。标题由 `session-title.ts` 标记，会话改名后原地刷新，通知卡片同此（回退 `child_title`、短 ID）。
 - `meta.system_prompt` 非空时在消息流顶部显示折叠卡片，独立于消息行容器，不影响 `ui_index`；首次展开才渲染正文。
-- 运行中且末条回复没有任何块时，在首个块的位置显示「等待响应…」（`messages/waiting-hint.ts`）。只覆盖首个块之前；工具返回后等待下一次响应时不显示。
+- 运行中且末条回复在等模型时（`isAwaitingModel`：没有 `running` 工具块、没有正在吐字的块、末块非 `interrupt`），在其底部显示「等待响应…」（`messages/waiting-hint.ts`），覆盖首字前与工具执行完毕后；自动重试中改为「网络波动，正在自动重试 (n/3)…」。重试耗尽后走常规错误中断面板。
 - 排版时节点未挂载（停留在设置页时到达）则暂存，切回消息视图由 `typesetDeferredMath()` 补排。
 - 公式只在 `typesetMath()` 指定的 Markdown 容器内排版；`index.html` 设 `startup.typeset: false` 禁止 MathJax 扫描整页。
 - 表格包在 `.table-scroll` 中：单元格不从词中折断，放不下时局部横向滚动。

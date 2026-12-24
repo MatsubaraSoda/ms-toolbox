@@ -7,7 +7,10 @@
   [slow:NAME]  吐出半截正文后阻塞，直到 POST /control/release?name=NAME
   [wait:NAME]  首个增量前阻塞（模拟弹性队列排队），放行后按其余关键词继续
   [bg]         后台派生 subagent；子会话 [child] 阻塞在闸门 child
-  [fail]       首次请求返回上游错误，重试成功
+  [fail]       首次请求返回确定性错误（400，不自动重试），手动重试成功
+  [recover]    调用 read；工具返回后依次经过闸门 recover1（首字前）、recover2（半截后断流）、
+               recover3（自动重试的请求首字前）
+  [exhaust]    始终返回 502，自动重试耗尽
   [dollar]     pwsh 命令含 $ 且非零退出（工具块 failed）
 """
 
@@ -25,6 +28,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 GATES: defaultdict[str, threading.Event] = defaultdict(threading.Event)
 REQUESTS: list[dict] = []
 FAILED_ONCE: set[str] = set()
+RECOVER_CALLS: list[None] = []
 
 SHOWCASE_ANSWER = r"""## 读取结果
 
@@ -138,7 +142,16 @@ class Handler(BaseHTTPRequestHandler):
 
         if "[fail]" in prompt and prompt not in FAILED_ONCE:
             FAILED_ONCE.add(prompt)
+            return self._json({"error": {"code": 400, "message": "模拟的参数错误"}}, 400)
+        if "[exhaust]" in prompt:
             return self._json({"error": {"code": 502, "message": "模拟的上游故障"}}, 502)
+
+        recover = 0
+        if "[recover]" in prompt and after_tool:
+            RECOVER_CALLS.append(None)
+            recover = len(RECOVER_CALLS)
+            # 响应头之前阻塞：客户端看到的是“请求已发出、尚无任何输出”
+            GATES["recover1" if recover == 1 else "recover3"].wait(60)
 
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -150,7 +163,17 @@ class Handler(BaseHTTPRequestHandler):
         slow = re.search(r"\[slow:(\w+)\]", prompt)
         fixture = re.search(r"\[(math|markdown|overflow)\]", prompt)
 
-        if prompt.startswith("<subagent_notification"):
+        if "[recover]" in prompt:
+            if not after_tool:
+                self._tool_call("call_recover", "read", {"path": "notes.txt"})
+                finish = "tool_calls"
+            elif recover == 1:
+                self._stream("content", "残缺的半截结论，")
+                self._wait("recover2")
+                return  # 不发结束标志直接断开
+            else:
+                self._stream("content", "重试后的完整结论。")
+        elif prompt.startswith("<subagent_notification"):
             self._stream("content", "已收到后台子会话的结论：**缓存命中率提升到 93%**，我已并入汇总。")
         elif "[child]" in prompt:
             self._stream("content", "子会话进行中…")

@@ -64,6 +64,12 @@ export interface Draft {
   text: string;
 }
 
+/** 后端正在自动重试 LLM 请求 */
+export interface RetryState {
+  attempt: number;
+  max_attempts: number;
+}
+
 export interface QueueItem {
   id: string;
   kind: "user" | "notification";
@@ -124,6 +130,7 @@ export type ServerMessage =
       sessions: SessionSummary[];
       draft: Draft | null;
       draft_seq: number;
+      retry: RetryState | null;
       queue: QueueItem[];
     }
   | { type: "messages"; session_id: string; data: StoredMessage[]; sessions: SessionSummary[] }
@@ -134,6 +141,8 @@ export type ServerMessage =
       delta: string;
       seq: number;
     }
+  /** retry 非空时此前的流式草稿作废；seq 为已作废增量的最大序号 */
+  | { type: "retry_state"; session_id: string; retry: RetryState | null; seq: number }
   | { type: "running_state"; running_sessions: string[] }
   | { type: "queue_state"; session_id: string; queue: QueueItem[] }
   | { type: "queue_withdrawn"; session_id: string; item_id: string; ok: boolean; item?: QueueItem }

@@ -175,6 +175,7 @@ function render(state: State): void {
 
   const running = state.activeId !== null && state.running.includes(state.activeId);
   sessionMessages.setRunning(running);
+  sessionMessages.setRetry(session?.retry ?? null);
   sessionSettings.setLocked(running || (state.activeId !== null && !session));
   const error = state.workspaceError;
   sessionSettings.setWorkspaceError(error && error.sessionId === state.activeId ? error.message : "");

@@ -1,6 +1,6 @@
 import { el } from "../dom";
-import type { SessionSummary } from "../protocol";
-import { renderWaitingHint } from "./waiting-hint";
+import type { RetryState, SessionSummary } from "../protocol";
+import { renderWaitingHint, setWaitingText } from "./waiting-hint";
 import { clearMath } from "../markdown";
 import { copyButton } from "../ui";
 import { renderInterruptBlock } from "./interrupt-block";
@@ -39,6 +39,15 @@ function renderBlock(block: Block, onResume: () => void, context: ToolBlockConte
   }
 }
 
+/** 运行中的末条回复是否正在等模型：没有运行中的工具、没有正在吐字的块、也未中断 */
+export function isAwaitingModel(message: Message | undefined, running: boolean): boolean {
+  if (!running || message?.role !== "assistant") return false;
+  if (message.blocks.at(-1)?.type === "interrupt") return false;
+  return !message.blocks.some((block) =>
+    block.type === "tool" ? block.status === "running" : "streaming" in block && block.streaming
+  );
+}
+
 function createReplyCopyButton(message: AssistantMessage): HTMLButtonElement | null {
   if (!message.complete) return null;
   const text = message.blocks
@@ -71,14 +80,25 @@ export function createSessionMessages({ onResume, onRewind, onOpenSession }: Mes
   }
   let previous: Message[] = [];
   let running = false;
+  let retry: RetryState | null = null;
 
-  /** 运行中且末条回复还没有任何可见块（如弹性队列排队中）时，在首个块的位置显示等待提示 */
+  /** 等待模型期间，在末条回复底部显示提示 */
   function syncWaiting(): void {
-    const last = previous.at(-1);
-    const waiting = running && last?.role === "assistant" && last.blocks.length === 0;
-    const hint = list.querySelector("[data-waiting]");
-    if (!waiting) hint?.remove();
-    else if (!hint) list.lastElementChild!.append(renderWaitingHint());
+    let hint = list.querySelector("[data-waiting]");
+    if (!isAwaitingModel(previous.at(-1), running)) {
+      hint?.remove();
+      return;
+    }
+    if (hint?.parentElement !== list.lastElementChild) {
+      hint?.remove();
+      hint = list.lastElementChild!.appendChild(renderWaitingHint());
+    }
+    setWaitingText(hint!, retry);
+  }
+
+  function setRetry(value: RetryState | null): void {
+    retry = value;
+    syncWaiting();
   }
 
   /** 运行中禁用回溯并收起未决的确认 */
@@ -99,6 +119,7 @@ export function createSessionMessages({ onResume, onRewind, onOpenSession }: Mes
     list.replaceChildren();
     systemPrompt.reset();
     previous = [];
+    retry = null;
   }
 
   function trim(parent: Element, count: number): void {
@@ -216,5 +237,5 @@ export function createSessionMessages({ onResume, onRewind, onOpenSession }: Mes
     setRunning(running);
   }
 
-  return { root, render, reset, setRunning, setSessions, setSystemPrompt: systemPrompt.set };
+  return { root, render, reset, setRunning, setRetry, setSessions, setSystemPrompt: systemPrompt.set };
 }

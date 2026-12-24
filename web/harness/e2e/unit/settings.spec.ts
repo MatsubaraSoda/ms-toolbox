@@ -7,7 +7,7 @@ const config: SessionConfig = { effort: "low", workspace_dir: "w", model: "m", p
 const meta = { ...config, id: "a", title: "A" };
 const sessions = [{ id: "a", title: "A" }];
 const loaded: ServerMessage = {
-  type: "session_loaded", session_id: "a", meta, messages: [], sessions, draft: null, draft_seq: 0, queue: [],
+  type: "session_loaded", session_id: "a", meta, messages: [], sessions, draft: null, draft_seq: 0, retry: null, queue: [],
 };
 const run = (state: State, ...actions: Action[]) => actions.reduce(reduce, state);
 const inA = run(initialState, { type: "select", id: "a" }, loaded);

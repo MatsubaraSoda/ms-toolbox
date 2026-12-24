@@ -14,6 +14,7 @@ import type {
   AgentPreset,
   Draft,
   QueueItem,
+  RetryState,
   ServerMessage,
   SessionConfig,
   SessionMeta,
@@ -27,6 +28,8 @@ export interface SessionState {
   draft: Draft | null;
   /** 已应用的最大流式序号 */
   seq: number;
+  /** 自动重试中；null 表示没有 */
+  retry: RetryState | null;
   queue: QueueItem[];
   messages: Message[];
 }
@@ -247,7 +250,7 @@ export function reduce(state: State, action: Action): State {
     case "init_state": {
       // 服务端可能已重启：序号归零、草稿作废；保留消息引用以免重载时丢失展开态
       const loaded = Object.fromEntries(
-        Object.entries(state.loaded).map(([id, s]) => [id, { ...s, draft: null, seq: 0 }])
+        Object.entries(state.loaded).map(([id, s]) => [id, { ...s, draft: null, seq: 0, retry: null }])
       );
       return {
         ...state,
@@ -268,6 +271,7 @@ export function reduce(state: State, action: Action): State {
           stored: action.messages,
           draft: action.draft,
           seq: action.draft_seq,
+          retry: action.retry,
           queue: action.queue,
         }
       );
@@ -291,6 +295,17 @@ export function reduce(state: State, action: Action): State {
       const draft = { ...(session.draft ?? { thought: "", text: "" }) };
       draft[action.block_type] += action.delta;
       return withSession(state, action.session_id, { draft, seq: action.seq });
+    }
+    case "retry_state": {
+      const session = state.loaded[action.session_id];
+      if (!session) return state;
+      if (!action.retry) return withSession(state, action.session_id, { retry: null });
+      // 丢弃半截流；推进序号，让迟到的旧增量也被忽略
+      return withSession(state, action.session_id, {
+        retry: action.retry,
+        draft: null,
+        seq: Math.max(session.seq, action.seq),
+      });
     }
     case "running_state": {
       const running = share(state.running, action.running_sessions);

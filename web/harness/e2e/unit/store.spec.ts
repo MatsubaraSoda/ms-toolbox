@@ -31,6 +31,7 @@ const loaded = (id: string, draft_seq = 0): ServerMessage => ({
   sessions: [{ id, title: id }],
   draft: null,
   draft_seq,
+  retry: null,
   queue: [],
 });
 
