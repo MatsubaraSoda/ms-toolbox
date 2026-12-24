@@ -41,16 +41,30 @@
 
 单次循环受全局 `config.yaml` 中的 `max_steps` 控制（留空默认 `5`，设为 `0` 则无限循环）。进入主循环发送网络请求前，先读取 `max_steps` 并在工作线程中执行 `build_request(session)`（已纳入主 `CancelledError` 保护范围：若在拉取模态列表等前置校验阶段被手动停止，同样会对称写入 `{"type": "interrupt", "reason": "stopped"}` 并落盘广播）；若 `config.yaml` 损坏、模型名无效或终端工具互斥校验未通过，直接写入 `error.txt` 并在 UI 轨追加 `{"type": "interrupt", "reason": "error", "detail": str(e)}` 提前返回（不浪费任何 API 请求）。通过前置校验后，每步严格遵循以下顺序：
 
-请求超时（连接 15s、读取 180s）或流式响应提前 EOF（未收到 `data: [DONE]`、无 `error` 且无 `finish_reason`）时 `fetch_llm()` 抛异常，半截回复不落盘，按下述异常流程记 `interrupt(error)`。
+请求超时（连接 15s、读取 180s）或流式响应提前 EOF（未收到 `data: [DONE]`、无 `error` 且无 `finish_reason`）时 `fetch_llm()` 抛异常，半截回复不落盘，按下述异常流程按瞬态故障处理（见 §2.3），半截回复绝不落盘。
 
 1. **原始流水先行落盘**：调用 `fetch_llm()` 拿到响应后，第一时间执行 `session.save_http(request_body, response_body)` 写入 `http_logs/00001.json`，避免后续字段解析报错导致丢失上游现场。
-2. **三级响应验货**：依次拦截顶层 `error`（如 429 限流、401 鉴权失败）、`choices[0]` 中途断流错误（如上游 502），并提前对所有 `tool_calls` 执行 `json.loads` 校验参数合法性。任一环节异常均写入 `error.txt`，并在 UI 轨末尾追加 `{"type": "interrupt", "reason": "error", "detail": ...}` 暂停循环。
+2. **三级响应验货**：依次拦截顶层 `error`（如 429 限流、401 鉴权失败）、`choices[0]` 中途断流错误（如上游 502），并提前对所有 `tool_calls` 执行 `json.loads` 校验参数合法性。任一环节异常均写入 `error.txt`；不可重试或自动重试耗尽时在 UI 轨末尾追加 `{"type": "interrupt", "reason": "error", "detail": ...}` 暂停循环。
 3. **同步 / 异步工具双模分发与生命周期原地更新**：遍历 `pending_tool_calls` 时先在 `ui_assistant["blocks"]` 追加 `{"type": "tool", "call_id": call_id, "name": func_name, "args": func_args, "result": "", "status": "running"}` 并立即落盘广播；随后校验 `func_name` 是否存在于 `tool_map`——若模型幻觉调用了不存在或未启用的工具名，不会触发 `KeyError` 崩溃，而是生成明确错误提示、原地更新该 `tool` 块为 `status="failed"` 并写入 `api_messages`（`role: "tool"`）使协议轨合法闭合让模型自纠；存在则通过 `inspect.iscoroutinefunction(tool_func)` 自动分流：
    - **`async def` 异步协程工具**（如 `subagent`、`pwsh`、`bash`）：直接在事件循环中 `await tool_func(**func_args)`；
    - **普通 `def` 同步阻塞工具**（如文件读写、HTTP 请求）：通过 `await asyncio.to_thread(tool_func, **func_args)` 放入工作线程执行，不阻塞主事件循环。
    - 工具正常返回时原地更新 `result`（统一存为纯 `str`）：返回值（或 `ToolResult.result`）是 `ToolError` 时记 `status="failed"`，否则记 `"completed"`；若工具内部抛出未捕获异常（非 `CancelledError`），内核捕获完整 Traceback 并原地更新 `status="failed"` 回传模型，引导模型区分传参错误（自行修正重试）与工具代码 Bug（立即停止汇报）。
 4. **流式思考计时与草稿序号（`seconds` / `draft` / `seq`）**：流式模式（`llm.STREAM=True`）下，从收到本轮第一个非空 `reasoning` 增量起计时（`time.monotonic()`），至收到第一个正文/工具调用增量或本轮 `fetch_llm` 返回时截止，记录 `max(1, round(elapsed))` 至 `thought.seconds`（非流式模式省略该字段）。同时为每个会话维护未落盘流式内存草稿 `draft`（`{"thought": "...", "text": "..."}`，无未落盘内容时为 `None`）与单调递增序号 `seq`；每条流式增量推进 `seq` 并更新 `draft`，在写入正式消息块落盘前清空 `draft`。
 5. **步数上限中断**：本轮全部工具闭合落盘后，若 `max_steps > 0 and step >= max_steps`，追加 `{"type": "interrupt", "reason": "max_steps"}` 并退出循环。
+
+### 2.3 瞬态故障自动重试（`retry.py`）
+
+上述“请求 → 落盘流水 → 验货”由 `_request_step()` 完成。此阶段不写 `api_messages`、不执行工具，因此原样重发是幂等的。
+
+| 分类 | 判定 |
+| --- | --- |
+| 自动重试 | 连接重置 / 拒绝、`ChunkedEncodingError`、超时、流式提前断开（含半帧 JSON）；HTTP `408 / 429 / 500 / 502 / 503 / 504`；流内或 `choices[0]` 的 `error` 带上述数字码，无数字码时按错误类型与文案识别（overloaded、rate limit、timeout 等）；`finish_reason=error` 且无任何错误信息 |
+| 立即失败 | 其他 HTTP 状态（如 `400 / 401 / 402 / 403 / 404`，状态码优先于报文内 `code`）、证书校验失败、配置异常、工具参数 JSON 非法、无法识别的错误 |
+
+- 首次请求之外最多重试 `MAX_RETRIES = 3` 次，等待 `RETRY_DELAYS = (2, 5, 10)` 秒加至多 0.5s 抖动；带 `Retry-After` 秒数时按其值（上限 30s），`429` 未带时放大 1.5 倍。
+- 每次失败先清空流式草稿并覆盖写 `error.txt`；拿到了响应报文的失败也照常写入 `http_logs/`。
+- 退避用可取消的 `retry.sleep`（即 `asyncio.sleep`），Stop 立即生效并按常规记 `stopped`。
+- 重试状态 `{"attempt", "max_attempts"}` 仅存内存（`kernel.get_retry()`），经 `on_retry_change(session_id, state, seq)` 广播；收到新一次请求的首个增量、请求成功、最终失败或停止时清为 `None`。只产出工具调用的响应没有增量，状态到响应结束才清除。
 
 ---
 
@@ -141,6 +155,7 @@
 | `on_running_change()` | 任务登记入 `running_tasks` 首拍，以及任务结束移出 `finally` 时 | 实时刷新左侧边栏运行指示灯与输入框/配置栏禁用态 |
 | `on_update(session)` | 任务启动首帧（落盘用户提问后），以及每次 `save_messages()` 后 | 左侧边栏**立即浮现新创建的 Subagent 子会话**，并增量同步消息块 |
 | `on_queue_change(session_id, queue)` | 入队、撤回、吸纳后 | 广播排队列表全量 |
+| `on_retry_change(session_id, state, seq)` | 自动重试状态变化时（§2.3） | 丢弃半截流、提示正在重试 |
 | `on_delta(session_id, block_type, delta, seq)` | `fetch_llm` 流式吐出 `thought` 或 `text` 增量时 | 人类在左侧边栏点开任意运行中的主/子会话，即可实时观看流式打字输出，并通过 `seq` 与 `get_draft()` 去重对齐 |
 
 ### 4.2 三端 `interrupt` 中断状态对称消费矩阵

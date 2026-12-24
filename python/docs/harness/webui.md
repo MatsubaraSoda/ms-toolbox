@@ -15,7 +15,8 @@
 - `on_running_change` ➔ 向所有在线连接广播 `running_state`；
 - `on_update(session)` ➔ 向所有在线连接广播 `messages`（同步最新会话列表与消息块）；
 - `on_queue_change(session_id, queue)` ➔ 广播 `queue_state`；
-- `on_delta(session_id, block_type, delta, seq)` ➔ 向所有在线连接广播带单调序号 `seq` 的 `stream_delta`。
+- `on_delta(session_id, block_type, delta, seq)` ➔ 向所有在线连接广播带单调序号 `seq` 的 `stream_delta`；
+- `on_retry_change(session_id, retry, seq)` ➔ 广播 `retry_state`。
 
 ### 1.2 静态托管与访问边界
 
@@ -76,7 +77,7 @@ HTTP 请求路径先剥离 `?query` 再做百分号解码，`Content-Type` 取�
 
 | `type` | 发送时机 | 附带字段（除 `type` 外） |
 | --- | --- | --- |
-| `session_loaded` | `load_session` 读取完毕，或新会话首条 `submit_chat` 创建会话后 | `session_id`, `meta`, `messages`（UI 消息数组）, `sessions`, `draft`（`{"thought": str, "text": str} \| None`）, `draft_seq`（`int`）, `queue`（待处理队列项数组） |
+| `session_loaded` | `load_session` 读取完毕，或新会话首条 `submit_chat` 创建会话后 | `session_id`, `meta`, `messages`（UI 消息数组）, `sessions`, `draft`（`{"thought": str, "text": str} \| None`）, `draft_seq`（`int`）, `retry`（`{"attempt": int, "max_attempts": int} \| None`，正在自动重试时非空）, `queue`（待处理队列项数组） |
 | `queue_withdrawn` | 处理 `withdraw_queued` 后 | `session_id`, `item_id`, `ok`（已消费或不存在为 `false`）, `item`（仅成功时，含原文与附件） |
 | `session_copied` | `copy_session` 复制会话目录并生成新标题后 | `sessions` |
 | `session_renamed` | `rename_session` 更新会话标题并落盘后 | `sessions` |
@@ -93,6 +94,7 @@ HTTP 请求路径先剥离 `?query` 再做百分号解码，`Content-Type` 取�
 | `messages` | 广播 | 内核触发 `on_update`（会话首帧进入循环及每次 `save_messages()` 后） | `session_id`, `data`（UI 消息数组）, `sessions` |
 | `queue_state` | 广播 | 队列入队、撤回、被吸纳时 | `session_id`, `queue`（全量，项结构见 kernel.md §3.3） |
 | `stream_delta` | 广播 | 内核触发 `on_delta`（流式输出思考或正文增量时） | `session_id`, `block_type`（`"thought"` \| `"text"`）, `delta`, `seq`（单调递增序号 `int`） |
+| `retry_state` | 广播 | LLM 请求进入自动重试、或重试状态结束时 | `session_id`, `retry`（同 `session_loaded.retry`；非空表示此前的流式草稿作废）, `seq`（已发出增量的最大序号） |
 | `running_state` | 广播 | 内核触发 `on_running_change`（任务加入或退出 `running_tasks` 时） | `running_sessions` |
 | `workspace_error` | 单发 | 新会话首条 `submit_chat` 或 `update_config` 校验工作区目录不存在时 | `message` |
 | `error` | 单发 | 客户端请求被拒绝时（运行中操作、缺少参数、目标会话不存在等） | `request_type`, `message` |

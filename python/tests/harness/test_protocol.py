@@ -34,6 +34,7 @@ def _register_webui_listeners():
         on_running_change=webui._on_running_change,
         on_update=webui._on_update,
         on_delta=webui._on_delta,
+        on_retry_change=webui._on_retry_change,
     )
 
 

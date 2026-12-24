@@ -12,7 +12,7 @@ _BOOTSTRAP_MSH_HOME = tempfile.TemporaryDirectory(prefix="msh_test_bootstrap_")
 atexit.register(_BOOTSTRAP_MSH_HOME.cleanup)
 os.environ["MSH_HOME"] = _BOOTSTRAP_MSH_HOME.name
 
-from ms_toolbox.harness import kernel, llm  # noqa: E402
+from ms_toolbox.harness import kernel, llm, retry  # noqa: E402
 from ms_toolbox.harness.config import get_harness_config  # noqa: E402
 from ms_toolbox.harness.session import Session  # noqa: E402
 
@@ -108,12 +108,16 @@ def isolated_msh_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     msh_home = tmp_path / "msh_home"
     msh_home.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("MSH_HOME", str(msh_home))
+    # 自动重试零等待
+    monkeypatch.setattr(retry, "RETRY_DELAYS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(retry, "RETRY_JITTER", 0.0)
 
     orig_listeners = list(kernel._listeners)
     kernel._listeners.clear()
     kernel.running_tasks.clear()
     kernel._session_drafts.clear()
     kernel._session_seqs.clear()
+    kernel._session_retries.clear()
     kernel._auto_wakes.clear()
     kernel.background_jobs.clear()
     kernel.sync_callers.clear()
@@ -133,6 +137,7 @@ def isolated_msh_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         kernel.running_tasks.clear()
         kernel._session_drafts.clear()
         kernel._session_seqs.clear()
+        kernel._session_retries.clear()
         kernel.background_jobs.clear()
         kernel.sync_callers.clear()
         llm.MODEL_MODALITIES.clear()

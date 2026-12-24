@@ -208,11 +208,31 @@ class StreamAssembler:
         return result
 
 
+def _http_error_body(response) -> dict:
+    """非 2xx 响应统一为 {"error": {...}}，附带 HTTP 状态码与 Retry-After 供重试分级"""
+    try:
+        body = response.json()
+    except ValueError:
+        # 网关故障常返回 HTML 错误页
+        body = response.text[:500]
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        error = dict(body["error"])
+    else:
+        error = {"code": response.status_code, "message": f"HTTP {response.status_code}: {body}"}
+    error["http_status"] = response.status_code
+    retry_after = response.headers.get("Retry-After")
+    if retry_after:
+        error["retry_after"] = retry_after
+    return {"error": error}
+
+
 async def _fetch_non_stream(url: str, headers: dict, request_body: dict) -> dict:
     """非流式请求：等待上游生成完毕后一次性返回完整 JSON"""
     response = await asyncio.to_thread(
         requests.post, url, json=request_body, headers=headers, timeout=LLM_TIMEOUT
     )
+    if not response.ok:
+        return _http_error_body(response)
     return response.json()
 
 
@@ -236,19 +256,18 @@ async def _fetch_stream(url: str, headers: dict, request_body: dict, on_delta=No
             ) as response:
                 response.encoding = "utf-8"
                 if not response.ok:
-                    error_body = response.json()
-                    if "error" not in error_body:
-                        error_body = {"error": {
-                            "code": response.status_code,
-                            "message": f"HTTP {response.status_code}: {error_body}",
-                        }}
-                    loop.call_soon_threadsafe(queue.put_nowait, error_body)
+                    loop.call_soon_threadsafe(queue.put_nowait, _http_error_body(response))
                 else:
                     for chunk in iter_sse_chunks(response.iter_lines(decode_unicode=True), stream_state):
                         if stop_event.is_set():
                             break
                         loop.call_soon_threadsafe(queue.put_nowait, chunk)
             loop.call_soon_threadsafe(queue.put_nowait, None)
+        except json.JSONDecodeError as e:
+            # 连接在某一帧中间被掐断
+            loop.call_soon_threadsafe(
+                queue.put_nowait, ConnectionError(f"上游流式数据不完整：{e}")
+            )
         except Exception as e:
             loop.call_soon_threadsafe(queue.put_nowait, e)
 

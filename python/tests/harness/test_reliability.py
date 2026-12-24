@@ -218,6 +218,7 @@ def _sse_post(lines: list[str], seen: dict):
     class Response:
         ok = True
         encoding = None
+        headers: dict = {}
 
         def __enter__(self):
             return self
@@ -334,7 +335,7 @@ def test_child_error_result_is_tool_error(isolated_msh_home, fake_llm, make_sess
     async def case():
         parent = make_session()
         tool = create_subagent_tool(parent.meta["workspace_dir"], parent.id)
-        fake_llm.push(boom)
+        fake_llm.push(boom, boom, boom, boom)
         result = await tool(prompt="子任务", model="test-subagent")
         assert isinstance(result, ToolError) and "status: error" in result
 

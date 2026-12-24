@@ -188,6 +188,15 @@ async def _on_delta(session_id: str, block_type: str, delta: str, seq: int):
     })
 
 
+async def _on_retry_change(session_id: str, state: dict | None, seq: int):
+    await broadcast_to_frontend({
+        "type": "retry_state",
+        "session_id": session_id,
+        "retry": state,
+        "seq": seq,
+    })
+
+
 async def _on_queue_change(session_id: str, items: list[dict]):
     await broadcast_to_frontend({
         "type": "queue_state",
@@ -210,6 +219,7 @@ kernel.add_listener(
     on_update=_on_update,
     on_delta=_on_delta,
     on_queue_change=_on_queue_change,
+    on_retry_change=_on_retry_change,
 )
 
 
@@ -271,6 +281,7 @@ async def ws_handler(websocket):
                     "sessions": list_sessions(),
                     "draft": draft,
                     "draft_seq": draft_seq,
+                    "retry": kernel.get_retry(session_id),
                     "queue": queue.list_items(session_id),
                 })
 
@@ -414,6 +425,7 @@ async def ws_handler(websocket):
                         "sessions": list_sessions(),
                         "draft": None,
                         "draft_seq": 0,
+                        "retry": None,
                         "queue": [],
                     })
                     session_id = session.id

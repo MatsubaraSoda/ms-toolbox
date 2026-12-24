@@ -4,7 +4,7 @@ import json
 import time
 import traceback
 
-from ms_toolbox.harness import llm, queue
+from ms_toolbox.harness import llm, queue, retry
 from ms_toolbox.harness.config import get_harness_config
 from ms_toolbox.harness.llm import (
     fetch_llm,
@@ -20,6 +20,8 @@ running_tasks: dict[str, asyncio.Task] = {}
 # 活跃会话流式内存草稿与单调递增序号（session_id -> draft dict / int）
 _session_drafts: dict[str, dict[str, str]] = {}
 _session_seqs: dict[str, int] = {}
+# 正在自动重试 LLM 请求的会话（session_id -> {"attempt", "max_attempts"}）
+_session_retries: dict[str, dict[str, int]] = {}
 
 # 连续无用户输入时，notification 自动唤醒的次数上限（防自激）
 MAX_AUTO_WAKES = 8
@@ -64,6 +66,27 @@ def get_draft(session_id: str) -> tuple[dict[str, str] | None, int]:
     return (dict(draft) if draft is not None else None), seq
 
 
+def get_retry(session_id: str) -> dict[str, int] | None:
+    """返回指定会话当前的自动重试状态，未在重试时为 None"""
+    state = _session_retries.get(session_id)
+    return dict(state) if state else None
+
+
+async def _set_retry(session_id: str, state: dict[str, int] | None):
+    """更新重试状态并广播；状态未变化时不发事件"""
+    if _session_retries.get(session_id) == state:
+        return
+    if state is None:
+        del _session_retries[session_id]
+    else:
+        _session_retries[session_id] = state
+    for listener in _listeners:
+        if listener.get("on_retry_change"):
+            await listener["on_retry_change"](
+                session_id, get_retry(session_id), _session_seqs.get(session_id, 0)
+            )
+
+
 def clear_session_state(session_id: str):
     """清理指定会话的内存状态与待处理队列（供删除会话时调用）"""
     queue.clear(session_id)
@@ -74,11 +97,16 @@ def clear_session_state(session_id: str):
     _auto_wakes.pop(session_id, None)
     _session_drafts.pop(session_id, None)
     _session_seqs.pop(session_id, None)
+    _session_retries.pop(session_id, None)
 
 
-def add_listener(on_running_change=None, on_update=None, on_delta=None, on_queue_change=None):
-    """注册外壳层状态监听回调（广播运行集变更、消息落盘、流式增量与队列变动）"""
+def add_listener(
+    on_running_change=None, on_update=None, on_delta=None, on_queue_change=None,
+    on_retry_change=None,
+):
+    """注册外壳层状态监听回调（广播运行集变更、消息落盘、流式增量、队列与重试状态变动）"""
     _listeners.append({
+        "on_retry_change": on_retry_change,
         "on_queue_change": on_queue_change,
         "on_running_change": on_running_change,
         "on_update": on_update,
@@ -332,6 +360,92 @@ def build_request(session: Session) -> tuple[dict, dict, bool]:
     return body, tool_map, supports_image
 
 
+async def _request_step(
+    session: Session, request_body: dict, on_delta=None
+) -> tuple[dict, list[dict], int | None]:
+    """发起一步模型请求并验货，瞬态故障按指数退避自动重试。
+
+    返回 (assistant message, 已解析的工具参数, 思考秒数)；确定性错误或重试耗尽时抛出最后一次异常。
+    此阶段不写协议轨、不执行工具，重发同一请求是幂等的。
+    """
+    on_delta_takes_seq = _accepts_positional_args(on_delta, 3) if on_delta else False
+    attempt = 0
+
+    while True:
+        thought_start: float | None = None
+        thought_end: float | None = None
+
+        async def wrapped_on_delta(block_type: str, delta: str):
+            nonlocal thought_start, thought_end
+            if not delta:
+                return
+            if llm.STREAM:
+                if block_type == "thought" and thought_start is None:
+                    thought_start = time.monotonic()
+                elif block_type == "text" and thought_start is not None and thought_end is None:
+                    thought_end = time.monotonic()
+
+            # 重试后重新收到有效流：撤掉重试提示
+            await _set_retry(session.id, None)
+            draft = _session_drafts.setdefault(session.id, {"thought": "", "text": ""})
+            if block_type in draft:
+                draft[block_type] += delta
+            seq = _next_seq(session.id)
+
+            if on_delta:
+                if on_delta_takes_seq:
+                    await on_delta(block_type, delta, seq)
+                else:
+                    await on_delta(block_type, delta)
+
+        try:
+            response_body = await fetch_llm(request_body, on_delta=wrapped_on_delta)
+            stream_thought_seconds = response_body.pop("_thought_seconds", None)
+            if thought_start is not None and thought_end is None:
+                thought_end = time.monotonic()
+
+            # 拿到响应后第一时间落盘，防止后续解析字段报错导致丢失现场
+            session.save_http(request_body, response_body)
+
+            # 1. 拦截最外层错误（如 429 限流、401 鉴权失败等）
+            if "error" in response_body:
+                raise retry.upstream_error(response_body["error"])
+
+            # 2. 拦截生成中途错误（如上游 502 断流，错误藏在 choices[0] 里）
+            choice = response_body["choices"][0]
+            if "error" in choice or choice.get("finish_reason") == "error":
+                raise retry.upstream_error(
+                    choice.get("error"), "上游生成中途异常中断", transient_if_unknown=True
+                )
+
+            msg = choice["message"]
+
+            # 3. 先验货：提前解析所有工具参数，防止半截坏 JSON 混入后续的 api_messages 和 UI
+            parsed_args_list = [
+                json.loads(tc["function"]["arguments"])
+                for tc in msg.get("tool_calls") or []
+            ]
+        except Exception as e:
+            # 半截流草稿作废（前端收到重试状态时同步丢弃）
+            _clear_draft(session.id)
+            err = traceback.format_exc()
+            print(err)
+            session.save_error(err)
+            if attempt >= retry.MAX_RETRIES or not retry.is_transient(e):
+                await _set_retry(session.id, None)
+                raise
+            attempt += 1
+            await _set_retry(session.id, {"attempt": attempt, "max_attempts": retry.MAX_RETRIES})
+            await retry.sleep(retry.retry_delay(attempt, e))
+            continue
+
+        await _set_retry(session.id, None)
+        seconds = stream_thought_seconds
+        if seconds is None and thought_start is not None and thought_end is not None:
+            seconds = max(1, round(thought_end - thought_start))
+        return msg, parsed_args_list, seconds
+
+
 async def run_agent_loop(
     session: Session,
     on_delta=None,
@@ -341,7 +455,6 @@ async def run_agent_loop(
     pending_tool_calls: list[tuple[dict, dict]] = []
     pending_user_content: list[dict] = []
     active_tool_block: dict | None = None
-    on_delta_takes_seq = _accepts_positional_args(on_delta, 3) if on_delta else False
 
     async def save_and_update():
         session.save_messages()
@@ -405,66 +518,12 @@ async def run_agent_loop(
                 ],
             }
 
-            thought_start: float | None = None
-            thought_end: float | None = None
-
-            async def wrapped_on_delta(block_type: str, delta: str):
-                nonlocal thought_start, thought_end
-                if not delta:
-                    return
-                if llm.STREAM:
-                    if block_type == "thought" and thought_start is None:
-                        thought_start = time.monotonic()
-                    elif block_type == "text" and thought_start is not None and thought_end is None:
-                        thought_end = time.monotonic()
-
-                draft = _session_drafts.setdefault(session.id, {"thought": "", "text": ""})
-                if block_type in draft:
-                    draft[block_type] += delta
-                seq = _next_seq(session.id)
-
-                if on_delta:
-                    if on_delta_takes_seq:
-                        await on_delta(block_type, delta, seq)
-                    else:
-                        await on_delta(block_type, delta)
-
             try:
-                response_body = await fetch_llm(request_body, on_delta=wrapped_on_delta)
-                stream_thought_seconds = response_body.pop("_thought_seconds", None)
-                if thought_start is not None and thought_end is None:
-                    thought_end = time.monotonic()
-
-                # 拿到响应后第一时间落盘，防止后续解析字段报错导致丢失现场
-                session.save_http(request_body, response_body)
-
-                # 1. 拦截最外层错误（如 429 限流、401 鉴权失败等）
-                if "error" in response_body:
-                    err = response_body["error"]
-                    if err.get("code") == 429:
-                        raise Exception("429 触发上游限流（Rate Limit），请稍等几秒后点击重试")
-                    raise Exception(err.get("message") or err)
-
-                # 2. 拦截生成中途错误（如上游 502 断流，错误藏在 choices[0] 里）
-                choice = response_body["choices"][0]
-                if "error" in choice or choice.get("finish_reason") == "error":
-                    err = choice.get("error") or {}
-                    raise Exception(err.get("message") or "上游生成中途异常中断")
-
-                msg = choice["message"]
-
-                # 3. 先验货：提前解析所有工具参数，防止半截坏 JSON 混入后续的 api_messages 和 UI
-                parsed_args_list = [
-                    json.loads(tc["function"]["arguments"])
-                    for tc in msg.get("tool_calls") or []
-                ]
+                msg, parsed_args_list, thought_seconds = await _request_step(
+                    session, request_body, on_delta
+                )
             except Exception as e:
-                _clear_draft(session.id)
-                err = traceback.format_exc()
-                print(err)
-                session.save_error(err)
-
-                # reason="error": 网络连接中断、上游接口报错（429/5XX 等）或工具参数 JSON 解析失败
+                # reason="error": 不可重试的上游报错、自动重试耗尽或工具参数 JSON 解析失败
                 ui_assistant["blocks"].append({
                     "type": "interrupt",
                     "reason": "error",
@@ -495,11 +554,8 @@ async def run_agent_loop(
                     "type": "thought",
                     "content": msg["reasoning"],
                 }
-                if llm.STREAM:
-                    if stream_thought_seconds is not None:
-                        thought_block["seconds"] = stream_thought_seconds
-                    elif thought_start is not None and thought_end is not None:
-                        thought_block["seconds"] = max(1, round(thought_end - thought_start))
+                if llm.STREAM and thought_seconds is not None:
+                    thought_block["seconds"] = thought_seconds
                 ui_assistant["blocks"].append(thought_block)
 
             if msg.get("content"):
@@ -612,6 +668,7 @@ async def run_agent_loop(
 
     except asyncio.CancelledError:
         _clear_draft(session.id)
+        await _set_retry(session.id, None)
         stop_msg = "用户手动停止了工具执行"
         for tool_call, func_args in pending_tool_calls:
             call_id = tool_call["id"]
@@ -682,6 +739,7 @@ def start(session: Session) -> asyncio.Task:
         finally:
             # 从这里到唤醒复查之间不得插入 await，否则收尾瞬间入队的消息会漏掉
             _clear_draft(session.id)
+            _session_retries.pop(session.id, None)
             stopped = task.cancelling() > 0
             marked = stopped and _mark_stopped(session)
             if running_tasks.get(session.id) is task:
