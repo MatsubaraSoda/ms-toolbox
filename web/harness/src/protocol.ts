@@ -80,9 +80,19 @@ export type StoredMessage =
     }
   | { role: "assistant"; blocks: StoredBlock[]; usage?: TurnUsage };
 
+export interface DraftToolCall {
+  index: number;
+  call_id: string;
+  name: string;
+  /** 已到达的参数 JSON 原文，通常尚未闭合 */
+  args_text: string;
+}
+
 export interface Draft {
   thought: string;
   text: string;
+  /** 正在生成或等待执行的工具调用，按 index 排序 */
+  tool_calls?: DraftToolCall[];
 }
 
 /** 后端正在自动重试 LLM 请求 */
@@ -156,11 +166,29 @@ export type ServerMessage =
       /** 会话模型的上下文窗口；未知时为 null */
       context_length: number | null;
     }
-  | { type: "messages"; session_id: string; data: StoredMessage[]; sessions: SessionSummary[] }
+  | {
+      type: "messages";
+      session_id: string;
+      data: StoredMessage[];
+      sessions: SessionSummary[];
+      /** 尚未转正的工具调用仍在草稿里 */
+      draft?: Draft | null;
+    }
   | {
       type: "stream_delta";
       session_id: string;
-      block_type: keyof Draft;
+      block_type: "thought" | "text";
+      delta: string;
+      seq: number;
+    }
+  | {
+      type: "stream_delta";
+      session_id: string;
+      block_type: "tool_call";
+      index: number;
+      call_id?: string;
+      name?: string;
+      /** 参数 JSON 的增量片段 */
       delta: string;
       seq: number;
     }

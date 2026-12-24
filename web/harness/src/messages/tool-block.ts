@@ -15,30 +15,34 @@ import {
 } from "lucide";
 import { el } from "../dom";
 import { icon } from "../ui";
+import { extractPartialStringField, hasTrueFlag } from "./partial-json";
 import { sessionLabel, shortSessionId, type TitleLookup } from "./session-title";
 import type { BuiltinToolName, ToolBlock, ToolStatus } from "./types";
 
 interface ToolMeta {
   icon: IconNode;
   verb: string;
+  /** 参数生成期间的完整状态文案 */
+  drafting: string;
   /** 卡片内参数区顶部显示的名称（不填则用工具原名） */
   displayName?: string;
 }
 
 const BUILTIN_TOOLS: Record<BuiltinToolName, ToolMeta> = {
-  read: { icon: FileText, verb: "读取文件" },
-  write: { icon: FilePlus2, verb: "写入文件" },
-  edit: { icon: FilePenLine, verb: "编辑文件" },
-  pwsh: { icon: Terminal, verb: "运行命令", displayName: "PowerShell" },
-  bash: { icon: SquareTerminal, verb: "运行命令", displayName: "Bash" },
-  web_search: { icon: Search, verb: "搜索" },
-  web_fetch: { icon: Globe, verb: "获取网页" },
-  subagent: { icon: Bot, verb: "委派任务" },
+  read: { icon: FileText, verb: "读取文件", drafting: "正在准备读取文件" },
+  write: { icon: FilePlus2, verb: "写入文件", drafting: "正在撰写文件" },
+  edit: { icon: FilePenLine, verb: "编辑文件", drafting: "正在准备编辑文件" },
+  pwsh: { icon: Terminal, verb: "运行命令", drafting: "正在构建命令", displayName: "PowerShell" },
+  bash: { icon: SquareTerminal, verb: "运行命令", drafting: "正在构建命令", displayName: "Bash" },
+  web_search: { icon: Search, verb: "搜索", drafting: "正在生成搜索词" },
+  web_fetch: { icon: Globe, verb: "获取网页", drafting: "正在解析目标网页" },
+  subagent: { icon: Bot, verb: "委派任务", drafting: "正在撰写委派指令" },
 };
 
 const FALLBACK_TOOL: ToolMeta = {
   icon: Wrench,
   verb: "调用工具",
+  drafting: "正在准备调用工具",
 };
 
 function getToolMeta(name: string): ToolMeta {
@@ -47,7 +51,17 @@ function getToolMeta(name: string): ToolMeta {
     : FALLBACK_TOOL;
 }
 
-function getStatusLabel(status: ToolStatus, verb: string): string {
+/** 参数生成期间的标题文案；subagent 按已到达的参数细分 */
+export function getDraftingLabel({ name, argsText = "" }: ToolBlock): string {
+  if (name === "subagent") {
+    if (hasTrueFlag(argsText, "status_only")) return "正在查询子任务状态";
+    if (extractPartialStringField(argsText, "session_id")) return "正在准备追问子任务";
+    if (hasTrueFlag(argsText, "run_in_background")) return "正在准备后台子任务";
+  }
+  return getToolMeta(name).drafting;
+}
+
+function getStatusLabel(status: Exclude<ToolStatus, "streaming">, verb: string): string {
   switch (status) {
     case "running":
       return `正在${verb}`;
@@ -111,27 +125,35 @@ const TARGET_KEYS: Record<BuiltinToolName, string[]> = {
   bash: ["command"],
   web_search: ["query"],
   web_fetch: ["url"],
-  subagent: [],
+  subagent: ["title", "prompt", "session_id"],
 };
+
+const FALLBACK_TARGET_KEYS = ["path", "command", "query", "url"];
 
 /** 提取折叠行右侧的简短目标摘要（路径、命令、查询词等） */
 export function getToolTarget(block: ToolBlock, titleOf?: TitleLookup): string {
+  const keys =
+    block.name in TARGET_KEYS ? TARGET_KEYS[block.name as BuiltinToolName] : FALLBACK_TARGET_KEYS;
+  const fallback = block.name in BUILTIN_TOOLS ? "" : block.name;
+  if (block.status === "streaming") {
+    for (const key of keys) {
+      const value = extractPartialStringField(block.argsText ?? "", key);
+      if (value) return value;
+    }
+    return fallback;
+  }
   if (block.name === "subagent") {
     if (!block.args.status_only && isManualLookup(block)) return "";
     const id = getSubagentSessionId(block);
     return (id && titleOf?.(id)) || subagentFallback(block);
   }
-  const keys =
-    block.name in TARGET_KEYS
-      ? TARGET_KEYS[block.name as BuiltinToolName]
-      : ["path", "command", "query", "url"];
   for (const key of keys) {
     const value = block.args[key];
     if (typeof value === "string" && value.length > 0) {
       return value;
     }
   }
-  return block.name in BUILTIN_TOOLS ? "" : block.name;
+  return fallback;
 }
 
 /** 格式化参数展示文本（后续可在这里按工具定制：如 read 函数样式、JSON 高亮等） */
@@ -142,37 +164,42 @@ function formatToolArgs(block: ToolBlock): string {
   return JSON.stringify(block.args, null, 2);
 }
 
-/** 工具卡片主体：上半区显示工具名与参数，下半区显示运行中或返回结果 */
-function renderToolCard(block: ToolBlock, meta: ToolMeta): HTMLDivElement {
-  const codeClass =
-    "px-4 py-3 text-xs leading-5 whitespace-pre-wrap wrap-anywhere max-h-72 overflow-auto";
+const CODE_CLASS =
+  "px-4 py-3 text-xs leading-5 whitespace-pre-wrap wrap-anywhere max-h-72 overflow-auto";
+const TARGET_CLASS = "min-w-0 truncate font-mono text-xs";
 
-  // 1. 参数区
-  const header = el(
-    "div",
-    "px-4 pt-3 text-xs text-muted-foreground",
-    meta.displayName ?? block.name
-  );
-  const argsPre = el("pre", codeClass, formatToolArgs(block));
-  const argsSection = el("div", "", header, argsPre);
+/** 追加式的内容只补尾部（不打断选区）；整体替换时保住滚动位置 */
+function setPreText(pre: HTMLElement, text: string): void {
+  if (pre.textContent === text) return;
+  const node = pre.firstChild;
+  if (node instanceof Text && text.startsWith(node.data)) {
+    node.appendData(text.slice(node.data.length));
+    return;
+  }
+  const top = pre.scrollTop;
+  pre.textContent = text;
+  pre.scrollTop = top;
+}
 
-  // 2. 结果区
-  const outputSection =
-    block.status === "running"
-      ? el(
-          "div",
-          "flex gap-2 items-center px-4 py-3 text-xs text-muted-foreground",
-          icon(LoaderCircle, "size-3.5 animate-spin"),
-          "等待输出…"
-        )
-      : el("pre", codeClass, block.result || "（无输出）");
-
-  return el(
-    "div",
-    "mt-3 rounded-xl border border-foreground/10 bg-sidebar/50 divide-y divide-foreground/10",
-    argsSection,
-    outputSection
-  );
+/** 结果区：等参数 → 等输出 → 返回结果；同一阶段不重建节点 */
+function updateOutput(slot: HTMLElement, block: ToolBlock): void {
+  const phase = block.status === "streaming" || block.status === "running" ? block.status : "done";
+  if (slot.dataset.toolOutput !== phase) {
+    slot.dataset.toolOutput = phase;
+    slot.replaceChildren(
+      phase === "streaming"
+        ? el("div", "px-4 py-3 text-xs text-muted-foreground/70", "等待参数生成完毕…")
+        : phase === "running"
+          ? el(
+              "div",
+              "flex gap-2 items-center px-4 py-3 text-xs text-muted-foreground",
+              icon(LoaderCircle, "size-3.5 animate-spin"),
+              "等待输出…"
+            )
+          : el("pre", CODE_CLASS)
+    );
+  }
+  if (phase === "done") setPreText(slot.querySelector("pre")!, block.result || "（无输出）");
 }
 
 /** 标题栏内的跳转按钮；点击不得触发折叠切换 */
@@ -183,6 +210,7 @@ function openSessionButton(id: string, onOpenSession: (id: string) => void): HTM
     "查看子会话"
   );
   button.type = "button";
+  button.dataset.openSession = id;
   button.addEventListener("click", (event) => {
     event.preventDefault();
     event.stopPropagation();
@@ -191,43 +219,108 @@ function openSessionButton(id: string, onOpenSession: (id: string) => void): HTM
   return button;
 }
 
-export function renderToolBlock(block: ToolBlock, context: ToolBlockContext): HTMLDetailsElement {
+/** 右侧摘要：关联了子会话时显示其标题并附跳转按钮 */
+function updateTarget(summary: HTMLElement, block: ToolBlock, context: ToolBlockContext): void {
+  const childId = getSubagentSessionId(block);
+  const fallback = childId ? subagentFallback(block) : "";
+  let target = summary.querySelector<HTMLElement>("[data-tool-target]")!;
+
+  if ((target.dataset.sessionTitle ?? "") !== childId || (target.dataset.fallback ?? "") !== fallback) {
+    const next = childId
+      ? sessionLabel(childId, fallback, context.titleOf, TARGET_CLASS)
+      : el("span", TARGET_CLASS);
+    next.setAttribute("data-tool-target", "");
+    target.replaceWith(next);
+    target = next;
+  }
+  if (!childId) {
+    const text = getToolTarget(block, context.titleOf);
+    if (target.textContent !== text) target.textContent = text;
+  }
+
+  const button = summary.querySelector<HTMLElement>("[data-open-session]");
+  if ((button?.dataset.openSession ?? "") === childId) return;
+  button?.remove();
+  if (childId) target.after(openSessionButton(childId, context.onOpenSession));
+}
+
+/** 把节点更新到 block 的当前状态；同一次调用的整个生命周期复用一个 <details> */
+export function updateToolBlock(
+  details: HTMLDetailsElement,
+  block: ToolBlock,
+  context: ToolBlockContext
+): void {
   const meta = getToolMeta(block.name);
   const failed = block.status === "failed";
-  const statusLabel = getStatusLabel(block.status, getToolVerb(block));
-  const childId = getSubagentSessionId(block);
-  const targetClass = "min-w-0 truncate font-mono text-xs";
-  const target = getToolTarget(block, context.titleOf);
+  const streaming = block.status === "streaming";
+  const summary = details.querySelector("summary")!;
 
-  // 折叠标题栏：工具图标 + 状态动词 + 目标摘要 + （子会话跳转）+ 折叠箭头
-  const summary = el(
-    "summary",
-    `flex items-center gap-2 text-sm cursor-pointer ${
-      failed ? "text-red-600 hover:text-red-700" : "text-muted-foreground hover:text-foreground"
-    }`
-  );
+  // 默认只在执行中展开（失败靠红色标题提示，避免非零退出码刷屏）；用户操作过则不再干预
+  if (details.dataset.status !== block.status && !("manual" in details.dataset)) {
+    details.open = block.status === "running";
+  }
+  details.dataset.status = block.status;
+  details.dataset.callId = block.callId ?? "";
 
+  summary.className = `flex items-center gap-2 text-sm cursor-pointer ${
+    failed ? "text-red-600 hover:text-red-700" : "text-muted-foreground hover:text-foreground"
+  }`;
+
+  const iconKey = failed ? "failed" : block.name;
+  if (summary.dataset.icon !== iconKey) {
+    summary.dataset.icon = iconKey;
+    summary.firstElementChild!.replaceWith(icon(failed ? CircleAlert : meta.icon, "size-4 shrink-0"));
+  }
+
+  // 文案与类名不变时不写 DOM，避免打断扫光动画
+  const label = summary.querySelector<HTMLElement>("[data-tool-status]")!;
+  const text =
+    block.status === "streaming"
+      ? getDraftingLabel(block)
+      : getStatusLabel(block.status, getToolVerb(block));
+  if (label.textContent !== text) label.textContent = text;
+  label.classList.toggle("thinking", streaming);
+
+  updateTarget(summary, block, context);
+
+  const name = details.querySelector<HTMLElement>("[data-tool-name]")!;
+  name.textContent = meta.displayName ?? block.name;
+  const args = details.querySelector<HTMLElement>("[data-tool-args]")!;
+  setPreText(args, streaming ? (block.argsText ?? "") : formatToolArgs(block));
+  args.classList.toggle("args-caret", streaming);
+
+  updateOutput(details.querySelector<HTMLElement>("[data-tool-output]")!, block);
+}
+
+/** 折叠标题栏（图标 + 状态动词 + 摘要 + 箭头）与卡片主体（参数区 + 结果区）的骨架 */
+export function renderToolBlock(block: ToolBlock, context: ToolBlockContext): HTMLDetailsElement {
   const chevron = icon(ChevronRight, "size-3.5 shrink-0 transition-transform");
   chevron.setAttribute("data-chevron", "");
+  const status = el("span", "shrink-0");
+  status.setAttribute("data-tool-status", "");
+  const target = el("span", TARGET_CLASS);
+  target.setAttribute("data-tool-target", "");
+  // 首个子节点是图标占位，由 updateToolBlock 填充
+  const summary = el("summary", "", el("span"), status, target, chevron);
 
-  summary.append(
-    icon(failed ? CircleAlert : meta.icon, "size-4 shrink-0"),
-    el("span", "shrink-0", statusLabel),
-    childId
-      ? sessionLabel(childId, subagentFallback(block), context.titleOf, targetClass)
-      : el("span", targetClass, target),
-    ...(childId ? [openSessionButton(childId, context.onOpenSession)] : []),
-    chevron
+  const name = el("div", "px-4 pt-3 text-xs text-muted-foreground");
+  name.setAttribute("data-tool-name", "");
+  const args = el("pre", CODE_CLASS);
+  args.setAttribute("data-tool-args", "");
+  const output = el("div");
+  output.setAttribute("data-tool-output", "");
+  const card = el(
+    "div",
+    "mt-3 rounded-xl border border-foreground/10 bg-sidebar/50 divide-y divide-foreground/10",
+    el("div", "", name, args),
+    output
   );
 
-  // 仅运行中默认展开；失败靠红色标题提示，避免非零退出码刷屏
-  const details = el("details", "message-detail", summary, renderToolCard(block, meta));
-  details.open = block.status === "running";
-
+  const details = el("details", "message-detail", summary, card);
   // 用户手动展开/收起后打标记，状态变化时不再强行改写展开态
   summary.addEventListener("click", () => {
     details.dataset.manual = "";
   });
-
+  updateToolBlock(details, block, context);
   return details;
 }

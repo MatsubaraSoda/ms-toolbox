@@ -12,6 +12,8 @@
                recover3（自动重试的请求首字前）
   [exhaust]    始终返回 502，自动重试耗尽
   [dollar]     pwsh 命令含 $ 且非零退出（工具块 failed）
+  [stream:NAME] 分片生成三个工具调用（write、pwsh、read），依次停在闸门 NAME_head（仅 id / name）、
+               NAME_path（path 写到一半）、NAME_body（content 写到一半）
   [ctx:NN]     可叠加：本次请求的上下文占用为窗口的 NN%
 
 每个完整响应都带 provider 与 usage（含 cost、cached_tokens、reasoning_tokens）：默认输入 12000
@@ -166,6 +168,40 @@ class Handler(BaseHTTPRequestHandler):
             "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
         }]})
 
+    def _call_delta(self, index: int, arguments: str, call_id: str = "", name: str = ""):
+        call = {"index": index, "function": {"arguments": arguments}}
+        if call_id:
+            call.update(id=call_id, type="function")
+            call["function"]["name"] = name
+        self._send({"tool_calls": [call]})
+
+    def _stream_args(self, index: int, text: str):
+        for piece in pieces(text, 12):
+            self._call_delta(index, piece)
+            time.sleep(0.004)
+
+    def _streamed_tool_calls(self, gate: str):
+        """按真实上游的分片形态下发：首帧只有 id / name，参数逐片到达"""
+        lines = ["# 流式写入报告", "", '示例配置：{"path": "fake.txt"}', ""]
+        lines += [f"- 第 {i} 项：工具参数在生成期间实时上屏。" for i in range(1, 81)]
+        write = json.dumps({"path": "docs/stream-report.md", "content": "\n".join(lines)}, ensure_ascii=False)
+        head = write.index("report")
+        middle = write.index("第 64 项")
+
+        self._call_delta(0, "", "call_s_write", "write")
+        self._wait(f"{gate}_head")
+        self._stream_args(0, write[:head])
+        self._wait(f"{gate}_path")
+        self._stream_args(0, write[head:middle])
+        self._wait(f"{gate}_body")
+        self._stream_args(0, write[middle:])
+        for index, call_id, name, args in (
+            (1, "call_s_pwsh", "pwsh", {"command": "Start-Sleep -Seconds 3; Write-Output second-done"}),
+            (2, "call_s_read", "read", {"path": "notes.txt"}),
+        ):
+            self._call_delta(index, "", call_id, name)
+            self._stream_args(index, json.dumps(args, ensure_ascii=False))
+
     def _complete(self, messages: list[dict]):
         batch = latest_user_batch(messages)
         prompt = "\n".join(batch)
@@ -226,6 +262,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._stream("reasoning", "用户想要一次综合展示。我先读取工作区里的 `notes.txt`，再给出**代码与公式**总结。")
                 time.sleep(0.6)
                 self._tool_call("call_read", "read", {"path": "notes.txt"})
+                finish = "tool_calls"
+        elif stream := re.search(r"\[stream:(\w+)\]", prompt):
+            if after_tool:
+                self._stream("content", "三个步骤全部完成。")
+            else:
+                self._streamed_tool_calls(stream[1])
                 finish = "tool_calls"
         elif "[dollar]" in prompt:
             if after_tool:

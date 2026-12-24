@@ -13,6 +13,7 @@ import type { Message } from "./messages/types";
 import type {
   AgentPreset,
   Draft,
+  DraftToolCall,
   QueueItem,
   RetryState,
   ServerMessage,
@@ -104,6 +105,27 @@ export function share<T>(prev: unknown, next: T): T {
   return (
     Array.isArray(next) ? entries.map(([, value]) => value) : Object.fromEntries(entries)
   ) as T;
+}
+
+type StreamDelta = Extract<ServerMessage, { type: "stream_delta" }>;
+
+/** 按 index 更新草稿中的工具调用槽位 */
+function appendDelta(draft: Draft | null, action: StreamDelta): Draft {
+  const base = draft ?? { thought: "", text: "" };
+  if (action.block_type !== "tool_call") {
+    return { ...base, [action.block_type]: base[action.block_type] + action.delta };
+  }
+  const calls = base.tool_calls ?? [];
+  const prior: DraftToolCall = calls.find((c) => c.index === action.index) ??
+    { index: action.index, call_id: "", name: "", args_text: "" };
+  const call: DraftToolCall = {
+    index: action.index,
+    call_id: action.call_id || prior.call_id,
+    name: action.name || prior.name,
+    args_text: prior.args_text + action.delta,
+  };
+  const others = calls.filter((c) => c.index !== action.index);
+  return { ...base, tool_calls: [...others, call].sort((a, b) => a.index - b.index) };
 }
 
 /** 写入单个会话并重算视图消息 */
@@ -279,11 +301,11 @@ export function reduce(state: State, action: Action): State {
       );
     }
     case "messages":
-      // 新快照已包含此前的草稿；seq 保留，用于丢弃迟到增量
+      // 新快照已包含此前的思考与正文，只剩未转正的工具调用；seq 保留，用于丢弃迟到增量
       return patchSession(
         { ...confirm(state, clientIds(action.data)), sessions: share(state.sessions, action.sessions) },
         action.session_id,
-        { stored: action.data, draft: null }
+        { stored: action.data, draft: action.draft ?? null }
       );
     case "session_rewound":
       return patchSession(
@@ -294,8 +316,7 @@ export function reduce(state: State, action: Action): State {
     case "stream_delta": {
       const session = state.loaded[action.session_id];
       if (!session || action.seq <= session.seq) return state;
-      const draft = { ...(session.draft ?? { thought: "", text: "" }) };
-      draft[action.block_type] += action.delta;
+      const draft = appendDelta(session.draft, action);
       return withSession(state, action.session_id, { draft, seq: action.seq });
     }
     case "retry_state": {

@@ -60,12 +60,14 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 - 上下文圆环取最新一条带 `usage.context_tokens` 的回复，占比 75% 起琥珀色、90% 起红色；悬浮或键盘聚焦展开明细与本会话现存消息的累计花费。`#draft`、`context_length` 未知、或有回复内容却无任何用量记录（旧存档）时隐藏；空会话显示 0%。
 - `ThoughtBlock.streaming` 仅实时生成时为 `true`；没有 `seconds` 的已完成思考显示「已思考」。
 - 旧存档工具块缺 `status` 按 `completed`（结果为手动停止文案时按 `cancelled`）；会话未运行而块仍为 `running` 按 `cancelled`。
-- 草稿合成为末条助手消息尾部的临时 `thought` / `text` 块。
+- 草稿合成为末条助手消息尾部的临时 `thought` / `text` / `tool`（`status: "streaming"`）块。
+- **工具调用流式上屏**：`stream_delta{block_type:"tool_call"}` 按 `index` 累积到 `draft.tool_calls`；`messages.draft` 带回尚未转正的调用。工具名一到即出现默认折叠的卡片，标题为扫光的生成期文案（`getDraftingLabel`），摘要由 `messages/partial-json.ts` 从未闭合的 JSON 中提取顶层字段（从不 `JSON.parse`）；展开后参数区显示原文与末尾光标，结果区显示「等待参数生成完毕…」。
+- **原地复用**：同一 `call_id` 从 `streaming` 到终态由 `updateToolBlock` 更新同一个 `<details>`。仅状态变化且用户未操作过时改写 `open`（只有 `running` 默认展开）；参数区滚动位置保留（新内容不够高时由浏览器收紧）。
 - 用户气泡用 Markdown 渲染并保留单换行（`breaks`），复制与回溯仍取原始源码。
 - 工具块仅 `running` 默认展开；`failed` 折叠显示红色标题。
 - `subagent` 工具块按参数与返回报文头细分动词；已知子会话 ID 时显示其标题与「查看子会话」按钮。标题由 `session-title.ts` 标记，会话改名后原地刷新，通知卡片同此（回退 `child_title`、短 ID）。
 - `meta.system_prompt` 非空时在消息流顶部显示折叠卡片，独立于消息行容器，不影响 `ui_index`；首次展开才渲染正文。
-- 运行中且末条回复在等模型时（`isAwaitingModel`：没有 `running` 工具块、没有正在吐字的块、末块非 `interrupt`），在其底部显示「等待响应…」（`messages/waiting-hint.ts`），覆盖首字前与工具执行完毕后；自动重试中改为「网络波动，正在自动重试 (n/3)…」。重试耗尽后走常规错误中断面板。
+- 运行中且末条回复在等模型时（`isAwaitingModel`：没有 `streaming` / `running` 工具块、没有正在吐字的块、末块非 `interrupt`），在其底部显示「等待响应…」（`messages/waiting-hint.ts`），覆盖首字前与工具执行完毕后；自动重试中改为「网络波动，正在自动重试 (n/3)…」。重试耗尽后走常规错误中断面板。
 - 排版时节点未挂载（停留在设置页时到达）则暂存，切回消息视图由 `typesetDeferredMath()` 补排。
 - 公式只在 `typesetMath()` 指定的 Markdown 容器内排版；`index.html` 设 `startup.typeset: false` 禁止 MathJax 扫描整页。
 - 表格包在 `.table-scroll` 中：单元格不从词中折断，放不下时局部横向滚动。

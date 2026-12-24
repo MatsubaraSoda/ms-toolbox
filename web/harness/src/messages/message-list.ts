@@ -16,7 +16,7 @@ import {
   renderThoughtBlock,
   updateStreamingThoughtBlock,
 } from "./thought-block";
-import { renderToolBlock, type ToolBlockContext } from "./tool-block";
+import { renderToolBlock, updateToolBlock, type ToolBlockContext } from "./tool-block";
 import type { Block, Message } from "./types";
 import { renderUserBubble } from "./user-bubble";
 
@@ -44,10 +44,11 @@ export function isAwaitingModel(message: Message | undefined, running: boolean):
   if (!running || message?.role !== "assistant") return false;
   if (message.blocks.at(-1)?.type === "interrupt") return false;
   return !message.blocks.some((block) =>
-    block.type === "tool" ? block.status === "running" : "streaming" in block && block.streaming
+    block.type === "tool"
+      ? block.status === "streaming" || block.status === "running"
+      : "streaming" in block && block.streaming
   );
 }
-
 
 export function createSessionMessages({ onResume, onRewind, onOpenSession }: MessageCallbacks) {
   const root = el("section", "w-full max-w-180 min-w-0 h-fit py-6 px-4 flex flex-col gap-5");
@@ -189,6 +190,17 @@ export function createSessionMessages({ onResume, onRewind, onOpenSession }: Mes
           return;
         }
 
+        // 同一次工具调用：从参数生成到终态始终原地更新，保留展开状态与滚动位置
+        if (
+          existing &&
+          prior?.type === "tool" &&
+          block.type === "tool" &&
+          (!prior.callId || !block.callId || prior.callId === block.callId)
+        ) {
+          updateToolBlock(existing as HTMLDetailsElement, block, toolContext);
+          return;
+        }
+
         const nextNode = renderBlock(block, onResume, toolContext);
         if (!existing) {
           assistantRow.append(nextNode);
@@ -200,6 +212,7 @@ export function createSessionMessages({ onResume, onRewind, onOpenSession }: Mes
           nextNode instanceof HTMLDetailsElement &&
           existing instanceof HTMLDetailsElement &&
           prior?.type === block.type &&
+          block.type !== "tool" &&
           existing.hasAttribute("data-manual")
         ) {
           nextNode.dataset.manual = "";

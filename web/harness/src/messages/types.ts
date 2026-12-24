@@ -10,7 +10,8 @@ export type BuiltinToolName =
   | "web_fetch"
   | "subagent";
 
-export type ToolStatus = "running" | "completed" | "failed" | "cancelled";
+/** streaming：模型仍在生成参数，尚未开始执行 */
+export type ToolStatus = "streaming" | "running" | "completed" | "failed" | "cancelled";
 
 export interface ToolBlock {
   type: "tool";
@@ -19,6 +20,10 @@ export interface ToolBlock {
   args: Record<string, unknown>;
   status: ToolStatus;
   result?: string;
+  /** 贯穿 streaming → running → 终态，用于原地复用 DOM */
+  callId?: string;
+  /** 仅 streaming：未闭合的参数 JSON 原文（此时 args 为空对象） */
+  argsText?: string;
 }
 
 export interface ThoughtBlock {

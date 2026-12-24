@@ -11,18 +11,37 @@ function toBlock(block: StoredBlock, running: boolean): Block {
     case "tool": {
       let status = block.status ?? (block.result === STOPPED_RESULT ? "cancelled" : "completed");
       if (status === "running" && !running) status = "cancelled";
-      return { type: "tool", name: block.name, args: block.args, result: block.result, status };
+      return {
+        type: "tool",
+        name: block.name,
+        args: block.args,
+        result: block.result,
+        status,
+        ...(block.call_id && { callId: block.call_id }),
+      };
     }
     default:
       return block;
   }
 }
 
-function draftBlocks({ thought, text }: Draft): Block[] {
+function draftBlocks({ thought, text, tool_calls = [] }: Draft): Block[] {
   const blocks: Block[] = [];
-  // 正文开始输出即代表思考结束
-  if (thought) blocks.push({ type: "thought", content: thought, streaming: !text });
-  if (text) blocks.push({ type: "text", content: text, streaming: true });
+  // 工具名到达前没有可展示的内容
+  const calls = tool_calls.filter((call) => call.name);
+  // 正文开始输出即代表思考结束，工具调用开始即代表正文结束
+  if (thought) blocks.push({ type: "thought", content: thought, streaming: !text && !calls.length });
+  if (text) blocks.push({ type: "text", content: text, streaming: !calls.length });
+  for (const { call_id, name, args_text } of calls) {
+    blocks.push({
+      type: "tool",
+      name,
+      args: {},
+      status: "streaming",
+      argsText: args_text,
+      ...(call_id && { callId: call_id }),
+    });
+  }
   return blocks;
 }
 

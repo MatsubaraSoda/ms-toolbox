@@ -899,3 +899,68 @@ test("用量：生成中不挂底栏，中断后保留已完成步骤的消耗",
   await page.mouse.move(0, 0);
   await shot(page, "27-usage-interrupted");
 });
+
+test("工具参数流式上屏：首帧即现、标题渐进、展开看原文、原地复用到完成", async ({ page }) => {
+  await openDraft(page);
+  await page.getByRole("checkbox", { name: "write", exact: true }).check();
+  await send(page, "[stream:live] 写一份报告，再跑两个步骤");
+
+  const card = (id: string) => main(page).locator(`details[data-call-id="${id}"]`);
+  const write = card("call_s_write");
+  const label = write.locator("[data-tool-status]");
+  const target = write.locator("[data-tool-target]");
+  const args = write.locator("[data-tool-args]");
+  const hint = main(page).locator("[data-waiting]");
+
+  // 首帧只有 id / name：立即出现折叠的扫光卡片
+  await expect(label).toHaveText("正在撰写文件");
+  await expect(label).toHaveClass(/thinking/);
+  await expect(write).not.toHaveAttribute("open");
+  await expect(target).toHaveText("");
+  await expect(hint).toHaveCount(0);
+
+  await release("live_head");
+  await expect(target).toHaveText("docs/stream-");
+  // 中途刷新从快照还原
+  await page.reload();
+  await expect(target).toHaveText("docs/stream-");
+  await expect(label).toHaveText("正在撰写文件");
+  await write.evaluate((e) => e.setAttribute("data-probe", "same-node"));
+
+  await release("live_path");
+  await expect(target).toHaveText("docs/stream-report.md");
+  await expect(args).toContainText("第 63 项");
+  await expect(write).not.toHaveAttribute("open");
+  await shot(page, "31-tool-streaming-collapsed");
+  await expect(label).toHaveCSS("animation-name", "thought-sweep");
+
+  await write.locator("summary").click();
+  await expect(write).toHaveAttribute("open");
+  await expect(args).toContainText('{"path": "docs/stream-report.md", "content": "# 流式写入报告\\n');
+  await expect(write.locator("[data-tool-output]")).toHaveText("等待参数生成完毕…");
+  await expect(hint).toHaveCount(0);
+  await shot(page, "32-tool-streaming-open");
+  await args.evaluate((e) => (e.scrollTop = e.scrollHeight));
+  await write.screenshot({ path: path.join(SCREENSHOT_DIR, "35-tool-streaming-caret.png"), animations: "disabled" });
+  expect(await args.evaluate((e) => ((e.scrollTop = 60), e.scrollTop))).toBe(60);
+
+  await release("live_body");
+  // 第二个工具执行期间，排在后面的第三个不得消失
+  await expect(card("call_s_pwsh").locator("[data-tool-status]")).toHaveText("正在运行命令");
+  await expect(card("call_s_read").locator("[data-tool-status]")).toHaveText("正在准备读取文件");
+  await expect(card("call_s_read")).not.toHaveAttribute("open");
+  await expect(label).toHaveText("已写入文件");
+  await expect(label).not.toHaveClass(/thinking/);
+  // 加高视口，让三张卡片同框
+  await page.setViewportSize({ width: 1280, height: 1400 });
+  await shot(page, "33-tool-handoff");
+
+  await expect(main(page).getByText("三个步骤全部完成。")).toBeVisible({ timeout: 20_000 });
+  await expect(stopButton(page)).toBeHidden();
+  await expect(write).toHaveAttribute("data-probe", "same-node");
+  await expect(write).toHaveAttribute("open");
+  expect(await args.evaluate((e) => e.scrollTop)).toBe(60);
+  await expect(card("call_s_read").locator("[data-tool-status]")).toHaveText("已读取文件");
+  await expect(card("call_s_pwsh")).not.toHaveAttribute("open");
+  await expect(main(page).locator("details[data-call-id]")).toHaveCount(3);
+});

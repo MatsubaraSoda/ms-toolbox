@@ -123,7 +123,8 @@
   }
 }
 
-/* 流式正文末尾闪烁光标 */
+/* 流式正文与工具参数末尾的闪烁光标 */
+.args-caret::after,
 .streaming:empty::after,
 .streaming > :is(p, h1, h2, h3):last-child::after {
   content: "";
