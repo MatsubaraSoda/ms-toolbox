@@ -84,13 +84,14 @@ export interface UploadFile {
 // ---- C → S ----
 
 export type ClientMessage =
-  | { type: "init_session" | "pick_dir" | "open_settings" | "open_agents" | "reload_agents" }
+  | { type: "init_session" | "open_app_dir" | "reload_agents" }
   | {
       type: "load_session" | "copy_session" | "delete_session" | "stop_chat" | "continue_chat";
       session_id: string;
     }
   | { type: "rename_session"; session_id: string; title: string }
-  | { type: "update_config"; session_id: string; config: SessionConfig }
+  /** title 为空串表示恢复默认标题 */
+  | { type: "update_config"; session_id: string; config: SessionConfig; title?: string }
   | {
       type: "submit_chat";
       /** null 表示新建会话，此时必须带 config */
@@ -98,6 +99,8 @@ export type ClientMessage =
       content: string;
       client_id: string;
       config?: SessionConfig;
+      /** 仅新建会话：留空沿用默认标题 */
+      title?: string;
       files?: UploadFile[];
     }
   | { type: "withdraw_queued"; session_id: string; item_id: string }
@@ -136,7 +139,7 @@ export type ServerMessage =
   | { type: "queue_withdrawn"; session_id: string; item_id: string; ok: boolean; item?: QueueItem }
   | { type: "session_copied" | "session_renamed"; sessions: SessionSummary[] }
   | { type: "session_deleted"; session_id: string; sessions: SessionSummary[] }
-  | { type: "config_updated"; session_id: string; meta: SessionMeta }
+  | { type: "config_updated"; session_id: string; meta: SessionMeta; sessions: SessionSummary[] }
   | {
       type: "session_rewound";
       session_id: string;
@@ -144,7 +147,6 @@ export type ServerMessage =
       content: string;
       sessions: SessionSummary[];
     }
-  | { type: "dir_picked"; path: string }
   | { type: "agents_updated"; agents: AgentPreset[] }
   | { type: "workspace_error"; message: string }
   | { type: "error"; request_type: string; message: string };

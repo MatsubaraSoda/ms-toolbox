@@ -36,6 +36,7 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 | `adapter.ts` | 存档消息 + 流式草稿 → 视图 `Message[]`，含旧存档兼容 |
 | `main.ts` | 路由、动作发送、一次性回执、State → 视图 |
 | `shell.ts` / `sessions.ts` / `session-settings.ts` / `composer.ts` | 视图；不碰 WebSocket 与 store，互不 import |
+| `select.ts` | 自定义下拉框（替代原生 `<select>`） |
 | `auto-scroll.ts` | 消息区贴底跟随 |
 | `messages/system-prompt-card.ts` / `session-title.ts` | 置顶 System Prompt 卡片；跨会话标题引用 |
 | `messages/*`、`markdown.ts` | 消息渲染 |
@@ -57,6 +58,8 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 - 工具块仅 `running` 默认展开；`failed` 折叠显示红色标题。
 - `subagent` 工具块按参数与返回报文头细分动词；已知子会话 ID 时显示其标题与「查看子会话」按钮。标题由 `session-title.ts` 标记，会话改名后原地刷新，通知卡片同此（回退 `child_title`、短 ID）。
 - `meta.system_prompt` 非空时在消息流顶部显示折叠卡片，独立于消息行容器，不影响 `ui_index`；首次展开才渲染正文。
+- 运行中且末条回复没有任何块时，在首个块的位置显示「等待响应…」（`messages/waiting-hint.ts`）。只覆盖首个块之前；工具返回后等待下一次响应时不显示。
+- 排版时节点未挂载（停留在设置页时到达）则暂存，切回消息视图由 `typesetDeferredMath()` 补排。
 - 公式只在 `typesetMath()` 指定的 Markdown 容器内排版；`index.html` 设 `startup.typeset: false` 禁止 MathJax 扫描整页。
 - 表格包在 `.table-scroll` 中：单元格不从词中折断，放不下时局部横向滚动。
 - 流式正文只做 Markdown 渲染，定稿后经 `typesetMath()` 排版；移除节点前调用 `clearMath()`。
@@ -77,11 +80,14 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 
 - **运行指示灯**：`running_sessions` 中的会话（含后台子会话）在侧栏显示脉冲圆点。
 - **更多菜单**：`copy_session` / `rename_session{title}` / `delete_session`；运行中禁用改名与删除。`session_copied` 只带列表，`findCopiedSession` 按「原标题 (n)」认出副本并切入；删除当前会话回到 `#draft`。
-- **应用设置**：`open_settings` 打开 `config.yaml`；面板内 `open_agents` 打开 `agents.yaml`。
+- **应用目录**：左下角按钮发 `open_app_dir`，由后端在资源管理器打开数据根目录（`config.yaml`、`agents.yaml` 均在此）。E2E 须拦截该消息，避免弹出真实窗口。
+- **设置面板布局**：分割线上方是不影响请求体与 KV 缓存的 `title` / `agent`；下方依次为 `model` · `provider` · `effort`、`workspace_dir`、`tools`、`system_prompt`。多列按面板宽度（容器查询 `@lg`）切换。
+- **标题**：`#draft` 的标题单独存于 `newTitle`，非空时作为 `submit_chat.title`，建会话后清空；已有会话保存时 `update_config.title` 恒带上（空串恢复默认标题）。`session_renamed` / `config_updated` 经 `withSessions()` 同步 `meta.title`；仅标题变化不打断正在进行的编辑。
+- **下拉框**：`popover="auto"` 菜单位于 top layer；焦点留在触发按钮（`role="combobox"`），方向键 / Home / End / Enter / Space / Escape 可用，页面滚动或缩放时收起。
 - **工具清单**：来自 `init_state.tools`（缺省用 `DEFAULT_TOOLS`），`pwsh` / `bash` 互斥。
-- **预设**（`agent-preset.ts`）：仅覆盖条目中声明的键（`Object.hasOwn`），遵守 `baseline_effort` 锁定。窗口 `focus` 时发 `reload_agents`，刷新下拉不改动表单。
+- **预设**（`agent-preset.ts`）：点「导入预设」才生效，仅覆盖条目中声明的键（`Object.hasOwn`），从不改 `title`，遵守 `baseline_effort` 锁定。窗口 `focus` 时发 `reload_agents`，刷新下拉不改动表单。
 - **草稿配置**：`newConfig` 为 `null` 时跟随 `agents[0]`，修改后保存在内存，随首条 `submit_chat` 提交，建会话后清空。
 - **保存**：空闲时解锁编辑，`update_config` 成功（`config_updated`）后锁定；运行中强制锁定并放弃未保存编辑。
-- **目录与错误**：`pick_dir` → `dir_picked`（取消选择无回执）；`workspace_error` 显示在字段下并保留编辑态。这些回执与 `session_copied` 不带来源，store 以 `picking` / `saving` / `copying` 记录发起方。
+- **目录与错误**：`workspace_dir` 手动填写；`workspace_error` 显示在字段下并保留编辑态。它与 `session_copied` 不带来源，store 以 `saving` / `copying` 记录发起方。
 
 协议细节见 [`webui.py` 协议文档](../../../python/docs/harness/webui.md)与[双轨消息契约](../../../python/docs/harness/session.md)。

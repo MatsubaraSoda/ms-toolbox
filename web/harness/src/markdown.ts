@@ -81,15 +81,17 @@ function waitForMathJaxStartup(): Promise<MathJaxGlobal | undefined> {
 
 let typesetting = false;
 const pendingTargets = new Set<HTMLElement>();
+/** 排版时尚未挂载的节点（如停留在设置页时到达的消息） */
+const deferredTargets = new Set<HTMLElement>();
 
 export function renderMarkdown(source: string, { breaks = false } = {}): string {
   return md.render(source, { breaks });
 }
 
 export function clearMath(container: HTMLElement): void {
-  for (const target of pendingTargets) {
-    if (target === container || container.contains(target)) {
-      pendingTargets.delete(target);
+  for (const set of [pendingTargets, deferredTargets]) {
+    for (const target of set) {
+      if (container.contains(target)) set.delete(target);
     }
   }
   window.MathJax?.typesetClear?.([container]);
@@ -101,13 +103,25 @@ export function typesetMath(el: HTMLElement): void {
   flushMathQueue();
 }
 
+/** 视图挂载后补排此前脱离文档的节点 */
+export function typesetDeferredMath(): void {
+  for (const target of deferredTargets) {
+    deferredTargets.delete(target);
+    typesetMath(target);
+  }
+}
+
 function flushMathQueue(): void {
   typesetting = true;
   // 延后到微任务再执行，确保调用方紧随其后的同步 DOM 挂载（如切视图）已经完成。
   Promise.resolve()
     .then(() => waitForMathJaxStartup())
     .then((mj) => {
-      const targets = [...pendingTargets].filter((node) => node.isConnected);
+      const targets: HTMLElement[] = [];
+      for (const node of pendingTargets) {
+        if (node.isConnected) targets.push(node);
+        else deferredTargets.add(node);
+      }
       pendingTargets.clear();
       if (!mj?.typesetPromise || targets.length === 0) return;
       return mj.typesetPromise(targets);

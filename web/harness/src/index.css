@@ -63,6 +63,11 @@
   font-size: 1em;
   margin-block: 0.75em 0.25em;
 }
+/* 引用块不添加用户没输入过的引号 */
+.user-bubble .prose blockquote p::before,
+.user-bubble .prose blockquote p::after {
+  content: none;
+}
 .user-bubble .prose > :first-child {
   margin-top: 0;
 }

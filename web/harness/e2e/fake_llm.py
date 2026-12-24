@@ -5,6 +5,7 @@
   [math] [markdown] [overflow]   回放 fixtures/<name>.md
   [tool]       调用 pwsh（耗时 2 秒，用于观察 running → completed）
   [slow:NAME]  吐出半截正文后阻塞，直到 POST /control/release?name=NAME
+  [wait:NAME]  首个增量前阻塞（模拟弹性队列排队），放行后按其余关键词继续
   [bg]         后台派生 subagent；子会话 [child] 阻塞在闸门 child
   [fail]       首次请求返回上游错误，重试成功
   [dollar]     pwsh 命令含 $ 且非零退出（工具块 failed）
@@ -143,6 +144,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.end_headers()
         finish = "stop"
+        queued = re.search(r"\[wait:(\w+)\]", prompt)
+        if queued and not after_tool:
+            self._wait(queued[1])
         slow = re.search(r"\[slow:(\w+)\]", prompt)
         fixture = re.search(r"\[(math|markdown|overflow)\]", prompt)
 

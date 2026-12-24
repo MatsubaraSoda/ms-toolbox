@@ -1,5 +1,6 @@
 import { el } from "../dom";
 import type { SessionSummary } from "../protocol";
+import { renderWaitingHint } from "./waiting-hint";
 import { clearMath } from "../markdown";
 import { copyButton } from "../ui";
 import { renderInterruptBlock } from "./interrupt-block";
@@ -71,9 +72,19 @@ export function createSessionMessages({ onResume, onRewind, onOpenSession }: Mes
   let previous: Message[] = [];
   let running = false;
 
+  /** 运行中且末条回复还没有任何可见块（如弹性队列排队中）时，在首个块的位置显示等待提示 */
+  function syncWaiting(): void {
+    const last = previous.at(-1);
+    const waiting = running && last?.role === "assistant" && last.blocks.length === 0;
+    const hint = list.querySelector("[data-waiting]");
+    if (!waiting) hint?.remove();
+    else if (!hint) list.lastElementChild!.append(renderWaitingHint());
+  }
+
   /** 运行中禁用回溯并收起未决的确认 */
   function setRunning(value: boolean): void {
     running = value;
+    syncWaiting();
     for (const button of root.querySelectorAll<HTMLButtonElement>("[data-rewind]")) {
       button.disabled = value;
       button.title = value ? "运行中无法回溯，请先停止" : REWIND_TITLE;
@@ -133,7 +144,9 @@ export function createSessionMessages({ onResume, onRewind, onOpenSession }: Mes
       const assistantRow = row;
 
       const beforeBlocks = old?.role === "assistant" ? old.blocks : [];
+      // 附加节点先摘除：行内子元素下标须与块一一对应
       assistantRow.querySelector(":scope > [data-copy-reply]")?.remove();
+      assistantRow.querySelector(":scope > [data-waiting]")?.remove();
 
       message.blocks.forEach((block, j) => {
         if (beforeBlocks[j] === block) return;

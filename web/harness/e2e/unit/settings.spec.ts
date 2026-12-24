@@ -47,9 +47,23 @@ test("workspace_error 归属发起方，不丢草稿", () => {
   expect(created).toMatchObject({ newConfig: config, pending: [], workspaceError: { sessionId: null } });
 });
 
-test("目录选择：只有 #draft 的结果写入草稿配置", () => {
-  const picked: ServerMessage = { type: "dir_picked", path: "D:/x" };
-  const draft = run(initialState, { type: "pick", sessionId: null }, { type: "select", id: "a" }, picked);
-  expect(draft.newConfig?.workspace_dir).toBe("D:/x");
-  expect(run(inA, { type: "pick", sessionId: "a" }, picked).newConfig).toBeNull();
+test("预设局部覆盖不引入未声明字段（含 title）", () => {
+  expect(applyPreset(config, { name: "x", tools: ["bash"] })).toEqual({ ...config, tools: ["bash"] });
+});
+
+test("#draft 标题独立于配置保存，建会话后清空", () => {
+  const typed = run(initialState, { type: "new_title", title: "我的标题" });
+  expect(typed.newConfig).toBeNull();
+  expect(run(typed, { type: "select", id: "a" }, loaded, { type: "select", id: null }).newTitle).toBe("我的标题");
+  const created = run(typed, { type: "submit", clientId: "k" }, { ...loaded, session_id: "b" } as ServerMessage);
+  expect(created.newTitle).toBe("");
+});
+
+test("改名与保存设置同步会话列表和 meta.title", () => {
+  const renamed = [{ id: "a", title: "B" }];
+  const viaSidebar = run(inA, { type: "session_renamed", sessions: renamed });
+  expect(viaSidebar.loaded.a.meta.title).toBe("B");
+  const viaSettings = run(inA, { type: "config_updated", session_id: "a", meta: { ...meta, title: "B" }, sessions: renamed });
+  expect(viaSettings.sessions).toEqual(renamed);
+  expect(viaSettings.loaded.a.meta.title).toBe("B");
 });

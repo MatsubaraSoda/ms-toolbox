@@ -1,5 +1,5 @@
 /** 假 LLM + 真 msh 后端 + 真浏览器的全场景验收 */
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import fs from "node:fs";
 import path from "node:path";
 import { SCREENSHOT_DIR, startHarness, type Harness } from "./harness";
@@ -325,20 +325,111 @@ test("会话管理：复制、改名、删除", async ({ page }) => {
   await expect(sidebarItems(page).filter({ hasText: "待复制的对话" })).toHaveCount(1);
 });
 
-test("设置面板：终端互斥、预设局部覆盖、选目录与保存", async ({ page }) => {
-  // 原生目录弹窗打桩：拦截 pick_dir，其余消息透传真实后端
-  const picked = path.join(harness.workspace, "picked");
-  fs.mkdirSync(picked, { recursive: true });
-  await page.routeWebSocket(/.*/, (ws) => {
-    const server = ws.connectToServer();
-    ws.onMessage((data) => {
-      if (JSON.parse(String(data)).type === "pick_dir") ws.send(JSON.stringify({ type: "dir_picked", path: picked }));
-      else server.send(data);
-    });
-  });
+const combo = (page: Page, name: "agent" | "effort") => page.getByRole("combobox", { name, exact: true });
+const option = (page: Page, name: string) => page.getByRole("option", { name, exact: true });
+const field = (page: Page, name: string) => page.getByLabel(name, { exact: true });
+const checkbox = (page: Page, name: string) => page.getByRole("checkbox", { name, exact: true });
+const headerTitle = (page: Page) => page.locator("main > header span");
+const view = (page: Page) => page.locator("main > div").first();
+const readMeta = (id: string) =>
+  JSON.parse(fs.readFileSync(path.join(harness.home, "sessions", id, "meta.json"), "utf-8"));
+const sessionId = (page: Page) => decodeURIComponent(page.url().split("#session/")[1]);
 
+/** 同一行内控件的顶边与高度一致 */
+async function expectAligned(...locators: Locator[]): Promise<void> {
+  const boxes = await Promise.all(locators.map(async (locator) => (await locator.boundingBox())!));
+  for (const box of boxes) {
+    expect(Math.abs(box.y - boxes[0].y)).toBeLessThan(0.5);
+    expect(box.height).toBe(boxes[0].height);
+  }
+}
+
+test("#draft：标题、工具、自定义下拉与 Enter 发送", async ({ page }) => {
   await openDraft(page);
-  const workspace = page.getByLabel("workspace_dir");
+  await field(page, "title").fill("收官验收对话");
+  await checkbox(page, "web_search").check();
+  await checkbox(page, "read").uncheck();
+
+  await expectAligned(field(page, "title"), combo(page, "agent"), page.getByTitle("导入预设"));
+  await expectAligned(field(page, "model"), field(page, "provider"), combo(page, "effort"));
+  // 一屏看全
+  expect(await view(page).evaluate((e) => e.scrollHeight - e.clientHeight)).toBe(0);
+  await shot(page, "11-draft-settings");
+
+  // 鼠标选择
+  await combo(page, "effort").click();
+  await expect(option(page, "default")).toHaveAttribute("aria-selected", "true");
+  await expect(option(page, "none")).toBeInViewport();
+  // 全部档位无需滚动即可见
+  expect(await page.getByRole("listbox").evaluate((e) => e.scrollHeight - e.clientHeight)).toBe(0);
+  await shot(page, "12-effort-open");
+  await option(page, "high").click();
+  await expect(page.getByRole("listbox")).toBeHidden();
+  await expect(combo(page, "effort")).toHaveText("high");
+
+  // 再点按钮收起、点击外部收起
+  await combo(page, "effort").click();
+  await combo(page, "effort").click();
+  await expect(page.getByRole("listbox")).toBeHidden();
+  await combo(page, "effort").click();
+  await field(page, "system_prompt").click();
+  await expect(page.getByRole("listbox")).toBeHidden();
+
+  // 键盘：打开、移动、选择、Escape、Space
+  await combo(page, "effort").focus();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect(combo(page, "effort")).toHaveText("medium");
+  await page.keyboard.press("Space");
+  await expect(page.getByRole("listbox")).toBeVisible();
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("listbox")).toBeHidden();
+  await expect(combo(page, "effort")).toHaveText("medium");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("Space");
+  await expect(page.getByRole("listbox")).toBeHidden();
+  await expect(combo(page, "effort")).toHaveText("high");
+
+  await combo(page, "agent").click();
+  await shot(page, "13-agent-open");
+  await option(page, "容器预设").click();
+  // 仅选中不导入
+  await expect(checkbox(page, "bash")).not.toBeChecked();
+
+  // 切走再切回，草稿标题与设置保留
+  await sidebarItems(page).first().locator("button").first().click();
+  await expect(page).toHaveURL(/#session/);
+  await page.getByRole("button", { name: "新建对话" }).click();
+  await expect(field(page, "title")).toHaveValue("收官验收对话");
+  await expect(combo(page, "effort")).toHaveText("high");
+  await expect(checkbox(page, "web_search")).toBeChecked();
+
+  await composer(page).fill("带标题的首条消息");
+  await composer(page).press("Enter");
+  await expect(main(page).getByText("已处理：带标题的首条消息")).toBeVisible();
+  await expect(activeItem(page)).toContainText("收官验收对话");
+  await expect(headerTitle(page)).toHaveText("收官验收对话");
+  const meta = readMeta(sessionId(page));
+  expect(meta).toMatchObject({ title: "收官验收对话", effort: "high", baseline_effort: "high" });
+  expect([...meta.tools].sort()).toEqual(["pwsh", "subagent", "web_search"]);
+
+  // 指定过档位的会话不可改回 default
+  await page.getByTitle("当前对话设置").click();
+  await page.getByTitle("编辑").click();
+  await combo(page, "effort").click();
+  await expect(option(page, "default")).toHaveAttribute("aria-disabled", "true");
+  await page.keyboard.press("Escape");
+
+  await page.getByRole("button", { name: "新建对话" }).click();
+  await expect(field(page, "title")).toHaveValue("");
+});
+
+test("设置面板：改标题、预设局部覆盖、终端互斥与保存", async ({ page }) => {
+  await openDraft(page);
+  const workspace = field(page, "workspace_dir");
   await workspace.fill(path.join(harness.workspace, "missing"));
   await send(page, "目录不存在");
   await expect(main(page).getByRole("alert")).toHaveText("文件夹不存在");
@@ -346,42 +437,185 @@ test("设置面板：终端互斥、预设局部覆盖、选目录与保存", as
   await workspace.fill(harness.workspace);
   await sendButton(page).click();
   await expect(main(page).getByText("已处理：目录不存在")).toBeVisible();
-  await rename(page, "设置面板演示");
+  await expect(stopButton(page)).toBeHidden();
+  const id = sessionId(page);
 
   await page.getByTitle("当前对话设置").click();
-  const model = page.getByLabel("model", { exact: true });
-  const tool = (name: string) => page.getByRole("checkbox", { name, exact: true });
-  await expect(model).toBeDisabled();
+  const model = field(page, "model");
+  const title = field(page, "title");
+  await expect(title).toHaveValue(readMeta(id).title);
+  for (const control of [title, model, combo(page, "agent"), combo(page, "effort")]) {
+    await expect(control).toBeDisabled();
+  }
+  await shot(page, "14-settings-locked");
   await page.getByTitle("编辑").click();
+  // 创建时未开启 effort：永久锁定
+  await expect(combo(page, "effort")).toBeDisabled();
 
-  await expect(tool("pwsh")).toBeChecked();
-  await tool("bash").check();
-  await expect(tool("pwsh")).not.toBeChecked();
-  await tool("pwsh").check();
-  await expect(tool("bash")).not.toBeChecked();
+  await expect(checkbox(page, "pwsh")).toBeChecked();
+  await checkbox(page, "bash").check();
+  await expect(checkbox(page, "pwsh")).not.toBeChecked();
+  await checkbox(page, "pwsh").check();
+  await expect(checkbox(page, "bash")).not.toBeChecked();
 
+  await title.fill("尚未保存的标题");
   await model.fill("test/sub-model");
-  await page.getByLabel("agent", { exact: true }).selectOption("容器预设");
+  // 编辑中侧栏改名：同步到标题框（未改过时），不打断编辑
+  await title.fill(readMeta(id).title);
+  await rename(page, "侧栏改的名");
+  await expect(title).toHaveValue("侧栏改的名");
+  await expect(model).toHaveValue("test/sub-model");
+  await expect(model).toBeEnabled();
+
+  await title.fill("设置面板演示");
+  await combo(page, "agent").click();
+  await option(page, "容器预设").click();
   await page.getByTitle("导入预设").click();
   await expect(model).toHaveValue("test/sub-model"); // 预设未声明 model，保持原值
-  await expect(tool("bash")).toBeChecked();
-  await expect(tool("pwsh")).not.toBeChecked();
-  await expect(page.getByLabel("system_prompt")).toHaveValue("你在隔离容器中工作。");
+  await expect(title).toHaveValue("设置面板演示");
+  await expect(workspace).toHaveValue(harness.workspace);
+  await expect(checkbox(page, "bash")).toBeChecked();
+  await expect(checkbox(page, "pwsh")).not.toBeChecked();
+  await expect(field(page, "system_prompt")).toHaveValue("你在隔离容器中工作。");
 
-  await page.getByTitle("选择文件夹").click();
-  await expect(workspace).toHaveValue(picked);
   await page.getByTitle("确认").click();
   await expect(page.getByTitle("编辑")).toBeVisible();
+  await expect(activeItem(page)).toContainText("设置面板演示");
+  await expect(headerTitle(page)).toHaveText("设置面板演示");
 
   await page.reload();
   await expect(main(page).getByText("已处理：目录不存在")).toBeVisible();
   await page.getByTitle("当前对话设置").click();
+  await expect(title).toHaveValue("设置面板演示");
   await expect(model).toHaveValue("test/sub-model");
-  await expect(workspace).toHaveValue(picked);
-  await expect(tool("bash")).toBeChecked();
+  await expect(checkbox(page, "bash")).toBeChecked();
   await expectNoOverflow(page);
-  await page.setViewportSize({ width: 1280, height: 1000 });
   await shot(page, "03-settings");
+});
+
+test("左下角“应用目录”只发送 open_app_dir", async ({ page }) => {
+  const sent: string[] = [];
+  // 拦下请求：绝不让测试在真实桌面弹出资源管理器
+  await page.routeWebSocket(/.*/, (ws) => {
+    const server = ws.connectToServer();
+    ws.onMessage((data) => {
+      const { type } = JSON.parse(String(data));
+      sent.push(type);
+      if (type !== "open_app_dir") server.send(data);
+    });
+  });
+  await openDraft(page);
+  const button = page.getByRole("button", { name: "应用目录" });
+  await expect(button).toHaveAttribute("title", "在资源管理器中打开应用数据目录");
+  await button.click();
+  await expect.poll(() => sent.filter((type) => type === "open_app_dir")).toHaveLength(1);
+});
+
+test("首字到达前显示等待提示，首个块原位替换", async ({ page }) => {
+  await newChat(page, "[wait:first] 排队中的请求");
+  const hint = main(page).locator("[data-waiting]");
+  await expect(hint).toHaveText("等待响应…");
+  const before = (await hint.boundingBox())!;
+  await shot(page, "15-waiting");
+  // 刷新后仍在运行且无内容：提示仍在
+  await page.reload();
+  await expect(hint).toHaveCount(1);
+  await release("first");
+  await expect(main(page).getByText("已处理：[wait:first] 排队中的请求")).toBeVisible();
+  await expect(hint).toHaveCount(0);
+  // 等定稿节点替换掉流式节点后再量位置
+  await expect(stopButton(page)).toBeHidden();
+  const reply = (await main(page).getByText("已处理：").boundingBox())!;
+  expect(Math.abs(reply.y - before.y)).toBeLessThan(6);
+
+  // 停止时提示随中断块消失
+  await send(page, "[wait:never] 停掉它");
+  await expect(hint).toHaveCount(1);
+  await stopButton(page).click();
+  await expect(main(page).getByText("已停止")).toBeVisible();
+  await expect(hint).toHaveCount(0);
+  await release("never");
+});
+
+test("停留在设置页时到达的公式，返回消息页后完成排版", async ({ page }) => {
+  await newChat(page, "[wait:offscreen] [math] 公式");
+  await expect(main(page).locator("[data-waiting]")).toBeVisible();
+  await page.getByTitle("当前对话设置").click();
+  await release("offscreen");
+  await expect(stopButton(page)).toBeHidden();
+  await page.waitForTimeout(300);
+  await page.getByTitle("当前对话内容").click();
+  await expect.poll(() => main(page).locator("mjx-container").count()).toBeGreaterThan(15);
+  await expect(main(page).locator("mjx-merror")).toHaveCount(0);
+});
+
+test("含多张迟到图片的长会话：切换进入后仍贴底", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 700 });
+  await openDraft(page);
+  const png = await page.screenshot({ scale: "css" });
+  const attach = () =>
+    page.locator('input[type="file"]').setInputFiles(
+      [1, 2, 3].map((n) => ({ name: `shot${n}.png`, mimeType: "image/png", buffer: png }))
+    );
+  await attach();
+  await send(page, "三张图");
+  await expect(main(page).getByText("已处理：三张图")).toBeVisible();
+  await attach();
+  await send(page, "再来三张");
+  await expect(main(page).getByText("已处理：再来三张")).toBeVisible();
+  await expect(stopButton(page)).toBeHidden();
+  const long = sessionId(page);
+  const short = await newChat(page, "图片测试的短会话");
+  await expect(main(page).getByText("已处理：图片测试的短会话")).toBeVisible();
+
+  // 图片逐张迟到，内容分多次撑高
+  let delay = 0;
+  await page.route("**/sessions/**/assets/**", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 200 + 150 * (delay++ % 6)));
+    await route.continue();
+  });
+  const gap = () => view(page).evaluate((e) => e.scrollHeight - e.scrollTop - e.clientHeight);
+  const loaded = () =>
+    main(page).locator("img").evaluateAll((images) => images.filter((i) => (i as HTMLImageElement).naturalWidth > 0).length);
+  const open = (id: string) => page.evaluate((hash) => (location.hash = hash), `#session/${encodeURIComponent(id)}`);
+  const check = async () => {
+    await expect.poll(loaded).toBe(6);
+    await expect.poll(gap).toBeLessThan(2);
+  };
+  await open(long);
+  await check();
+  await open(short);
+  await open(long);
+  await check();
+  // 冷加载
+  await page.reload();
+  await check();
+});
+
+test("消息流全貌：System Prompt、Markdown 气泡、失败工具与后台通知", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 1100 });
+  // 不依赖其他用例放行过子会话闸门
+  await release("child");
+  await openDraft(page);
+  await field(page, "title").fill("消息流总览");
+  await send(page, "**验收清单** [dollar]\n\n- 检查 `pwsh` 退出码\n- 检查折叠条配色\n\n> 失败时默认收起");
+  await expect(main(page).getByText("命令失败了。")).toBeVisible();
+  await expect(stopButton(page)).toBeHidden();
+  await send(page, "[bg] 后台调研缓存命中率");
+  await expect(main(page).getByText("已收到后台子会话的结论")).toBeVisible();
+  await expect(main(page).getByRole("button", { name: "查看子会话" })).toHaveCount(2);
+  await send(page, "[wait:overview] 继续汇总");
+  await expect(main(page).locator("[data-waiting]")).toBeVisible();
+  await expectNoOverflow(page);
+  await view(page).evaluate((e) => (e.scrollTop = 0));
+  await shot(page, "16-flow-top");
+  await view(page).evaluate((e) => (e.scrollTop = e.scrollHeight));
+  await shot(page, "17-flow-bottom");
+  await page.locator("[data-system-prompt] summary").click();
+  await view(page).evaluate((e) => (e.scrollTop = 0));
+  await shot(page, "18-system-prompt-open");
+  await release("overview");
+  await expect(stopButton(page)).toBeHidden();
 });
 
 test("窄屏布局不溢出", async ({ page }) => {
@@ -393,6 +627,10 @@ test("窄屏布局不溢出", async ({ page }) => {
   await expect(main(page).locator("mjx-container")).toHaveCount(3);
   await expectNoOverflow(page);
   await shot(page, "07-narrow");
+  await page.goto(`${harness.url}/#draft`);
+  await expect(page.getByLabel("model", { exact: true })).toBeVisible();
+  await expectNoOverflow(page);
+  await shot(page, "19-narrow-draft");
 });
 
 test("新建对话：工具勾选、取消与终端互斥随首条消息提交", async ({ page }) => {

@@ -1,5 +1,5 @@
 import "./index.css";
-import { Settings } from "lucide";
+import { FolderOpen } from "lucide";
 import { el } from "./dom";
 import { icon } from "./ui";
 import { createShell } from "./shell";
@@ -14,7 +14,8 @@ import { createQueueTray, type QueueEntry } from "./queue-tray";
 import { createToaster } from "./toast";
 import { createAutoScroll } from "./auto-scroll";
 import { createSocket } from "./ws";
-import type { ClientMessage, ServerMessage, StoredAsset, UploadFile } from "./protocol";
+import { typesetDeferredMath } from "./markdown";
+import type { ClientMessage, ServerMessage, SessionMeta, StoredAsset, UploadFile } from "./protocol";
 
 document.body.className = "bg-background text-foreground";
 
@@ -65,41 +66,36 @@ const sessionMessages = createSessionMessages({
 const autoScroll = createAutoScroll(shell.mainContent, sessionMessages.root);
 
 const sessionSettings = createSessionSettings({
-  onSaveConfig: (config) => {
+  onSaveConfig: (config, title) => {
     const { activeId } = store.getState();
-    if (activeId && sendOnline({ type: "update_config", session_id: activeId, config })) {
+    if (activeId && sendOnline({ type: "update_config", session_id: activeId, config, title })) {
       store.dispatch({ type: "save_config", sessionId: activeId });
     }
   },
   onDraftChange: (config) => {
     if (store.getState().activeId === null) store.dispatch({ type: "new_config", config });
   },
-  onPickDir: () => {
-    if (sendOnline({ type: "pick_dir" })) {
-      store.dispatch({ type: "pick", sessionId: store.getState().activeId });
-    }
-  },
-  onOpenAgents: () => void sendOnline({ type: "open_agents" }),
+  onDraftTitleChange: (title) => store.dispatch({ type: "new_title", title }),
   onClearWorkspaceError: () => store.dispatch({ type: "clear_workspace_error" }),
 });
 
-// 应用设置：由后端用系统默认程序打开 config.yaml
-const appSettingsButton = el(
+// 应用目录：由后端在资源管理器中打开 Harness 数据根目录
+const appDirButton = el(
   "button",
   "flex h-9 items-center px-2.5 gap-2 rounded-lg text-sm text-muted-foreground cursor-pointer hover:text-foreground hover:bg-foreground/5 transition-colors",
-  icon(Settings),
-  "应用设置"
+  icon(FolderOpen),
+  "应用目录"
 );
-appSettingsButton.type = "button";
-appSettingsButton.title = "打开 config.yaml";
-appSettingsButton.addEventListener("click", () => void sendOnline({ type: "open_settings" }));
+appDirButton.type = "button";
+appDirButton.title = "在资源管理器中打开应用数据目录";
+appDirButton.addEventListener("click", () => void sendOnline({ type: "open_app_dir" }));
 
 const notice = el("div", "w-full max-w-180 pb-2 text-xs text-red-700 empty:hidden");
 
 // 组装页面
 shell.sidebarActions.append(sessions.newSessionButton);
 shell.sidebarContent.append(sessions.sessionList);
-shell.sidebarFooter.append(appSettingsButton);
+shell.sidebarFooter.append(appDirButton);
 shell.mainHeader.append(
   sessions.sessionTitle,
   sessions.sessionMessagesButton,
@@ -121,6 +117,8 @@ function showView(view: SessionView): void {
     currentView === "messages" ? sessionMessages.root : sessionSettings.root
   );
   sessions.setActiveView(currentView);
+  // 消息区未挂载期间到达的内容，挂载后补排公式
+  if (currentView === "messages") typesetDeferredMath();
   if (returning) autoScroll.pin();
 }
 
@@ -148,12 +146,21 @@ function render(state: State): void {
     sessionMessages.reset();
   }
   if (state.activeId === null) {
-    if (switched || prev.newConfig !== state.newConfig || prev.agents !== state.agents) {
-      sessionSettings.setupNew(state.newConfig ?? initialConfig(state.agents));
+    if (
+      switched ||
+      prev.newConfig !== state.newConfig ||
+      prev.newTitle !== state.newTitle ||
+      prev.agents !== state.agents
+    ) {
+      sessionSettings.setupNew(state.newConfig ?? initialConfig(state.agents), state.newTitle);
     }
   } else if (session && (switched || before?.meta !== session.meta)) {
-    sessionSettings.setupSaved(session.meta);
-    sessionMessages.setSystemPrompt(session.meta.system_prompt);
+    if (!switched && before && onlyTitleChanged(before.meta, session.meta)) {
+      sessionSettings.setTitle(session.meta.title);
+    } else {
+      sessionSettings.setupSaved(session.meta);
+      sessionMessages.setSystemPrompt(session.meta.system_prompt);
+    }
   }
   if (switched) {
     showView("messages");
@@ -170,9 +177,14 @@ function render(state: State): void {
   sessionMessages.setRunning(running);
   sessionSettings.setLocked(running || (state.activeId !== null && !session));
   const error = state.workspaceError;
-  sessionSettings.setWorkspaceError(error && error.sessionId === state.activeId ? error.message : "");  composer.render(state.drafts[draftKey(state.activeId)] ?? EMPTY_DRAFT, running);
+  sessionSettings.setWorkspaceError(error && error.sessionId === state.activeId ? error.message : "");
+  composer.render(state.drafts[draftKey(state.activeId)] ?? EMPTY_DRAFT, running);
   queueTray.render(queueEntries(state));
   notice.textContent = state.connected ? "" : "连接已断开，正在重连…";
+}
+
+function onlyTitleChanged(a: SessionMeta, b: SessionMeta): boolean {
+  return JSON.stringify({ ...a, title: "" }) === JSON.stringify({ ...b, title: "" });
 }
 
 function queueEntries(state: State): QueueEntry[] {
@@ -227,7 +239,7 @@ function sendOnline(message: ClientMessage): boolean {
 }
 
 function handleSend(): void {
-  const { activeId, connected, drafts, pending } = store.getState();
+  const { activeId, connected, drafts, pending, newTitle } = store.getState();
   const draft = drafts[draftKey(activeId)] ?? EMPTY_DRAFT;
   const content = draft.text.trim();
   if (!content && !draft.files.length) return;
@@ -238,6 +250,7 @@ function handleSend(): void {
 
   const client_id = crypto.randomUUID();
   const config = activeId === null ? sessionSettings.readConfig() : undefined;
+  const title = activeId === null ? newTitle.trim() : "";
   store.dispatch({ type: "submit", clientId: client_id });
   autoScroll.pin();
   socket.send({
@@ -246,6 +259,7 @@ function handleSend(): void {
     content,
     client_id,
     ...(config && { config }),
+    ...(title && { title }),
     ...(draft.files.length && { files: draft.files }),
   });
 }
@@ -311,9 +325,6 @@ function handleMessage(message: ServerMessage): void {
     }
     case "session_copied":
       if (copied) navigate(copied);
-      break;
-    case "dir_picked":
-      if (before.picking && before.picking === before.activeId) sessionSettings.setWorkspaceDir(message.path);
       break;
     case "session_deleted":
       if (readHash() === message.session_id) history.replaceState(null, "", "#draft");
