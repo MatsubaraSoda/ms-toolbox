@@ -58,9 +58,24 @@ function getStatusLabel(status: ToolStatus, verb: string): string {
   }
 }
 
+/** 与后端 tools/ 的真实参数名一致，按优先级排列 */
+const TARGET_KEYS: Record<BuiltinToolName, string[]> = {
+  read: ["path"],
+  write: ["path"],
+  edit: ["path"],
+  pwsh: ["command"],
+  bash: ["command"],
+  web_search: ["query"],
+  web_fetch: ["url"],
+  subagent: ["title", "prompt", "session_id"],
+};
+
 /** 提取折叠行右侧的简短目标摘要（路径、命令、查询词等） */
-function getToolTarget(block: ToolBlock): string {
-  const keys = ["path", "command", "query", "url", "task"];
+export function getToolTarget(block: ToolBlock): string {
+  const keys =
+    block.name in TARGET_KEYS
+      ? TARGET_KEYS[block.name as BuiltinToolName]
+      : ["path", "command", "query", "url"];
   for (const key of keys) {
     const value = block.args[key];
     if (typeof value === "string" && value.length > 0) {

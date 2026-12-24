@@ -1,9 +1,9 @@
-import { Undo2 } from "lucide";
 import { el } from "../dom";
-import { copyButton, iconButton } from "../ui";
+import { copyButton } from "../ui";
+import { createRewindControl } from "./rewind-control";
 import type { UserMessage } from "./types";
 
-export function renderUserBubble(message: UserMessage): HTMLDivElement {
+export function renderUserBubble(message: UserMessage, onRewind: () => void): HTMLDivElement {
   const row = el("div", "group flex flex-col items-end gap-1");
 
   // 图片附件（如果有）
@@ -25,13 +25,10 @@ export function renderUserBubble(message: UserMessage): HTMLDivElement {
   }
 
   // 悬停操作栏：回溯 + 复制
-  const rewindButton = iconButton(Undo2, "回溯到此处（尚未接入）");
-  rewindButton.disabled = true;
-
   const actions = el(
     "div",
-    "flex gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity",
-    rewindButton,
+    "flex gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 has-[[data-rewind][hidden]]:opacity-100 transition-opacity",
+    createRewindControl(onRewind),
     copyButton(message.content)
   );
   row.append(actions);

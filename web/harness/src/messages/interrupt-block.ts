@@ -43,11 +43,16 @@ export function renderInterruptBlock(
 
   const actionButton = el(
     "button",
-    "shrink-0 rounded-lg border border-foreground/10 bg-background px-3 py-1.5 text-xs text-foreground cursor-pointer hover:bg-sidebar transition-colors",
+    "shrink-0 rounded-lg border border-foreground/10 bg-background px-3 py-1.5 text-xs text-foreground cursor-pointer hover:bg-sidebar transition-colors disabled:cursor-wait disabled:opacity-50",
     meta.actionLabel
   );
   actionButton.type = "button";
-  actionButton.addEventListener("click", onResume);
+  actionButton.addEventListener("click", () => {
+    // 防连点；请求被拒时稍后恢复可点
+    actionButton.disabled = true;
+    window.setTimeout(() => (actionButton.disabled = false), 2000);
+    onResume();
+  });
 
   return el(
     "div",

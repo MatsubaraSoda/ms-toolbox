@@ -59,4 +59,15 @@ export interface AssistantMessage {
   complete: boolean;
 }
 
-export type Message = UserMessage | AssistantMessage;
+export type NotificationStatus = "completed" | "max_steps" | "stopped" | "error";
+
+/** 后台子会话完工通知（存档中是带 kind 的 user 条目） */
+export interface NotificationMessage {
+  role: "notification";
+  childSessionId: string;
+  status: NotificationStatus;
+  /** 剥离外壳后的结论正文 */
+  content: string;
+}
+
+export type Message = UserMessage | AssistantMessage | NotificationMessage;

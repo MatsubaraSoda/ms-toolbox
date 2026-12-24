@@ -48,9 +48,18 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 - 流式正文只做 Markdown 渲染，定稿后经 `typesetMath()` 排版；移除节点前调用 `clearMath()`。
 - 排版回归样例在 `e2e/fixtures/*.md`。
 
+## 对话运行链路
+
+- **草稿**（`drafts.ts` + store）：按 `#draft` / `sessionId` 在内存中隔离文本与图片；服务端快照、增量从不改写。输入框永不 `disabled`，运行中发送即入队，并可 `stop_chat`。
+- **附件**：选择或粘贴图片，以 `files: [{name, data_url}]` 提交。
+- **待确认发送**：`pending` 保留至 `client_id` 出现在队列或 `messages`。`error{request_type:"submit_chat"}` 退回草稿；断线后以重连快照对账，未见到则退回。`#draft` 在新建回执（`session_loaded`）后才清空。
+- **排队托盘**（`queue-tray.ts`）：`withdraw_queued{session_id,item_id}`，撤回内容与附件追加回草稿。
+- **继续 / 回溯**：`continue_chat{session_id}`；`rewind_session{session_id,ui_index}`（`ui_index` 为 user 条目下标，两段式确认，运行中禁用），回执 `content` 追加回草稿。停止、回溯等操作在断线时直接拒绝，不进待发队列。
+- **后台通知**：`kind:"subagent_notification"` 由 adapter 剥离外壳，渲染为 `notification-card.ts`，可跳转子会话。
+- **错误**：`error` / `workspace_error` 以 `toast.ts` 提示。
+
 ## 尚未接线
 
-已接：列表、加载、流式展示、发送/新建、继续/重试、设置回显与保存。
-未接：停止、回溯、附件、排队条、通知卡片；会话复制/改名/删除、选目录、打开配置、agents 刷新、运行指示。
+会话复制/改名/删除、选目录、打开配置、agents 刷新、运行指示灯。
 
 协议细节见 [`webui.py` 协议文档](../../../python/docs/harness/webui.md)与[双轨消息契约](../../../python/docs/harness/session.md)。

@@ -1,5 +1,5 @@
 /** 纯函数：存档消息 + 流式草稿 → 视图 Message[]（与 ui_messages 下标一一对应） */
-import type { Block, Message } from "./messages/types";
+import type { Block, Message, NotificationStatus } from "./messages/types";
 import type { Draft, StoredBlock, StoredMessage } from "./protocol";
 
 const STOPPED_RESULT = "用户手动停止了工具执行";
@@ -26,6 +26,14 @@ function draftBlocks({ thought, text }: Draft): Block[] {
   return blocks;
 }
 
+/** 剥离 <subagent_notification> 外壳与系统提示行 */
+export function stripNotification(content: string): string {
+  return content
+    .replace(/^\s*<subagent_notification\b[^>]*>\s*/, "")
+    .replace(/\s*<\/subagent_notification>\s*$/, "")
+    .replace(/^\[系统自动投递[^\]\n]*\]\s*/, "");
+}
+
 export function toViewMessages(
   sessionId: string,
   stored: StoredMessage[],
@@ -33,6 +41,14 @@ export function toViewMessages(
   running: boolean
 ): Message[] {
   return stored.map((message, index): Message => {
+    if (message.role === "user" && message.kind === "subagent_notification") {
+      return {
+        role: "notification",
+        childSessionId: message.child_session_id ?? "",
+        status: (message.status ?? "completed") as NotificationStatus,
+        content: stripNotification(message.content),
+      };
+    }
     if (message.role === "user") {
       const assets = message.assets?.map((asset) => ({
         name: asset.orig_name,

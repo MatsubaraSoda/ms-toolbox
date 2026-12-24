@@ -2,6 +2,8 @@ import { el } from "../dom";
 import { clearMath } from "../markdown";
 import { copyButton } from "../ui";
 import { renderInterruptBlock } from "./interrupt-block";
+import { renderNotificationCard } from "./notification-card";
+import { REWIND_TITLE } from "./rewind-control";
 import {
   renderTextBlock,
   updateStreamingTextBlock,
@@ -13,6 +15,12 @@ import {
 import { renderToolBlock } from "./tool-block";
 import type { AssistantMessage, Block, Message } from "./types";
 import { renderUserBubble } from "./user-bubble";
+
+export interface MessageCallbacks {
+  onResume: () => void;
+  onRewind: (index: number) => void;
+  onOpenSession: (id: string) => void;
+}
 
 function renderBlock(block: Block, onResume: () => void): HTMLElement {
   switch (block.type) {
@@ -40,9 +48,22 @@ function createReplyCopyButton(message: AssistantMessage): HTMLButtonElement | n
   return button;
 }
 
-export function createSessionMessages(onResume: () => void) {
+export function createSessionMessages({ onResume, onRewind, onOpenSession }: MessageCallbacks) {
   const root = el("section", "w-full max-w-180 min-w-0 h-fit py-6 px-4 flex flex-col gap-5");
   let previous: Message[] = [];
+  let running = false;
+
+  /** 运行中禁用回溯并收起未决的确认 */
+  function setRunning(value: boolean): void {
+    running = value;
+    for (const button of root.querySelectorAll<HTMLButtonElement>("[data-rewind]")) {
+      button.disabled = value;
+      button.title = value ? "运行中无法回溯，请先停止" : REWIND_TITLE;
+      if (value) button.hidden = false;
+    }
+    if (!value) return;
+    for (const panel of root.querySelectorAll<HTMLElement>("[data-rewind-confirm]")) panel.hidden = true;
+  }
 
   function reset(): void {
     clearMath(root);
@@ -68,11 +89,17 @@ export function createSessionMessages(onResume: () => void) {
       if (old === message) return;
 
       let row = root.children[i] as HTMLElement | undefined;
-      if (!row || message.role === "user" || old?.role !== "assistant") {
+      if (!row || message.role !== "assistant" || old?.role !== "assistant") {
         const next =
           message.role === "user"
-            ? renderUserBubble(message)
-            : el("div", "flex flex-col gap-4 pb-4");
+            ? renderUserBubble(message, () => onRewind(i))
+            : message.role === "notification"
+              ? renderNotificationCard(
+                  message,
+                  () => onOpenSession(message.childSessionId),
+                  () => onRewind(i)
+                )
+              : el("div", "flex flex-col gap-4 pb-4");
         if (row) {
           clearMath(row);
           row.replaceWith(next);
@@ -153,7 +180,8 @@ export function createSessionMessages(onResume: () => void) {
 
     trim(root, messages.length);
     previous = messages;
+    setRunning(running);
   }
 
-  return { root, render, reset };
+  return { root, render, reset, setRunning };
 }

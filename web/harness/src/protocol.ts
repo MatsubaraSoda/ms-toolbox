@@ -74,7 +74,8 @@ export interface QueueItem {
 
 export interface UploadFile {
   name: string;
-  data: string;
+  /** `data:<mime>;base64,...`，后端字段名为 data_url */
+  data_url: string;
 }
 
 // ---- C → S ----
@@ -97,7 +98,7 @@ export type ClientMessage =
       files?: UploadFile[];
     }
   | { type: "withdraw_queued"; session_id: string; item_id: string }
-  | { type: "rewind_session"; session_id: string; ui_index: number };
+  | { type: "rewind_session"; session_id: string; ui_index: number /* user 条目在 ui_messages 中的下标 */ };
 
 // ---- S → C ----
 

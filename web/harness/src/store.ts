@@ -1,5 +1,14 @@
 /** 纯 reducer + 订阅：唯一的前端状态源。不碰 DOM 与 WebSocket */
 import { toViewMessages } from "./adapter";
+import {
+  draftKey,
+  EMPTY_DRAFT,
+  mergeDraft,
+  NEW_DRAFT_KEY,
+  subtractSent,
+  type ComposerDraft,
+  type PendingSubmit,
+} from "./drafts";
 import type { Message } from "./messages/types";
 import type {
   AgentPreset,
@@ -30,13 +39,19 @@ export interface State {
   sessions: SessionSummary[];
   running: string[];
   loaded: Record<string, SessionState>;
-  error: string | null;
+  /** 按会话键（#draft 或 sessionId）隔离的未发送内容；服务端快照与增量从不写它 */
+  drafts: Record<string, ComposerDraft>;
+  pending: PendingSubmit[];
 }
 
 export type Action =
   | ServerMessage
   | { type: "select"; id: string | null }
-  | { type: "connection"; connected: boolean };
+  | { type: "connection"; connected: boolean }
+  | { type: "draft_text"; key: string; text: string }
+  | { type: "draft_add"; key: string; text?: string; files?: ComposerDraft["files"] }
+  | { type: "draft_remove_file"; key: string; index: number }
+  | { type: "submit"; clientId: string };
 
 export const initialState: State = {
   connected: false,
@@ -46,7 +61,8 @@ export const initialState: State = {
   sessions: [],
   running: [],
   loaded: {},
-  error: null,
+  drafts: {},
+  pending: [],
 };
 
 /** 结构共享：内容未变的子树沿用旧引用（视图层靠引用判断是否重建 DOM） */
@@ -85,12 +101,108 @@ function patchSession(state: State, id: string, patch: Partial<SessionState>): S
   return state.loaded[id] ? withSession(state, id, patch) : state;
 }
 
+function setDraft(state: State, key: string, draft: ComposerDraft): State {
+  return { ...state, drafts: { ...state.drafts, [key]: draft } };
+}
+
+function addToDraft(state: State, key: string, incoming: Partial<ComposerDraft>): State {
+  return setDraft(state, key, mergeDraft(state.drafts[key] ?? EMPTY_DRAFT, incoming));
+}
+
+/** 移除已在服务端出现（队列或消息）的待确认项 */
+function confirm(state: State, ids: (string | undefined)[]): State {
+  const pending = state.pending.filter((p) => !ids.includes(p.clientId));
+  return pending.length === state.pending.length ? state : { ...state, pending };
+}
+
+const clientIds = (messages: StoredMessage[]) =>
+  messages.map((m) => (m.role === "user" ? m.client_id : undefined));
+
+/** session_loaded 是否为本端新建会话的回执 */
+export function isCreationReceipt(state: State, action: ServerMessage): boolean {
+  return (
+    action.type === "session_loaded" &&
+    action.messages.length === 0 &&
+    !state.sessions.some((s) => s.id === action.session_id) &&
+    state.pending.some((p) => p.sessionId === null)
+  );
+}
+
+function adoptNewSession(state: State, id: string): State {
+  const sent = state.pending.find((p) => p.sessionId === null)!;
+  const { [NEW_DRAFT_KEY]: draft = EMPTY_DRAFT, ...drafts } = state.drafts;
+  return {
+    ...state,
+    drafts: { ...drafts, [id]: subtractSent(draft, sent) },
+    pending: state.pending.map((p) => (p === sent ? { ...p, sessionId: id } : p)),
+  };
+}
+
+/** submit_chat 被拒：后端按序处理，对应最早的待确认项（附件错误优先匹配带附件者） */
+function rejectSubmit(state: State, message: string): State {
+  const failed =
+    (message.includes("附件") && state.pending.find((p) => p.files.length)) || state.pending[0];
+  if (!failed) return state;
+  const next = { ...state, pending: state.pending.filter((p) => p !== failed) };
+  // 新建会话尚未回执时 #draft 从未清空
+  if (failed.sessionId === null) return next;
+  return addToDraft(next, failed.sessionId, { text: failed.content, files: failed.files });
+}
+
+function reduceReceipt(state: State, action: Extract<ServerMessage, { type: "session_loaded" }>): State {
+  const id = action.session_id;
+  const base = isCreationReceipt(state, action) ? adoptNewSession(state, id) : state;
+  let next = confirm(base, [...clientIds(action.messages), ...action.queue.map((q) => q.id)]);
+  for (const lost of next.pending.filter((p) => p.orphaned && p.sessionId === id)) {
+    next = addToDraft(next, id, { text: lost.content, files: lost.files });
+    next = confirm(next, [lost.clientId]);
+  }
+  return next;
+}
+
 export function reduce(state: State, action: Action): State {
   switch (action.type) {
     case "select":
-      return { ...state, activeId: action.id, error: null };
+      return { ...state, activeId: action.id };
     case "connection":
-      return { ...state, connected: action.connected };
+      if (action.connected) return { ...state, connected: true };
+      return {
+        ...state,
+        connected: false,
+        // 新建请求无从对账：丢弃记录（#draft 内容仍在）；已有会话等重连后的快照对账
+        pending: state.pending
+          .filter((p) => p.sessionId !== null)
+          .map((p) => ({ ...p, orphaned: true })),
+      };
+    case "draft_text":
+      return setDraft(state, action.key, {
+        ...(state.drafts[action.key] ?? EMPTY_DRAFT),
+        text: action.text,
+      });
+    case "draft_add":
+      return addToDraft(state, action.key, { text: action.text, files: action.files });
+    case "draft_remove_file": {
+      const draft = state.drafts[action.key] ?? EMPTY_DRAFT;
+      const files = draft.files.filter((_, i) => i !== action.index);
+      return setDraft(state, action.key, { ...draft, files });
+    }
+    case "submit": {
+      const key = draftKey(state.activeId);
+      const draft = state.drafts[key] ?? EMPTY_DRAFT;
+      const pending = [
+        ...state.pending,
+        {
+          clientId: action.clientId,
+          sessionId: state.activeId,
+          content: draft.text.trim(),
+          files: draft.files,
+        },
+      ];
+      // #draft 要等 session_loaded 回执才清空
+      return state.activeId === null
+        ? { ...state, pending }
+        : setDraft({ ...state, pending }, key, EMPTY_DRAFT);
+    }
     case "init_state": {
       // 服务端可能已重启：序号归零、草稿作废；保留消息引用以免重载时丢失展开态
       const loaded = Object.fromEntries(
@@ -105,9 +217,10 @@ export function reduce(state: State, action: Action): State {
         running: share(state.running, action.running_sessions),
       };
     }
-    case "session_loaded":
+    case "session_loaded": {
+      const base = reduceReceipt(state, action);
       return withSession(
-        { ...state, sessions: share(state.sessions, action.sessions) },
+        { ...base, sessions: share(base.sessions, action.sessions) },
         action.session_id,
         {
           meta: share(state.loaded[action.session_id]?.meta, action.meta),
@@ -117,10 +230,11 @@ export function reduce(state: State, action: Action): State {
           queue: action.queue,
         }
       );
+    }
     case "messages":
       // 新快照已包含此前的草稿；seq 保留，用于丢弃迟到增量
       return patchSession(
-        { ...state, sessions: share(state.sessions, action.sessions) },
+        { ...confirm(state, clientIds(action.data)), sessions: share(state.sessions, action.sessions) },
         action.session_id,
         { stored: action.data, draft: null }
       );
@@ -146,7 +260,11 @@ export function reduce(state: State, action: Action): State {
       return next;
     }
     case "queue_state":
-      return patchSession(state, action.session_id, { queue: action.queue });
+      return patchSession(
+        confirm(state, action.queue.map((q) => q.id)),
+        action.session_id,
+        { queue: action.queue }
+      );
     case "config_updated":
       return patchSession(state, action.session_id, {
         meta: share(state.loaded[action.session_id]?.meta, action.meta),
@@ -156,9 +274,12 @@ export function reduce(state: State, action: Action): State {
       return { ...state, sessions: share(state.sessions, action.sessions) };
     case "session_deleted": {
       const { [action.session_id]: _removed, ...loaded } = state.loaded;
+      const { [action.session_id]: _draft, ...drafts } = state.drafts;
       return {
         ...state,
         loaded,
+        drafts,
+        pending: state.pending.filter((p) => p.sessionId !== action.session_id),
         sessions: share(state.sessions, action.sessions),
         activeId: state.activeId === action.session_id ? null : state.activeId,
       };
@@ -166,9 +287,17 @@ export function reduce(state: State, action: Action): State {
     case "agents_updated":
       return { ...state, agents: share(state.agents, action.agents) };
     case "error":
+      return action.request_type === "submit_chat" ? rejectSubmit(state, action.message) : state;
     case "workspace_error":
-      return { ...state, error: action.message };
-    case "queue_withdrawn":
+      // 新建被拒：#draft 内容原样保留
+      return { ...state, pending: state.pending.filter((p) => p.sessionId !== null) };
+    case "queue_withdrawn": {
+      const { ok, item, session_id, item_id } = action;
+      if (!ok || !item) return state;
+      const queue = state.loaded[session_id]?.queue.filter((q) => q.id !== item_id);
+      const next = addToDraft(confirm(state, [item_id]), session_id, { text: item.content });
+      return queue ? patchSession(next, session_id, { queue }) : next;
+    }
     case "dir_picked":
       // 一次性回执，由 main.ts 直接处理
       return state;

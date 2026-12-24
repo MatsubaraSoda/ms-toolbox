@@ -7,9 +7,12 @@ import { createSessions, type SessionView } from "./sessions";
 import { createComposer } from "./composer";
 import { createSessionMessages } from "./messages/message-list";
 import { createSessionSettings } from "./session-settings";
-import { createStore, type State } from "./store";
+import { createStore, isCreationReceipt, type State } from "./store";
+import { draftKey, EMPTY_DRAFT } from "./drafts";
+import { createQueueTray, type QueueEntry } from "./queue-tray";
+import { createToaster } from "./toast";
 import { createSocket } from "./ws";
-import type { ServerMessage } from "./protocol";
+import type { ClientMessage, ServerMessage, StoredAsset, UploadFile } from "./protocol";
 
 document.body.className = "bg-background text-foreground";
 
@@ -17,9 +20,6 @@ const store = createStore();
 const shell = createShell();
 
 let currentView: SessionView = "settings";
-/** 已发出新建会话请求，等待 session_loaded 回执后跳转 */
-let creating = false;
-
 const sessions = createSessions({
   onNewSession: () => navigate(null),
   onSelectSession: (id) => navigate(id),
@@ -27,11 +27,29 @@ const sessions = createSessions({
   onShowSettings: () => showView("settings"),
 });
 
-const composer = createComposer({ onSend: handleSend });
+const toast = createToaster();
+const activeKey = () => draftKey(store.getState().activeId);
 
-const sessionMessages = createSessionMessages(() => {
-  const { activeId } = store.getState();
-  if (activeId) socket.send({ type: "continue_chat", session_id: activeId });
+const composer = createComposer({
+  onInput: (text) => store.dispatch({ type: "draft_text", key: activeKey(), text }),
+  onAttach: () => {
+    const key = activeKey();
+    return (files) => store.dispatch({ type: "draft_add", key, files });
+  },
+  onRemoveFile: (index) => store.dispatch({ type: "draft_remove_file", key: activeKey(), index }),
+  onSend: handleSend,
+  onStop: () => actOnActive((session_id) => ({ type: "stop_chat", session_id })),
+});
+
+const queueTray = createQueueTray((item_id) =>
+  actOnActive((session_id) => ({ type: "withdraw_queued", session_id, item_id }))
+);
+
+const sessionMessages = createSessionMessages({
+  onResume: () => actOnActive((session_id) => ({ type: "continue_chat", session_id })),
+  onRewind: (ui_index) =>
+    actOnActive((session_id) => ({ type: "rewind_session", session_id, ui_index })),
+  onOpenSession: (id) => navigate(id),
 });
 
 const sessionSettings = createSessionSettings({
@@ -50,7 +68,7 @@ const appSettingsButton = el(
 );
 appSettingsButton.type = "button";
 
-const notice = el("div", "w-full max-w-180 pb-2 text-xs text-red-700 wrap-anywhere");
+const notice = el("div", "w-full max-w-180 pb-2 text-xs text-red-700 empty:hidden");
 
 // 组装页面
 shell.sidebarActions.append(sessions.newSessionButton);
@@ -61,7 +79,7 @@ shell.mainHeader.append(
   sessions.sessionMessagesButton,
   sessions.sessionSettingsButton
 );
-shell.mainFooter.append(notice, composer.root);
+shell.mainFooter.append(notice, queueTray.root, composer.root);
 
 function showView(view: SessionView): void {
   // 新建对话草稿态只展示设置页
@@ -121,7 +139,21 @@ function render(state: State): void {
     }
   }
 
-  notice.textContent = state.connected ? (state.error ?? "") : "连接已断开，正在重连…";
+  const running = state.activeId !== null && state.running.includes(state.activeId);
+  sessionMessages.setRunning(running);
+  composer.render(state.drafts[draftKey(state.activeId)] ?? EMPTY_DRAFT, running);
+  queueTray.render(queueEntries(state));
+  notice.textContent = state.connected ? "" : "连接已断开，正在重连…";
+}
+
+function queueEntries(state: State): QueueEntry[] {
+  const queued = (state.activeId ? (state.loaded[state.activeId]?.queue ?? []) : [])
+    .filter((item) => item.kind === "user")
+    .map((item) => ({ id: item.id, content: item.content, attachments: item.assets?.length ?? 0 }));
+  const sending = state.pending
+    .filter((p) => p.sessionId === state.activeId)
+    .map((p) => ({ id: p.clientId, content: p.content, attachments: p.files.length, sending: true }));
+  return [...queued, ...sending];
 }
 
 // ---- 路由：#draft 与 #session/<id> ----
@@ -138,7 +170,6 @@ function loadActive(): void {
 
 function select(id: string | null): void {
   if (id === store.getState().activeId) return;
-  creating = false;
   store.dispatch({ type: "select", id });
   // 未连接时由随后的 init_state 触发加载
   if (store.getState().connected) loadActive();
@@ -153,29 +184,88 @@ function navigate(id: string | null): void {
 
 // ---- 动作与回执 ----
 
-function handleSend(content: string): void {
-  const { activeId } = store.getState();
-  creating = activeId === null;
+/** 断线时拒绝操作：避免停止/回溯等请求在重连后才迟到执行 */
+function actOnActive(build: (sessionId: string) => ClientMessage): void {
+  const { activeId, connected } = store.getState();
+  if (!connected) toast("连接已断开，请稍后重试");
+  else if (activeId) socket.send(build(activeId));
+}
+
+function handleSend(): void {
+  const { activeId, connected, drafts, pending } = store.getState();
+  const draft = drafts[draftKey(activeId)] ?? EMPTY_DRAFT;
+  const content = draft.text.trim();
+  if (!content && !draft.files.length) return;
+  if (!connected) return toast("连接已断开，内容已保留在输入框");
+  if (activeId === null && pending.some((p) => p.sessionId === null)) {
+    return toast("正在创建会话，请稍候");
+  }
+
+  const client_id = crypto.randomUUID();
+  const config = activeId === null ? sessionSettings.readConfig() : undefined;
+  store.dispatch({ type: "submit", clientId: client_id });
   socket.send({
     type: "submit_chat",
     session_id: activeId,
     content,
-    client_id: crypto.randomUUID(),
-    ...(creating && { config: sessionSettings.readConfig() }),
+    client_id,
+    ...(config && { config }),
+    ...(draft.files.length && { files: draft.files }),
   });
 }
 
+/** 撤回或回溯后，把原附件重新读回草稿 */
+async function restoreAssets(sessionId: string, assets: StoredAsset[] = []): Promise<void> {
+  if (!assets.length) return;
+  try {
+    const files = await Promise.all(
+      assets.map(async ({ saved_name, orig_name }): Promise<UploadFile> => {
+        const response = await fetch(
+          `/sessions/${encodeURIComponent(sessionId)}/assets/${encodeURIComponent(saved_name)}`
+        );
+        if (!response.ok) throw new Error(response.statusText);
+        const blob = await response.blob();
+        const data_url = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(reader.error);
+          reader.readAsDataURL(blob);
+        });
+        return { name: orig_name, data_url };
+      })
+    );
+    store.dispatch({ type: "draft_add", key: sessionId, files });
+  } catch {
+    toast("附件恢复失败，请重新添加");
+  }
+}
+
 function handleMessage(message: ServerMessage): void {
+  const before = store.getState();
+  const created = isCreationReceipt(before, message);
   store.dispatch(message);
 
   switch (message.type) {
     case "init_state":
       loadActive();
+      // 断线前发出的请求需要快照对账
+      for (const id of new Set(before.pending.filter((p) => p.orphaned).map((p) => p.sessionId))) {
+        if (id && id !== before.activeId) socket.send({ type: "load_session", session_id: id });
+      }
       break;
     case "session_loaded":
-      // 新建回执：会话尚无任何消息
-      if (creating && message.messages.length === 0) navigate(message.session_id);
+      if (created && before.activeId === null) navigate(message.session_id);
       break;
+    case "queue_withdrawn":
+      if (!message.ok) toast("消息已被处理，无法撤回");
+      else void restoreAssets(message.session_id, message.item?.assets);
+      break;
+    case "session_rewound": {
+      const removed = before.loaded[message.session_id]?.stored[message.messages.length];
+      store.dispatch({ type: "draft_add", key: message.session_id, text: message.content });
+      if (removed?.role === "user") void restoreAssets(message.session_id, removed.assets);
+      break;
+    }
     case "config_updated": {
       // 即使 meta 未变化也要退出编辑态
       const { activeId } = store.getState();
@@ -186,9 +276,10 @@ function handleMessage(message: ServerMessage): void {
       if (readHash() === message.session_id) history.replaceState(null, "", "#draft");
       break;
     case "workspace_error":
-      creating = false;
+      toast(message.message);
       break;
     case "error": {
+      toast(message.message);
       const { activeId, loaded } = store.getState();
       if (message.request_type === "load_session" && activeId && !loaded[activeId]) {
         navigate(null);
