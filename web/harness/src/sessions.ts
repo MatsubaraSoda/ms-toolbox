@@ -11,6 +11,7 @@ export type SessionView = "messages" | "settings";
 
 export interface SessionsCallbacks {
   onNewSession: () => void;
+  onSelectScene: (id: string) => void;
   onSelectSession: (id: string) => void;
   onShowMessages: () => void;
   onShowSettings: () => void;
@@ -28,7 +29,7 @@ export function createSessions(callbacks: SessionsCallbacks) {
   newSessionButton.addEventListener("click", () => callbacks.onNewSession());
 
   // 对话列表
-  const sessionList = el("ul", "flex flex-col gap-1");
+  const sessionList = el("div");
 
   // 当前对话标题
   const sessionTitle = el("span", "flex-1 min-w-0 text-sm truncate");
@@ -40,7 +41,7 @@ export function createSessions(callbacks: SessionsCallbacks) {
   const sessionSettingsButton = iconButton(Settings2, "当前对话设置");
   sessionSettingsButton.addEventListener("click", () => callbacks.onShowSettings());
 
-  function render(sessions: Session[], activeSessionId: string | null) {
+  function group(title: string, sessions: Session[], active: Session | undefined, select: (id: string) => void) {
     const items: HTMLLIElement[] = [];
 
     for (const session of sessions) {
@@ -48,7 +49,7 @@ export function createSessions(callbacks: SessionsCallbacks) {
         "li",
         "flex h-8 shrink-0 items-center rounded-lg text-muted-foreground hover:text-foreground hover:bg-foreground/5 data-active:text-foreground data-active:bg-foreground/10 transition-colors"
       );
-      sessionItem.toggleAttribute("data-active", session.id === activeSessionId);
+      sessionItem.toggleAttribute("data-active", session === active);
 
       const sessionButton = el(
         "button",
@@ -56,21 +57,27 @@ export function createSessions(callbacks: SessionsCallbacks) {
         el("span", "truncate", session.title)
       );
       sessionButton.type = "button";
-      sessionButton.addEventListener("click", () => callbacks.onSelectSession(session.id));
+      sessionButton.addEventListener("click", () => select(session.id));
 
       sessionItem.append(sessionButton);
       items.push(sessionItem);
     }
 
-    sessionList.replaceChildren(...items);
+    return el("section", "mb-6",
+      el("h2", "px-2.5 mb-2 text-xs font-medium text-muted-foreground", title),
+      el("ul", "flex flex-col gap-1", ...items)
+    );
+  }
 
-    const activeSession = sessions.find((session) => session.id === activeSessionId);
-    sessionTitle.textContent = activeSession?.title ?? "新建对话";
-
-    // 新建对话草稿态尚未产生消息，只展示设置页，因此隐藏顶栏视图切换按钮。
-    const isDraft = activeSessionId === null;
-    sessionMessagesButton.hidden = isDraft;
-    sessionSettingsButton.hidden = isDraft;
+  function render(sessions: Session[], scenes: Session[], active?: Session) {
+    sessionList.replaceChildren(
+      group("Playground", scenes, active, callbacks.onSelectScene),
+      group("对话", sessions, active, callbacks.onSelectSession)
+    );
+    sessionTitle.textContent = active?.title ?? "新建对话";
+    const showTabs = !!active && sessions.includes(active);
+    sessionMessagesButton.hidden = !showTabs;
+    sessionSettingsButton.hidden = !showTabs;
   }
 
   function setActiveView(view: SessionView) {

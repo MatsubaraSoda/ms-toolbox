@@ -5,6 +5,8 @@ import { icon } from "./ui";
 import { mockAgents, mockSessions, mockTools, type MockSession } from "./mock";
 import { createShell } from "./shell";
 import { createSessions, type SessionView } from "./sessions";
+import { createPlayground } from "./playground";
+import { scenes, type Scene } from "./playground-scenes";
 import { createComposer } from "./composer";
 import { createSessionMessages } from "./session-messages";
 import { createSessionSettings, type SessionConfig, type SessionMeta } from "./session-settings";
@@ -16,15 +18,23 @@ const sessionStore: MockSession[] = mockSessions.map((session) => ({
   ...session,
   meta: { ...session.meta, tools: [...session.meta.tools] },
 }));
-let activeSessionId: string | null = null;
+type Selection = { kind: "draft" } | { kind: "session"; item: MockSession } | { kind: "scene"; item: Scene };
+let selection: Selection = { kind: "draft" };
 let currentView: SessionView = "settings";
-let nextSessionNumber = sessionStore.length + 1;
+let nextSessionNumber = 1;
 
 const shell = createShell();
 
 const sessions = createSessions({
   onNewSession: () => enterNewSession(),
-  onSelectSession: (id) => selectSession(id),
+  onSelectSession: (id) => {
+    const item = sessionStore.find(session => session.id === id);
+    if (item) select({ kind: "session", item });
+  },
+  onSelectScene: (id) => {
+    const item = scenes.find(scene => scene.id === id);
+    if (item) select({ kind: "scene", item });
+  },
   onShowMessages: () => showView("messages"),
   onShowSettings: () => showView("settings"),
 });
@@ -33,7 +43,14 @@ const composer = createComposer({
   onSend: (text) => handleSend(text),
 });
 
-const sessionMessages = createSessionMessages();
+const sessionMessages = createSessionMessages(() => playground.resume());
+const playground = createPlayground((messages, playing, seek) => {
+  const view = shell.mainContent;
+  const atBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 48;
+  sessionMessages.root.toggleAttribute("data-frozen", !playing);
+  sessionMessages.render(messages);
+  if (seek || atBottom) view.scrollTop = view.scrollHeight;
+});
 
 const sessionSettings = createSessionSettings({
   tools: mockTools,
@@ -58,19 +75,15 @@ shell.sidebarFooter.append(appSettingsButton);
 // 组装主区域
 shell.mainHeader.append(
   sessions.sessionTitle,
+  playground.root,
   sessions.sessionMessagesButton,
   sessions.sessionSettingsButton
 );
 shell.mainFooter.append(composer.root);
 
-function getActiveSession(): MockSession | undefined {
-  if (activeSessionId === null) return undefined;
-  return sessionStore.find((session) => session.id === activeSessionId);
-}
-
 function showView(view: SessionView) {
   // 新建对话草稿态只展示设置页
-  const nextView: SessionView = activeSessionId === null ? "settings" : view;
+  const nextView: SessionView = selection.kind === "draft" ? "settings" : view;
 
   // 离开设置页时，未保存的编辑自动取消并还原
   if (currentView === "settings" && nextView !== "settings") {
@@ -84,28 +97,39 @@ function showView(view: SessionView) {
   sessions.setActiveView(currentView);
 }
 
-function enterNewSession() {
+function select(next: Selection) {
   sessionSettings.cancelEditing();
-  activeSessionId = null;
-  sessionSettings.setupNew();
-  sessions.render(sessionStore, activeSessionId);
-  showView("settings");
+  selection = next;
+  shell.closeNarrowSidebar();
+  playground.load();
+  sessionMessages.reset();
+  sessionMessages.root.removeAttribute("data-frozen");
+  shell.mainFooter.hidden = next.kind === "scene";
+  sessions.render(sessionStore, scenes, next.kind === "draft" ? undefined : next.item);
+  if (next.kind === "draft") {
+    sessionSettings.setupNew();
+    showView("settings");
+  } else {
+    showView("messages");
+    if (next.kind === "session") {
+      sessionSettings.setupSaved(next.item.meta);
+      sessionMessages.render(next.item.messages);
+    } else if ("steps" in next.item) {
+      playground.load(next.item.steps);
+    } else {
+      sessionMessages.setMarkdown(next.item.markdown);
+    }
+  }
+  shell.mainContent.scrollTop = 0;
 }
 
-function selectSession(id: string) {
-  const session = sessionStore.find((item) => item.id === id);
-  if (!session) return;
-
-  sessionSettings.cancelEditing();
-  activeSessionId = session.id;
-  sessionSettings.setupSaved(session.meta);
-  sessionMessages.setText(session.messagesText);
-  sessions.render(sessionStore, activeSessionId);
-  showView("messages");
+function enterNewSession() {
+  select({ kind: "draft" });
 }
 
 function handleSend(text: string) {
-  if (activeSessionId === null) {
+  if (selection.kind === "scene") return;
+  if (selection.kind === "draft") {
     // 新建对话的第一条消息：读取当前表单配置，创建会话并自动切到消息页
     const config = sessionSettings.readConfig();
     const meta: SessionMeta = {
@@ -120,31 +144,24 @@ function handleSend(text: string) {
       id: `new-${nextSessionNumber++}`,
       title,
       meta,
-      messagesText: `Hello Messages!\n${text}`,
+      messages: [{ role: "user", content: text }],
     };
 
     sessionStore.unshift(newSession);
-    activeSessionId = newSession.id;
-    sessionSettings.setupSaved(newSession.meta);
-    sessionMessages.setText(newSession.messagesText);
-    sessions.render(sessionStore, activeSessionId);
-    showView("messages");
+    select({ kind: "session", item: newSession });
     return;
   }
 
-  // 已有对话发消息：若设置页处于未保存的编辑态则自动取消
-  sessionSettings.cancelEditing();
-  const activeSession = getActiveSession();
-  if (!activeSession) return;
-
-  activeSession.messagesText += `\n${text}`;
-  sessionMessages.setText(activeSession.messagesText);
+  const session = selection.item;
+  session.messages = [...session.messages, { role: "user", content: text }];
   showView("messages");
+  sessionMessages.render(session.messages);
+  shell.mainContent.scrollTop = shell.mainContent.scrollHeight;
 }
 
 function handleSaveConfig(config: SessionConfig) {
-  const activeSession = getActiveSession();
-  if (!activeSession) return;
+  if (selection.kind !== "session") return;
+  const activeSession = selection.item;
 
   // 同步后端 Session.update_config 的 baseline_effort 保护规则
   const baseline = activeSession.meta.baseline_effort;

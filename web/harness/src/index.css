@@ -45,3 +45,55 @@
   overflow-x: auto;
   overflow-y: hidden;
 }
+
+
+/* 以整个主栏为基准，标题和折叠按钮都不参与播放器居中计算。 */
+main > header {
+  position: relative;
+  container-type: inline-size;
+}
+.playback {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+}
+main > header:has(.playback:not([hidden])) > span {
+  flex: 0 1 max(0px, calc(50% - 156px));
+}
+@container (width < 460px) {
+  main > header:has(.playback:not([hidden])) > span { display: none; }
+}
+@container (width < 340px) {
+  .playback { left: auto; right: 8px; transform: none; }
+}
+@container (width < 232px) {
+  .playback > span { display: none; }
+}
+.message-detail > summary::-webkit-details-marker { display: none; }
+.message-detail[open] > summary svg:last-child { transform: rotate(90deg); }
+.message-detail article { color: inherit; }
+.thinking {
+  background: linear-gradient(105deg, #737373 36%, #ccc 48%, #737373 60%) 100% 0 / 240% 100%;
+  background-clip: text;
+  color: transparent;
+  animation: thought-sweep 1.8s linear infinite;
+}
+@keyframes thought-sweep { to { background-position: -70% 0; } }
+.streaming:empty::after,
+.streaming > :is(p,h1,h2,h3):last-child::after {
+  content: "";
+  display: inline-block;
+  height: 1em;
+  width: 2px;
+  vertical-align: -0.12em;
+  margin-left: 2px;
+  background: currentColor;
+  animation: caret-blink 1s ease-in-out infinite alternate;
+}
+@keyframes caret-blink { to { opacity: 0.25; } }
+[data-frozen] :is(.thinking, .animate-spin),
+[data-frozen] .streaming *::after,
+[data-frozen] .streaming::after { animation-play-state: paused; }
+@media (prefers-reduced-motion: reduce) {
+  .thinking, .message-detail .animate-spin, .streaming *::after, .streaming::after { animation: none; }
+}

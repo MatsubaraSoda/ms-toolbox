@@ -56,14 +56,24 @@ export function createShell() {
   main.append(mainHeader, mainContent, mainFooter);
   shell.append(sidebar, main);
 
-  sidebarToggleButton.addEventListener("click", () => {
-    isSidebarCollapsed = !isSidebarCollapsed;
+  // 小窗口下侧栏占用整页，避免 260px 侧栏把播放器和消息挤出视口。
+  const narrow = matchMedia("(width < 640px)");
+  const setCollapsed = (collapsed: boolean) => {
+    isSidebarCollapsed = collapsed;
+    main.hidden = narrow.matches && !collapsed;
+    shell.style.gridTemplateColumns = narrow.matches ? "minmax(0, 1fr)" : "";
 
     shell.toggleAttribute("data-collapsed", isSidebarCollapsed);
     sidebar.toggleAttribute("data-collapsed", isSidebarCollapsed);
     sidebarToggleButton.title = isSidebarCollapsed ? "展开侧边栏" : "折叠侧边栏";
     isSidebarCollapsed ? mainHeader.prepend(sidebarToggleButton) : sidebarHeader.append(sidebarToggleButton);
-  });
+  }
+  sidebarToggleButton.addEventListener("click", () => setCollapsed(!isSidebarCollapsed));
+  narrow.addEventListener("change", () => setCollapsed(narrow.matches));
+  setCollapsed(narrow.matches);
+  function closeNarrowSidebar() {
+    if (narrow.matches) setCollapsed(true);
+  }
 
-  return { sidebarHeader, sidebarActions, sidebarContent, sidebarFooter, mainHeader, mainContent, mainFooter };
+  return { closeNarrowSidebar, sidebarHeader, sidebarActions, sidebarContent, sidebarFooter, mainHeader, mainContent, mainFooter };
 }

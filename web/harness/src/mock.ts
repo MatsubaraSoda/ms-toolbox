@@ -1,9 +1,10 @@
+import type { Message } from "./session-messages";
 import type { Session } from "./sessions";
 import type { AgentPreset, SessionMeta, Tool } from "./session-settings";
 
 export interface MockSession extends Session {
   meta: SessionMeta;
-  messagesText: string;
+  messages: Message[];
 }
 
 // 暂时模拟后端返回的内置工具列表：read write edit pwsh bash web_search web_fetch subagent
@@ -244,54 +245,26 @@ $$
 
 // 暂时模拟后端返回的对话列表与配置：
 // 前 3 条用于渲染验收（同时覆盖 effort 可切换 / 锁定场景），第 4 条用于超长标题截断测试，其余为滚动占位。
+export const showcases = [
+  { id: "markdown", title: "Markdown 常见语法测试", markdown: MARKDOWN_SHOWCASE },
+  { id: "math", title: "数学公式与化学方程式测试", markdown: MATH_AND_CHEM_SHOWCASE },
+  { id: "overflow", title: "溢出与边界情况测试", markdown: EDGE_CASES_SHOWCASE },
+];
+
 export const mockSessions: MockSession[] = [
-  {
-    id: "1",
-    title: "Markdown 常见语法测试",
-    meta: createDefaultMeta({
-      effort: "high",
-      baseline_effort: "high",
-      tools: ["read", "write", "edit", "pwsh"],
-      system_prompt: mockAgents[1].system_prompt ?? "",
-    }),
-    messagesText: MARKDOWN_SHOWCASE,
-  },
-  {
-    id: "2",
-    title: "数学公式与化学方程式测试",
-    meta: createDefaultMeta({
-      effort: "",
-      baseline_effort: "",
-      workspace_dir: "/workspace/organic-chemistry",
-      model: "example/model-study",
-      tools: ["read", "write", "edit", "bash"],
-      system_prompt: mockAgents[2].system_prompt ?? "",
-    }),
-    messagesText: MATH_AND_CHEM_SHOWCASE,
-  },
-  {
-    id: "3",
-    title: "溢出与边界情况测试",
-    meta: createDefaultMeta({
-      effort: "medium",
-      baseline_effort: "medium",
-      tools: ["read", "edit"],
-    }),
-    messagesText: EDGE_CASES_SHOWCASE,
-  },
   {
     id: "4",
     title: "超级长长长长长长长长长长长长长长长长长长长长长长长长的标题截断测试",
     meta: createDefaultMeta(),
-    messagesText: "Hello Messages!\n\n用于测试侧边栏与顶栏超长标题的省略号截断效果。",
+    messages: [{ role: "user", content: "用于测试侧边栏与顶栏超长标题的省略号截断效果。" }],
   },
 ];
 
-for (let i = mockSessions.length + 1; i <= 50; i++) {
+for (let i = 5; i <= 50; i++) {
   mockSessions.push({
     id: String(i),
     title: `模拟对话 ${i}`,
     meta: createDefaultMeta(),
-    messagesText: `Hello Messages!\n\n模拟对话 ${i}`,
+    messages: [{ role: "user", content: `模拟对话 ${i}` }],
   });
 }
