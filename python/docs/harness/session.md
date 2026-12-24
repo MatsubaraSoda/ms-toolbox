@@ -72,7 +72,7 @@
 | `user` | 每轮调用 `add_user_message()` 追加一条 | `role`, `content` (`str`), `rewind_to` (`int`), `assets` (`list[dict]`, 可选) | `rewind_to` 记录追加前 `api_messages` 的长度；若有图片附件，`assets` 元素为 `{"saved_name": str, "orig_name": str}` |
 | `assistant` | 紧跟每条 `user` 消息一并初始化占位 | `role`, `blocks` (`list[dict]`) | 单轮 Agent 多步循环产生的所有思考、工具调用、正文与中断状态均按序追加进同一个 `blocks` 数组 |
 
-排队消息经 `add_queued_messages(items)` 写入：多条连续 `user` 消息后只接**一个** `assistant` 占位（末尾无任何 block 的旧占位会先移除）。这些条目额外带 `client_id`（队列项 `id`）；通知项另带 `kind: "subagent_notification"`、`child_session_id`、`status`，协议轨中仍是普通 `role: "user"` 文本。无法读取的图片附件在协议轨降级为文字说明。
+排队消息经 `add_queued_messages(items)` 写入：多条连续 `user` 消息后只接**一个** `assistant` 占位（末尾无任何 block 的旧占位会先移除）。这些条目额外带 `client_id`（队列项 `id`）；通知项另带 `kind: "subagent_notification"`、`child_session_id`、`status`，协议轨中仍是普通 `role: "user"` 文本。后台子会话完工通知即此类条目（`status` 为 `completed` / `max_steps` / `error` / `stopped`，`content` 为 `<subagent_notification …>` 报文，见 kernel.md §3.4）；父子归属只存内存，不写 `meta.json`。无法读取的图片附件在协议轨降级为文字说明。
 
 ### 3.2 `assistant.blocks` 四类内容块与中断接口契约
 

@@ -72,11 +72,11 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web_se
 ## 主要特性
 
 - **极简 8 工具扁平架构与双轨环境跟随**：全面取消工具组概念，收敛固定为 8 个独立一等原语（`read`、`write`、`edit`、`pwsh`、`bash`、`web_search`、`web_fetch`、`subagent`），未来新增垂直能力一律通过 Skills 或 MCP 扩展。同一会话最多启用一种终端工具（Windows 宿主机 `pwsh` 与 Linux 隔离容器 `bash` 互斥）；文件系统三原语 `read` / `write` / `edit` 不设人为路径栅栏，自动跟随当前会话是否启用 `bash` 切换至容器内部（`ContainerFS`）或宿主机（`HostFS`）。
-- **多会话并发、空参懒加载手册与跨环境 Subagent 编排**：所有会话均由内核全局活跃进程表统一托管；`subagent` 工具采用极简纯静态常驻 Schema（100% 保护主会话 KV 缓存），首次调用可通过空参 `subagent()` 动态获取完整使用手册（自动标注各可用模型支持的多模态能力、终端互斥规则与跨环境工作区相对路径交接规范）。主会话与子会话可各自运行在不同的终端环境中，派生的子会话实时浮现在左侧边栏，支持随时点开围观流式推理或人工无缝接管。
+- **多会话并发、空参懒加载手册与跨环境 Subagent 编排**：所有会话均由内核全局活跃进程表统一托管；`subagent` 工具采用极简纯静态常驻 Schema（100% 保护主会话 KV 缓存），支持前台同步与后台异步（`run_in_background=True`，完工自动通知、停止父会话不受影响）两种模式，首次调用可通过空参 `subagent()` 动态获取完整使用手册（自动标注各可用模型支持的多模态能力、终端互斥规则与跨环境工作区相对路径交接规范）。主会话与子会话可各自运行在不同的终端环境中，派生的子会话实时浮现在左侧边栏，支持随时点开围观流式推理或人工无缝接管。
 - **流式输出、思考强度切换与富文本渲染**：支持模型思考链（`reasoning`）与正文的 SSE 实时流式输出（可通过 `stream` 配置切换），支持配置思考强度（`effort`）顶层基线并通过 `configuration_update` 在不破坏前缀 KV 缓存的前提下中途变档；内置本地 `markdown-it` 与 `MathJax 4`，支持折叠查看思考过程与工具调用详情，支持离线渲染 LaTeX 数学公式。
 - **多模态图片读取与双层降级保护**：支持选择本地图片、剪贴板粘贴截图，以及通过 `read` 工具按文件头二进制魔数直接读取 PNG / JPEG / GIF / WEBP / BMP 光栅图片（纯内存等比缩放至 `1568x1568` WebP 回传）；同时基于 OpenRouter `/api/v1/models` 缓存精确识别当前模型模态能力，对纯文本模型提供双层保护（`read` 工具内温和提示省略画面 + 请求发送前内存副本动态替换历史图片块），确保会话中途切换纯文本模型绝不触发 `400` 报错，切回视觉模型时历史图片依然完好。
 - **三件套存档与双环境完整留痕**：所有会话平铺保存在 `harness/sessions/{时间戳}_{uuid}/` 下，分离维护配置元数据 `meta.json`、前端展示轨 `ui_messages.json` 与模型协议轨 `api_messages.json`，并按五位序号落盘原始请求与响应流水 `http_logs/00001.json`、按运行环境隔离懒落盘超长命令输出 `pwsh_outputs/00001.txt` 与 `bash_outputs/00001.txt`（容器 `/tmp/bash_outputs/` 双侧同步）及异常堆栈 `error.txt`。
-- **对话控制与容器生命周期自愈**：运行期间点击 `⏹` 随时中断（支持父会话取消信号沿 Subagent 调用链自动穿透关停，也支持单独停止某个子会话），遇到手动停止、达到最大步数（`max_steps`）或请求报错时支持一键继续/重试；每轮 `user` 消息通过 `rewind_to` 锚点支持点击 `↩` 一键双轨回溯截断。按会话隔离的 `--rm` Docker 容器（`msh-{session_id}`）按需拉起自愈，并在取消勾选 `bash`、工作区变更、会话删除或服务退出时自动回收销毁。
+- **对话控制与容器生命周期自愈**：运行期间点击 `⏹` 随时中断（父会话取消信号沿前台同步 Subagent 调用链自动穿透关停，后台子会话不受影响，也支持单独停止某个子会话），遇到手动停止、达到最大步数（`max_steps`）或请求报错时支持一键继续/重试；每轮 `user` 消息通过 `rewind_to` 锚点支持点击 `↩` 一键双轨回溯截断。按会话隔离的 `--rm` Docker 容器（`msh-{session_id}`）按需拉起自愈，并在取消勾选 `bash`、工作区变更、会话删除或服务退出时自动回收销毁。
 
 ## 内置工具
 
@@ -91,7 +91,7 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web_se
 | `bash` | Linux Docker 容器（与 `pwsh` 互斥） | 在挂载当前工作区至 `/workspace`（及可选 `skills_dir` 至 `/skills`）的会话专属容器 `msh-{session_id}` 中执行 Bash 命令（环境变量传参、支持后台常驻运行，超长输出双侧同步落盘至 `bash_outputs/` 与容器 `/tmp/bash_outputs/`） |
 | `web_search` | 宿主进程（与终端环境无关） | 在互联网上搜索关键词，返回相关网页的标题、链接与摘要（JSON 数组格式） |
 | `web_fetch` | 宿主进程（与终端环境无关） | 读取并提取指定 URL 网页的正文内容（Markdown 格式） |
-| `subagent` | 独立子会话编排 | 创建或唤醒独立子会话执行子任务（支持纯空参 `subagent()` 懒加载完整手册、新建会话、多轮追问与中断续跑；子会话可独立选择自身运行环境并通过共享工作区相对路径交接文件），仅提纯最终结论带回当前对话 |
+| `subagent` | 独立子会话编排 | 创建或唤醒独立子会话执行子任务（支持纯空参 `subagent()` 懒加载完整手册、新建会话、多轮追问与中断续跑、后台异步运行与只读状态查询；子会话可独立选择自身运行环境并通过共享工作区相对路径交接文件），仅提纯最终结论带回当前对话 |
 
 > 环境前提：启用 `bash` 需本机安装并运行 Docker，并在 `config.yaml` 中填写 `docker_image`，首次使用前建议先构建或 `docker pull` 预拉取镜像，避免首次调用工具时因下载镜像导致超时；启用 `pwsh` 需在 Windows 宿主机安装 PowerShell 7（确保 `pwsh` 已加入系统 `PATH`）。
 
@@ -121,7 +121,7 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web_se
   - `pwsh.py`：通过 `MSH_CMD` 环境变量传参 + `stdin=DEVNULL` 在 Windows 宿主机执行 PowerShell 7 命令（含退出码透传、UTF-8/GBK 编码兼容、输出流合并、超长输出落盘 `pwsh_outputs/` 与超时进程树强杀）。
   - `bash.py`：通过 `docker exec -e MSH_CMD` 管理并调用 `msh-{session_id}` 隔离容器执行 Bash 命令（含输出流合并、后台子 Shell 运行、宿主机 `bash_outputs/` 与容器 `/tmp/bash_outputs/` 双侧同步落盘及容器生命周期销毁）。
   - `web.py`：封装底层提供商（当前支持 Tavily）暴露独立的 `web_search` 与 `web_fetch` 工具。
-  - `subagent.py`：异步协程工具，支持空参 `subagent()` 懒加载动态完整手册，基于真实 `session_id` 寻址并通过 `await kernel.run(session)` 驱动子会话，采用第一人称沟通提示并以类 HTTP 报文回传最终结论或中断状态。
+  - `subagent.py`：异步协程工具，支持空参 `subagent()` 懒加载动态完整手册，基于真实 `session_id` 寻址前台通过 `await kernel.run(session)`、后台通过 `kernel.launch_background()` 驱动子会话，采用第一人称沟通提示并以类 HTTP 报文回传最终结论或中断状态。
 - **`site/`（零构建模块化原生前端）**
   无任何打包构建步骤，按四大区域 1:1 拆分 HTML 顶层 ID、原生嵌套 CSS 与 ES Modules：由总控 `main.js` 集中维护 WebSocket 连接与会话状态，单向调度 `left-sidebar.js`、`message-list.js`、`chat-box.js`、`right-sidebar.js` 完成增量 DOM 渲染与交互响应。
 

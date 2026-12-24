@@ -128,9 +128,23 @@ def pwsh(command: str, timeout: int = 30) -> str:
 2. **第二阶段：纯空参 `subagent()` 返回动态完整手册**：
    当所有入参均为默认值时，不创建会话，而是实时读取 `subagents.yaml`（以 OpenRouter 标准 `model` 为唯一键）并联动 `llm.get_model_modalities()` 标注各模型支持的输入模态（对不支持 `"image"` 的纯文本模型显式提示勿派看图任务），同时输出 `format_tools_doc()` 提取的 8 工具职责清单、终端互斥与文件系统跟随规则、**跨环境工作区相对路径交接铁律**以及三种调用模式速查。
 3. **四分支路由、独立容器隔离与类 HTTP 报文回传**：
-   - 根据入参路由为：**查阅手册**（全空参）、**新建会话**（`session_id` 空 + `prompt` + `model`）、**多轮追问**（已有 `session_id` + 非空 `prompt`）或**中断续跑**（已有 `session_id` + 空 `prompt`）。
+   - 根据入参路由为：**查阅手册**（全空参）、**新建会话**（`session_id` 空 + `prompt` + `model`）、**多轮追问**（已有 `session_id` + 非空 `prompt`）或**中断续跑**（已有 `session_id` + 空 `prompt`；对已正常完成的会话则直接返回最终结果，无任何写入）。
    - 子会话拥有独立的 `child_session_id` 与专属容器 `msh-{child_session_id}`，与主会话环境互不干扰；多轮唤醒时若移除了 `"bash"` 或工作区变更，自动调用 `stop_container(child_session_id)` 回收闲置容器。
-   - 执行完毕后统一按 **`session_id: <id>\nstatus: <completed|max_steps|error|stopped>\n\n<body>`** 格式回传，正常完成时仅提纯最后一轮最后一个 `text` 正文块带回主对话。
+   - 执行完毕后统一按 **`session_id: <id>\nstatus: <completed|max_steps|error|stopped|async_launched|queued|running>\n\n<body>`** 格式回传，正常完成时仅提纯最后一轮最后一个 `text` 正文块带回主对话。
+4. **前台 / 后台与只读查询**（`run_in_background`、`status_only`，均默认 `False`；调度细节见 [内核契约](./kernel.md) §3.4）：
+
+   | 调用 | 目标状态 | 行为 |
+   | --- | --- | --- |
+   | 任意带 `session_id` 的执行调用 | 自身，或沿同步等待链 / 后台归属链的祖先 | 拒绝（防环路与死锁） |
+   | `status_only=True` | 任意（须已存在） | 只读：运行中返回 `running` + 草稿 / 当前工具 / 最近正文摘要；空闲返回真实状态与结论。忽略其他参数，不启动、不弹中断、不改归属 |
+   | 空 `prompt` | 空闲且无中断 | 直接返回最终结果 |
+   | `run_in_background=True` | 空闲（新建 / 追问 / 续跑） | 先用 `build_request` 校验（失败则不落盘、不启动），再启动并返回 `async_launched` |
+   | `run_in_background=True` + `prompt` | 忙碌 | `prompt` 以 `kind="user"` 入子会话队列，归属改挂当前会话，返回 `queued`；`tools` / `system_prompt` / `title` 不生效 |
+   | `run_in_background=True` 无 `prompt` | 忙碌 | 仅返回 `running` 提示 |
+   | `run_in_background=False` | 忙碌 | 拒绝 |
+   | `run_in_background=False` | 空闲 | 撤销原有后台归属，同步等待子会话静默后返回结果 |
+
+   “忙碌”指运行中，或正被某调用方同步等待。
 
 ---
 

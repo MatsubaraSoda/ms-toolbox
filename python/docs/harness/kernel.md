@@ -59,17 +59,19 @@
 内核集中维护全局字典 `running_tasks: dict[str, asyncio.Task]`，对外提供 `is_running(session_id)` 与 `get_running_sessions()`。无论是人类在 Web UI 发起的对话，还是 `subagent` 工具唤醒的对话，运行期间均登记在册：
 
 - **天然防跨端并发踩踏**：阻止 Web UI 与 Subagent 同时向同一运行中会话发消息、改配置、重命名、回溯或删除。
-- **零索引防环形死锁**：在 `A ➔ B ➔ A` 调用链中，祖先会话 `A` 始终处于 `is_running(A) == True` 状态，`subagent` 前置校验直接拦截，无需维护任何父子关系表即可杜绝自调用与循环死锁。
+- **零索引防环形死锁**：在 `A ➔ B ➔ A` 调用链中，`subagent` 通过 `kernel.is_ancestor()` 沿内存中的 `sync_callers` 与 `background_jobs` 两条链回溯，目标是自身或祖先即拒绝，杜绝自调用、循环死锁与归属成环（不向 `meta.json` 写父子字段）。
 
 ### 3.2 调度原语与 `CancelledError` 穿透 / 单独停止区分
 
 | 函数 | 调用方式 | 适用外壳 | 行为说明 |
 | --- | --- | --- | --- |
 | `kernel.start(session)` | 同步调用（返回 `Task`） | `webui.py` | 创建后台协程任务立即登记入 `running_tasks` 并挂载 `add_done_callback` 兜底清理，非阻塞返回 |
-| `await kernel.run(session)` | 异步 `await` | `subagent.py` / 未来 `cli.py` | 内部调用 `start(session)` 并等待该任务结束；若外层父任务被取消，自动将取消信号向下穿透给子任务 |
+| `await kernel.run(session)` | 异步 `await` | `subagent.py` / 未来 `cli.py` | 内部调用 `start(session)` 并等待会话彻底静默（含续跑与后台子任务汇总，见 §3.4）；若外层父任务被取消，自动将取消信号向下穿透给子任务 |
 | `kernel.stop(session_id)` | 同步调用 | `webui.py` | 对 `running_tasks[session_id]` 调用 `task.cancel()` 发送取消信号 |
 
 取消信号的穿透与隔离遵循以下契约：
+
+穿透仅沿**同步 `await`** 链传播；后台子会话（§3.4）是独立任务，停止父会话绝不取消它。
 
 1. **首拍前即刻取消兜底**：当任务在首次调度进入 `runner()` 协程体前即被 `stop()` 取消时，`runner()` 内的 `finally` 不会执行；`start()` 注册的 `task.add_done_callback` 会兜底将任务从 `running_tasks` 移出，补齐 `stopped` 中断块落盘并异步调度 `on_update` 与 `on_running_change` 广播收敛状态。
 2. **安全落盘后重抛**：`run_agent_loop` 在 `except asyncio.CancelledError:` 分支中，清空 `draft`，将本轮尚未执行的剩余 `pending_tool_calls` 补齐“用户手动停止了工具执行”闭合消息（其中正在运行的工具块原地更新为 `status="cancelled"`，未启动的按需补记一次 `cancelled` 块，避免重复），追加 `{"type": "interrupt", "reason": "stopped"}` 并执行 `await save_and_update()` 落盘广播后，**必须执行 `raise` 重新向上抛出**。
@@ -104,6 +106,26 @@
 
 自动唤醒计数仅存内存。任务被取消时（含吸纳前被停止），末尾 assistant 一律补记 `stopped`。`kernel.start` 对运行中会话返回现有任务；`kernel.run` 会一直等到该会话彻底静默（含收尾续跑的新任务），续跑任务使用磁盘新实例，调用方须重新 `Session.load` 取结果。
 
+### 3.4 后台子会话、归属与静默通知
+
+**内存状态**（重启即丢失，可接受）：`background_jobs: {child_id: parent_id}`（待通知归属）、`sync_callers: {child_id: caller_id}`（同步等待链）。
+
+| 原语 | 行为 |
+| --- | --- |
+| `launch_background(session, parent_id)` | 重置子会话唤醒计数、登记归属并 `start`，不 await |
+| `register_background_job` / `release_background_job` | 登记、转移或撤销归属；原归属方若因此不再有未完子任务，一并结算 |
+| `is_busy` / `is_ancestor` / `has_pending_jobs` | 供 `subagent` 做并发与防环校验 |
+
+**静默结算**（`_settle_background_job`，全程无 `await`）。触发点：`runner` 收尾同步段（在队列续跑判定之后）、首拍前取消兜底、`notification` 入队但未能唤醒目标、归属被撤销或转移。
+
+- 仍在运行（含刚被自身队列续跑）：不结算。
+- 停在 `stopped` / `error` / `max_steps` 或任务异常退出（记 `error`）：立即结算。
+- 正常完成但仍有未结算的后台子任务：暂不结算；后代完工通知唤醒它汇总后再结算。若通知因中断态或唤醒上限无法唤醒它，则按现状结算，避免悬空。
+
+结算即移除归属，并 `submit(parent_id, {kind: "notification", child_session_id, status, content})`，`content` 为 `<subagent_notification session_id="…" status="…">` 包裹的结论（注明非用户发言）。投递复用 §3.3：忙时安全边界吸纳、闲时 Idle-Wake、中断态只排队、连续自动唤醒上限 8。父会话已删除则丢弃；`clear_session_state` 同时清理相关归属。
+
+**`kernel.run` 的静默语义**：任务结束后若会话无中断且仍有后台后代，旁观等待后代任务（不取消它们），直到它被唤醒汇总完毕。等待期间会话不在 `running_tasks` 中，但因处于 `sync_callers` 而对 `subagent` 视为忙碌。
+
 ---
 
 ## 4. 外壳事件广播与三端中断对称契约
@@ -126,5 +148,5 @@
 | 场景 | Web UI（图形交互） | Subagent 工具（参数驱动） | 未来 CLI（命令交互） |
 | --- | --- | --- | --- |
 | **循环结束检查** | 末尾为 `interrupt` 时渲染提示框与「继续执行 / 点击重试」按钮 | `get_interrupt()` 为 `None` 提取末尾 `text` 汇报；非空则返回对应 `status` 与续跑指引 | `get_interrupt()` 非空时打印中断原因，提示输入 `/continue` |
-| **原地恢复继续** | 点击按钮 ➔ `kernel.continue_session(session)` | `session_id` 非空且 `prompt=""` ➔ 校验 `get_interrupt()` 后 `pop_interrupt()` ➔ `await kernel.run(session)` | 输入 `/continue` ➔ 校验 `get_interrupt()` 后 `pop_interrupt()` ➔ `await kernel.run(session)` |
+| **原地恢复继续** | 点击按钮 ➔ `kernel.continue_session(session)` | `session_id` 非空且 `prompt=""` ➔ 有中断则 `pop_interrupt()` 后前台 `run` 或后台启动；无中断直接返回结果 | 输入 `/continue` ➔ 校验 `get_interrupt()` 后 `pop_interrupt()` ➔ `await kernel.run(session)` |
 | **放弃恢复直接提问** | 输入框发新消息 ➔ `kernel.submit`（吸纳时自动清旧中断） | `session_id` 与 `prompt` 均非空 ➔ `add_user_message`（自动清旧中断）➔ `await kernel.run(session)` | 直接输入新文本 ➔ `add_user_message`（自动清旧中断）➔ `await kernel.run(session)` |

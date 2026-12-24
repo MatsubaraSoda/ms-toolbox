@@ -84,7 +84,7 @@ def build_tools(
         elif name == "web_fetch":
             funcs.append(web_fetch)
         elif name == "subagent":
-            funcs.append(create_subagent_tool(workspace_dir))
+            funcs.append(create_subagent_tool(workspace_dir, session_id=container_id))
 
     tools = [function_to_tool(f) for f in funcs]
     tool_map = {f.__name__: f for f in funcs}
