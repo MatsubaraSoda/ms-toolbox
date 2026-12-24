@@ -45,6 +45,8 @@ function createReplyCopyButton(message: AssistantMessage): HTMLButtonElement | n
 
   const button = copyButton(text);
   button.setAttribute("data-copy-reply", "");
+  // 让图标与正文左缘对齐
+  button.classList.add("-ml-2");
   return button;
 }
 

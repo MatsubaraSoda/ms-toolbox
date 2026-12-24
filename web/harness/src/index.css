@@ -40,6 +40,18 @@
   content: none;
 }
 
+/* 表格：单元格不在单词中间断开（wrap-anywhere 会把列压得过窄），放不下时局部横向滚动 */
+.prose .table-scroll {
+  overflow-x: auto;
+  margin-block: 1.5em;
+}
+.prose .table-scroll > table {
+  margin-block: 0;
+}
+.prose :is(th, td) {
+  overflow-wrap: break-word;
+}
+
 /* 防止超长块级公式撑破对话容器，允许公式局部横向滚动 */
 .math-block {
   overflow-x: auto;
@@ -56,6 +68,10 @@
 }
 .message-detail[open] > summary [data-chevron] {
   transform: rotate(90deg);
+}
+.message-detail[open] > summary [data-when-closed],
+.message-detail:not([open]) > summary [data-when-open] {
+  display: none;
 }
 .message-detail .prose {
   color: inherit;

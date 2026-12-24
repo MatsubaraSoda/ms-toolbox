@@ -12,6 +12,7 @@ import { initialConfig } from "./agent-preset";
 import { draftKey, EMPTY_DRAFT } from "./drafts";
 import { createQueueTray, type QueueEntry } from "./queue-tray";
 import { createToaster } from "./toast";
+import { createAutoScroll } from "./auto-scroll";
 import { createSocket } from "./ws";
 import type { ClientMessage, ServerMessage, StoredAsset, UploadFile } from "./protocol";
 
@@ -60,6 +61,8 @@ const sessionMessages = createSessionMessages({
     actOnActive((session_id) => ({ type: "rewind_session", session_id, ui_index })),
   onOpenSession: (id) => navigate(id),
 });
+
+const autoScroll = createAutoScroll(shell.mainContent, sessionMessages.root);
 
 const sessionSettings = createSessionSettings({
   onSaveConfig: (config) => {
@@ -121,7 +124,6 @@ function showView(view: SessionView): void {
 // ---- State → 视图（按引用比较，只刷新变化的部分） ----
 
 let rendered: State | null = null;
-let scrollPending = false;
 
 function render(state: State): void {
   const prev = rendered;
@@ -140,7 +142,6 @@ function render(state: State): void {
     shell.closeNarrowSidebar();
     sessionSettings.cancelEditing();
     sessionMessages.reset();
-    scrollPending = true;
   }
   if (state.activeId === null) {
     if (switched || prev.newConfig !== state.newConfig || prev.agents !== state.agents) {
@@ -152,16 +153,11 @@ function render(state: State): void {
   if (switched) {
     showView("messages");
     shell.mainContent.scrollTop = 0;
+    autoScroll.pin();
   }
 
   if (session && (switched || before?.messages !== session.messages)) {
-    const view = shell.mainContent;
-    const atBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 48;
     sessionMessages.render(session.messages);
-    if (currentView === "messages" && (scrollPending || atBottom)) {
-      view.scrollTop = view.scrollHeight;
-      scrollPending = false;
-    }
   }
 
   const running = state.activeId !== null && state.running.includes(state.activeId);
@@ -237,6 +233,7 @@ function handleSend(): void {
   const client_id = crypto.randomUUID();
   const config = activeId === null ? sessionSettings.readConfig() : undefined;
   store.dispatch({ type: "submit", clientId: client_id });
+  autoScroll.pin();
   socket.send({
     type: "submit_chat",
     session_id: activeId,

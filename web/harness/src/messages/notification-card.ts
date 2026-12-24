@@ -41,6 +41,11 @@ export function renderNotificationCard(
   const chevron = icon(ChevronRight, "size-3.5 shrink-0 transition-transform");
   chevron.setAttribute("data-chevron", "");
   const preview = message.content.trim().split("\n")[0] ?? "";
+  // 展开后正文首行即预览内容，摘要换成收起提示
+  const closedLabel = el("span", "truncate", preview || "查看结论");
+  closedLabel.dataset.whenClosed = "";
+  const openLabel = el("span", "", "收起结论");
+  openLabel.dataset.whenOpen = "";
   const details = el(
     "details",
     "message-detail mt-2",
@@ -48,7 +53,8 @@ export function renderNotificationCard(
       "summary",
       "flex items-center gap-1.5 text-xs cursor-pointer text-muted-foreground hover:text-foreground",
       chevron,
-      el("span", "truncate", preview || "查看结论")
+      closedLabel,
+      openLabel
     ),
     el("div", "mt-2 max-h-96 overflow-auto", createMarkdownView(message.content))
   );

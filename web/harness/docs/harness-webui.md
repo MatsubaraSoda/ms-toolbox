@@ -12,9 +12,12 @@ npm run dev                    # /ws 与 /sessions 代理到 127.0.0.1:8000
 npm run typecheck
 npm run build
 npx playwright test e2e/unit   # 纯 Node，不需要浏览器与后端
+npx playwright test            # 含浏览器 E2E，需先 npm run build，并装有 uv 与 pwsh
 ```
 
 `npm run build` 直接产出到 `python/src/ms_toolbox/harness/webdist/`（不入库），由 `msh` 在同一端口托管并随 wheel 分发；发布流程（`publish.yml`）会在 `uv build` 前执行构建。
+
+`e2e/app.spec.ts` 是全场景验收：`harness.ts` 建临时 `MSH_HOME` 并在空闲端口启动真实 `uv run msh`，模型请求指向 `fake_llm.py`（按消息中的关键词回放剧本，全程离线）。截图输出到仓库根的 `tmp/e2e-screenshots/`。
 
 ## 单向数据流
 
@@ -33,6 +36,7 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 | `adapter.ts` | 存档消息 + 流式草稿 → 视图 `Message[]`，含旧存档兼容 |
 | `main.ts` | 路由、动作发送、一次性回执、State → 视图 |
 | `shell.ts` / `sessions.ts` / `session-settings.ts` / `composer.ts` | 视图；不碰 WebSocket 与 store，互不 import |
+| `auto-scroll.ts` | 消息区贴底跟随 |
 | `messages/*`、`markdown.ts` | 消息渲染 |
 
 ## 状态约定
@@ -40,7 +44,7 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 - **结构共享**：`message-list.ts` 按引用复用 DOM。`share()` 让内容未变的消息与块沿用旧引用，从而保留折叠展开状态。不要原地修改 State。
 - **流式去重**：`session_loaded` 给出 `draft` + `draft_seq`；`stream_delta.seq <= seq` 丢弃。`messages` 快照清空草稿但保留 `seq`。未加载会话的增量忽略。
 - **重连**：`init_state` 将各会话的草稿与序号归零（服务端可能已重启），`main.ts` 随即对当前会话发 `load_session`。
-- **路由**：仅 `#draft` 与 `#session/<id>`；加载不存在的会话回到 `#draft`。切换或刷新后滚到底，之后仅在接近底部时跟随。
+- **路由**：仅 `#draft` 与 `#session/<id>`；加载不存在的会话回到 `#draft`。切换、刷新或发送后滚到底并跟随；用户上滚或点开折叠块后暂停，滚回底部恢复。内容与视口高度变化由 `ResizeObserver` 补滚。
 
 ## 视图约定
 
@@ -48,6 +52,7 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 - `ThoughtBlock.streaming` 仅实时生成时为 `true`；没有 `seconds` 的已完成思考显示「已思考」。
 - 旧存档工具块缺 `status` 按 `completed`（结果为手动停止文案时按 `cancelled`）；会话未运行而块仍为 `running` 按 `cancelled`。
 - 草稿合成为末条助手消息尾部的临时 `thought` / `text` 块。
+- 表格包在 `.table-scroll` 中：单元格不从词中折断，放不下时局部横向滚动。
 - 流式正文只做 Markdown 渲染，定稿后经 `typesetMath()` 排版；移除节点前调用 `clearMath()`。
 - 排版回归样例在 `e2e/fixtures/*.md`。
 

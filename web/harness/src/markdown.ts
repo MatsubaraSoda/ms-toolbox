@@ -37,6 +37,9 @@ md.set({
   },
 });
 
+md.renderer.rules.table_open = () => '<div class="table-scroll"><table>\n';
+md.renderer.rules.table_close = () => "</table></div>\n";
+
 md.renderer.rules.math_inline = (tokens, idx) =>
   `<span class="mathjax-process">$${md.utils.escapeHtml(tokens[idx].content)}$</span>`;
 md.renderer.rules.math_inline_double = (tokens, idx) =>
