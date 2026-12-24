@@ -3,6 +3,7 @@ import json
 import requests
 
 from ms_toolbox.harness.config import get_harness_config
+from ms_toolbox.harness.tools.fs import READ_MAX_CHARS
 from ms_toolbox.harness.tools.utils import ToolError
 
 WEB_TIMEOUT = 30
@@ -60,9 +61,19 @@ def fetch(provider: str, api_key: str, url: str) -> str:
         )
         _raise_for_status(response)
         data = response.json()
-        if data["results"]:
-            return data["results"][0]["raw_content"]
-        return ToolError(f"错误：{data['failed_results'][0]['error']}")
+        results = data.get("results")
+        if not results:
+            failed = data.get("failed_results") or [{}]
+            return ToolError(f"错误：{failed[0].get('error') or '未提取到网页正文'}")
+        content = results[0].get("raw_content")
+        if not content:
+            return ToolError("错误：未提取到网页正文（返回内容为空）。")
+        if len(content) <= READ_MAX_CHARS:
+            return content
+        return (
+            f"{content[:READ_MAX_CHARS]}\n\n"
+            f"[正文共 {len(content)} 字符，超出单次 {READ_MAX_CHARS} 字符上限，仅展示前 {READ_MAX_CHARS} 字符。]"
+        )
 
 
 def web_search(query: str) -> str:

@@ -19,7 +19,7 @@ from ms_toolbox.harness.config import (
 from ms_toolbox.harness.session import Session, list_sessions, make_default_title
 from ms_toolbox.harness.tools import BUILTIN_TOOLS
 from ms_toolbox.harness.tools.bash import (
-    active_containers,
+    needs_container_cleanup,
     stop_all_containers,
     stop_container,
 )
@@ -159,9 +159,11 @@ async def send_to_frontend(websocket, data: dict):
     await websocket.send(json.dumps(data, ensure_ascii=False))
 
 
-async def broadcast_to_frontend(data: dict):
+async def broadcast_to_frontend(data: dict, exclude=None):
     """向所有在线的 Web UI 客户端广播消息"""
     for ws in list(webui_clients):
+        if ws is exclude:
+            continue
         try:
             await send_to_frontend(ws, data)
         except ConnectionClosed:
@@ -197,7 +199,7 @@ def _warm_context_length(session: Session):
 async def _on_running_change():
     await broadcast_to_frontend({
         "type": "running_state",
-        "running_sessions": kernel.get_running_sessions(),
+        "running_sessions": kernel.get_busy_sessions(),
     })
 
 
@@ -258,21 +260,29 @@ async def ws_handler(websocket):
     async def send_fn(data: dict):
         await send_to_frontend(websocket, data)
 
-    async def send_error(request_type: str, message: str):
+    async def send_error(request_type: str, message: str, **extra):
         await send_fn({
             "type": "error",
             "request_type": request_type,
             "message": message,
+            **extra,
         })
 
     async def send_init_state():
+        agents, agents_error = [], None
+        try:
+            agents = get_agents()
+        except (RuntimeError, OSError) as e:
+            agents_error = str(e)
         await send_fn({
             "type": "init_state",
-            "agents": get_agents(),
+            "agents": agents,
             "tools": list(BUILTIN_TOOLS),
             "sessions": list_sessions(),
-            "running_sessions": kernel.get_running_sessions(),
+            "running_sessions": kernel.get_busy_sessions(),
         })
+        if agents_error:
+            await send_error("reload_agents", agents_error)
 
     webui_clients.add(websocket)
     try:
@@ -294,10 +304,14 @@ async def ws_handler(websocket):
                     await send_error(msg_type, "缺少 session_id")
                     continue
                 if not _session_exists(session_id):
-                    await send_error(msg_type, f"会话不存在: {session_id}")
+                    await send_error(msg_type, f"会话不存在: {session_id}", session_id=session_id)
                     continue
 
-                session = Session.load(session_id)
+                try:
+                    session = Session.load(session_id)
+                except (OSError, ValueError, KeyError) as e:
+                    await send_error(msg_type, f"会话存档损坏，无法读取: {e}", session_id=session_id)
+                    continue
                 draft, draft_seq = kernel.get_draft(session_id)
                 await send_fn({
                     "type": "session_loaded",
@@ -322,8 +336,12 @@ async def ws_handler(websocket):
                     await send_error(msg_type, f"会话不存在: {session_id}")
                     continue
 
+                if kernel.is_busy(session_id):
+                    await send_error(msg_type, "会话正在运行中，无法复制")
+                    continue
+
                 Session.copy(session_id)
-                await send_fn({
+                await broadcast_to_frontend({
                     "type": "session_copied",
                     "sessions": list_sessions(),
                 })
@@ -340,13 +358,13 @@ async def ws_handler(websocket):
                 if not _session_exists(session_id):
                     await send_error(msg_type, f"会话不存在: {session_id}")
                     continue
-                if kernel.is_running(session_id):
+                if kernel.is_busy(session_id):
                     await send_error(msg_type, "会话正在运行中，无法重命名")
                     continue
 
                 session = Session.load(session_id)
                 session.rename(raw_title.strip())
-                await send_fn({
+                await broadcast_to_frontend({
                     "type": "session_renamed",
                     "sessions": list_sessions(),
                 })
@@ -359,20 +377,22 @@ async def ws_handler(websocket):
                 if not _session_exists(session_id):
                     await send_error(msg_type, f"会话不存在: {session_id}")
                     continue
-                if kernel.is_running(session_id):
+                if kernel.is_busy(session_id):
                     await send_error(msg_type, "会话正在运行中，无法删除")
                     continue
 
-                if session_id in active_containers:
-                    await asyncio.to_thread(stop_container, session_id)
-                    # 停容器期间可能有新消息唤醒了会话
-                    if kernel.is_running(session_id):
-                        await send_error(msg_type, "会话正在运行中，无法删除")
-                        continue
+                await asyncio.to_thread(stop_container, session_id)
+                # 停容器期间可能有新消息唤醒了会话，或另一标签页已删除它
+                if kernel.is_busy(session_id):
+                    await send_error(msg_type, "会话正在运行中，无法删除")
+                    continue
+                if not _session_exists(session_id):
+                    await send_error(msg_type, f"会话不存在: {session_id}")
+                    continue
 
                 Session.delete(session_id)
                 kernel.clear_session_state(session_id)
-                await send_fn({
+                await broadcast_to_frontend({
                     "type": "session_deleted",
                     "session_id": session_id,
                     "sessions": list_sessions(),
@@ -390,7 +410,7 @@ async def ws_handler(websocket):
                 if not _session_exists(session_id):
                     await send_error(msg_type, f"会话不存在: {session_id}")
                     continue
-                if kernel.is_running(session_id):
+                if kernel.is_busy(session_id):
                     await send_error(msg_type, "会话正在运行中，无法修改配置")
                     continue
 
@@ -406,16 +426,19 @@ async def ws_handler(websocket):
                 title = _pop_title(data, cfg)
                 session = Session.load(session_id)
                 old_workspace = session.meta["workspace_dir"]
+                old_tools = list(session.meta["tools"])
                 session.update_config(cfg)
                 if title is not None:
                     # 传空串即恢复默认标题
                     session.rename(title or make_default_title(session_id))
 
                 workspace_changed = Path(old_workspace).resolve() != Path(workspace_dir).resolve()
-                if (workspace_changed or "bash" not in session.meta["tools"]) and session_id in active_containers:
+                if needs_container_cleanup(
+                    session_id, old_tools, session.meta["tools"], workspace_changed
+                ):
                     await asyncio.to_thread(stop_container, session_id)
 
-                await send_fn({
+                await broadcast_to_frontend({
                     "type": "config_updated",
                     "session_id": session_id,
                     "meta": session.meta,
@@ -512,7 +535,7 @@ async def ws_handler(websocket):
                 if not _session_exists(session_id):
                     await send_error(msg_type, f"会话不存在: {session_id}")
                     continue
-                if kernel.is_running(session_id):
+                if kernel.is_busy(session_id):
                     await send_error(msg_type, "会话正在运行中，无需继续")
                     continue
 
@@ -532,7 +555,7 @@ async def ws_handler(websocket):
                 if not _session_exists(session_id):
                     await send_error(msg_type, f"会话不存在: {session_id}")
                     continue
-                if kernel.is_running(session_id):
+                if kernel.is_busy(session_id):
                     await send_error(msg_type, "会话正在运行中，无法回溯")
                     continue
 
@@ -541,14 +564,21 @@ async def ws_handler(websocket):
                     await send_error(msg_type, "无效的回溯位置")
                     continue
 
-                content = session.rewind(ui_index)
-                await send_fn({
+                content, assets = kernel.rewind_session(session, ui_index)
+                reply = {
                     "type": "session_rewound",
                     "session_id": session_id,
                     "messages": session.ui_messages,
                     "content": content,
+                    "assets": assets,
+                    "meta": session.meta,
                     "sessions": list_sessions(),
-                })
+                }
+                await send_fn(reply)
+                # 其他标签页只同步历史：原文与附件仅回给发起方，避免重复回填草稿
+                await broadcast_to_frontend(
+                    {**reply, "content": "", "assets": []}, exclude=websocket
+                )
 
             elif msg_type == "open_app_dir":
                 try:
@@ -557,9 +587,14 @@ async def ws_handler(websocket):
                     await send_error(msg_type, f"无法打开应用目录: {e}")
 
             elif msg_type == "reload_agents":
+                try:
+                    agents = get_agents()
+                except (RuntimeError, OSError) as e:
+                    await send_error(msg_type, str(e))
+                    continue
                 await send_fn({
                     "type": "agents_updated",
-                    "agents": get_agents(),
+                    "agents": agents,
                 })
 
             else:

@@ -36,6 +36,9 @@ background_jobs: dict[str, str] = {}
 # 同步等待链（child_id -> caller_id）：调用方正阻塞在工具里等待该子会话静默
 sync_callers: dict[str, str] = {}
 
+# 同步等待中的会话空闲等待后代时挂起的唤醒器（仅供 stop 提前结束等待）
+_idle_waiters: dict[str, asyncio.Future] = {}
+
 # 同步入口调度出的广播任务（持有强引用防止被回收）
 _background_broadcasts: set[asyncio.Task] = set()
 
@@ -133,7 +136,10 @@ def clear_session_state(session_id: str):
     for child_id, parent_id in list(background_jobs.items()):
         if parent_id == session_id:
             background_jobs.pop(child_id, None)
-    release_background_job(session_id)
+    # 被删会话不投递通知；等待它的父会话若因此结束，也不能谎报 completed
+    parent_id = background_jobs.pop(session_id, None)
+    if parent_id:
+        _settle_background_job(parent_id, orphaned=True)
     _auto_wakes.pop(session_id, None)
     _session_drafts.pop(session_id, None)
     _session_seqs.pop(session_id, None)
@@ -182,10 +188,55 @@ async def _notify_queue(session_id: str):
             await listener["on_queue_change"](session_id, queue.list_items(session_id))
 
 
-def _schedule_queue_broadcast(session_id: str):
-    task = asyncio.get_running_loop().create_task(_notify_queue(session_id))
+def _schedule(coro):
+    task = asyncio.get_running_loop().create_task(coro)
     _background_broadcasts.add(task)
     task.add_done_callback(_background_broadcasts.discard)
+
+
+def _schedule_queue_broadcast(session_id: str):
+    _schedule(_notify_queue(session_id))
+
+
+def add_sync_caller(child_id: str, caller_id: str):
+    """登记同步等待链；忙碌集合随之变化，需广播"""
+    sync_callers[child_id] = caller_id
+    _schedule(_notify_running_change())
+
+
+def remove_sync_caller(child_id: str):
+    sync_callers.pop(child_id, None)
+    _schedule(_notify_running_change())
+
+
+def reset_auto_wakes(session_id: str):
+    _auto_wakes.pop(session_id, None)
+
+
+def rewind_session(session: Session, ui_index: int) -> tuple[str, list[dict]]:
+    """回溯会话并丢弃旧时间线遗留物：排队项，以及派发记录已被截掉的后台归属。
+
+    返回被回溯用户消息的 (原文, assets)。调用方须保证会话不忙碌。
+    """
+    content, assets = session.rewind(ui_index)
+    queue.clear(session.id)
+    reset_auto_wakes(session.id)
+
+    # 只有 async_launched / queued 回执代表一次后台派发
+    dispatched = set()
+    for message in session.ui_messages:
+        for block in message.get("blocks", []):
+            if block["type"] == "tool" and block["name"] == "subagent":
+                lines = str(block.get("result", "")).split("\n", 2)
+                if lines[1:2] in (["status: async_launched"], ["status: queued"]):
+                    dispatched.add(lines[0].removeprefix("session_id: "))
+    for child_id, parent_id in list(background_jobs.items()):
+        if parent_id == session.id and child_id not in dispatched:
+            # 直接移除、不结算：回溯不应让本会话向它的上级投递通知
+            del background_jobs[child_id]
+
+    _schedule_queue_broadcast(session.id)
+    return content, assets
 
 
 def submit(session_id: str, item: dict) -> dict:
@@ -279,8 +330,10 @@ def launch_background(session: Session, parent_id: str):
     start(session)
 
 
-def _settle_background_job(child_id: str, crashed: bool = False):
+def _settle_background_job(child_id: str, crashed: bool = False, orphaned: bool = False):
     """子会话静默时投递完工通知。全程同步，可安全地在任务收尾段内调用。
+
+    orphaned 表示它等待的后台子任务被删除，结论未经汇总。
 
     静默 = 未在运行，且（停在中断态 / 异常退出，或自己没有未结算的后台子任务）。
     """
@@ -295,8 +348,14 @@ def _settle_background_job(child_id: str, crashed: bool = False):
         from ms_toolbox.harness.tools.subagent import describe_result
 
         status, body = describe_result(child)
-        if crashed and status == "completed":
+        if crashed and child.get_interrupt() is None:
             status, body = "error", "子会话任务异常退出，结果不完整。请停下来向我汇报。"
+        elif orphaned and status == "completed":
+            status = "stopped"
+            body = (
+                "该会话等待的后台子任务已被我删除，未能汇总。请不要擅自重跑，"
+                f"结合以下中间结论停下来向我确认下一步安排。\n\n{body}"
+            )
         submit(parent_id, {
             "kind": "notification",
             "child_session_id": child_id,
@@ -349,11 +408,23 @@ def get_running_sessions() -> list[str]:
     return list(running_tasks)
 
 
+def get_busy_sessions() -> list[str]:
+    """返回所有忙碌（运行中或被同步等待）的 session_id，供外壳锁定"""
+    return list(dict.fromkeys([*running_tasks, *sync_callers]))
+
+
 def stop(session_id: str):
-    """向指定会话发送取消信号"""
+    """向指定会话发送取消信号；空闲但被同步等待时，记 stopped 并结束等待"""
     task = running_tasks.get(session_id)
     if task:
         task.cancel()
+    elif session_id in sync_callers:
+        session = Session.load(session_id)
+        if _mark_stopped(session):
+            _schedule(_notify_update(session))
+        waiter = _idle_waiters.get(session_id)
+        if waiter and not waiter.done():
+            waiter.set_result(None)
 
 
 def build_request(session: Session) -> tuple[dict, dict, bool]:
@@ -880,7 +951,12 @@ async def run(session: Session):
                 descendants = _running_descendants(session.id)
                 if not descendants:
                     return
-                await asyncio.wait(descendants)
+                waiter = asyncio.get_running_loop().create_future()
+                _idle_waiters[session.id] = waiter
+                try:
+                    await asyncio.wait({*descendants, waiter}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    _idle_waiters.pop(session.id, None)
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling() > 0:
                 pending = running_tasks.get(session.id)

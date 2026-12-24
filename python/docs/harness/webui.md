@@ -10,7 +10,7 @@
 
 `webui.py` 利用 `websockets` 库的 `process_request` 钩子，在同一个端口上同时提供 HTTP 静态资源服务和 WebSocket 实时双向通信。带 `Upgrade: websocket` 头的请求不限路径（前端使用 `/ws`，`/` 同样可用）。对于 WebSocket 升级请求，若携带 `Origin` 请求头，仅允许 hostname 为 `localhost`、`127.0.0.1` 或 `::1`（任意端口）的来源，其余外域 `Origin` 直接返回 `403 Forbidden` 拒绝握手（无 `Origin` 头的非浏览器客户端正常放行）。
 
-后端不私有维护会话运行状态，而是统一调用 `kernel.is_running` / `kernel.submit` / `kernel.continue_session` / `kernel.stop`，并在模块加载时通过 `kernel.add_listener()` 挂载广播回调，使人类对话与 `subagent` 派生的子会话在网页端拥有 100% 一致的实时体验：
+后端不私有维护会话运行状态，而是统一调用 `kernel.is_busy` / `kernel.submit` / `kernel.continue_session` / `kernel.stop`，并在模块加载时通过 `kernel.add_listener()` 挂载广播回调，使人类对话与 `subagent` 派生的子会话在网页端拥有 100% 一致的实时体验：
 
 - `on_running_change` ➔ 向所有在线连接广播 `running_state`；
 - `on_update(session)` ➔ 向所有在线连接广播 `messages`（同步最新会话列表与消息块）；
@@ -69,11 +69,15 @@ HTTP 请求路径先剥离 `?query` 再做百分号解码，`Content-Type` 取�
 | `withdraw_queued` | 撤回尚未被吸纳的排队消息 | `session_id`, `item_id` | `queue_withdrawn`（成功时另广播 `queue_state`） |
 | `stop_chat` | 运行中点击 `⏹` 停止按钮 | `session_id` | 调用 `kernel.stop()`，触发 `messages` 与 `running_state` |
 | `continue_chat` | 点击中断提示框的「继续执行 / 点击重试」 | `session_id` | 弹出末尾中断块（或在无中断但队列非空时）启动内核，触发 `running_state`、`messages`、`stream_delta` |
-| `update_config` | 右侧边栏编辑当前会话配置后点击保存 | `session_id`, `config`, `title`（可选；也接受 `config.title`，顶层优先；传空串恢复默认标题，缺省不改） | `config_updated`（目录不存在回 `workspace_error`；若变更工作区或取消勾选 `bash` 且存在活跃容器则自动销毁容器） |
+| `update_config` | 右侧边栏编辑当前会话配置后点击保存 | `session_id`, `config`, `title`（可选；也接受 `config.title`，顶层优先；传空串恢复默认标题，缺省不改） | `config_updated`（目录不存在回 `workspace_error`；若变更工作区或取消勾选 `bash` 则自动销毁容器） |
 | `open_app_dir` | 打开应用目录（`config.yaml` 等所在处） | 无 | 无（系统资源管理器打开；失败回 `error`） |
 | `reload_agents` | 浏览器窗口重新获得焦点（`focus` 事件） | 无 | `agents_updated` |
 
-#### 后端 ➔ 前端：完成回执（单发）
+**忙碌锁定**：`copy_session`、`rename_session`、`delete_session`、`update_config`、`rewind_session`、`continue_chat` 在目标 `kernel.is_busy()` 时一律回 `error`。
+
+#### 后端 ➔ 前端：完成回执
+
+`session_copied`、`session_renamed`、`session_deleted`、`session_rewound`、`config_updated` 广播给所有连接，其余单发给请求方。
 
 | `type` | 发送时机 | 附带字段（除 `type` 外） |
 | --- | --- | --- |
@@ -82,7 +86,7 @@ HTTP 请求路径先剥离 `?query` 再做百分号解码，`Content-Type` 取�
 | `session_copied` | `copy_session` 复制会话目录并生成新标题后 | `sessions` |
 | `session_renamed` | `rename_session` 更新会话标题并落盘后 | `sessions` |
 | `session_deleted` | `delete_session` 清理容器与本地会话目录后 | `session_id`, `sessions` |
-| `session_rewound` | `rewind_session` 截断双轨历史并落盘后 | `session_id`, `messages`, `content`（回填输入框的原文本）, `sessions` |
+| `session_rewound` | `rewind_session` 截断双轨历史并落盘后（随后广播空 `queue_state`） | `session_id`, `messages`, `content`（回填输入框的原文本）, `assets`（原附件）, `meta`, `sessions`；发给其他连接的副本中 `content` 为 `""`、`assets` 为 `[]` |
 | `config_updated` | `update_config` 校验通过并保存配置后 | `session_id`, `meta`, `sessions`, `context_length` |
 | `agents_updated` | `reload_agents` 重新读取 Agent 预设列表后 | `agents` |
 
@@ -90,12 +94,12 @@ HTTP 请求路径先剥离 `?query` 再做百分号解码，`Content-Type` 取�
 
 | `type` | 发送方式 | 发送时机 | 附带字段（除 `type` 外） |
 | --- | --- | --- | --- |
-| `init_state` | 单发 | WebSocket 连接刚建立时，或收到 `init_session` 时 | `agents`, `tools`（内置工具名列表 `BUILTIN_TOOLS`）, `sessions`, `running_sessions` |
+| `init_state` | 单发 | WebSocket 连接刚建立时，或收到 `init_session` 时 | `agents`, `tools`（内置工具名列表 `BUILTIN_TOOLS`）, `sessions`, `running_sessions`（忙碌会话）。`agents.yaml` 无法解析时 `agents` 为 `[]`，并紧随一条 `request_type: "reload_agents"` 的 `error` |
 | `messages` | 广播 | 内核触发 `on_update`（会话首帧进入循环及每次 `save_messages()` 后） | `session_id`, `data`（UI 消息数组）, `sessions`；另带 `draft`（结构同 `session_loaded.draft`，此时只剩尚未转正的工具调用，否则为 `null`），客户端以它替换本地草稿 |
 | `context_length` | 广播 | 快照发出时模型目录尚未拉取：后台线程拉取成功后补发（非 OpenRouter、离线或窗口未知时不发） | `session_id`, `model`, `context_length` |
 | `queue_state` | 广播 | 队列入队、撤回、被吸纳时 | `session_id`, `queue`（全量，项结构见 kernel.md §3.3） |
 | `stream_delta` | 广播 | 内核触发 `on_delta`（流式输出思考或正文增量时） | `session_id`, `block_type`（`"thought"` \| `"text"` \| `"tool_call"`）, `delta`, `seq`（单调递增序号 `int`）；`tool_call` 另带 `index`, `call_id`, `name`，`delta` 为参数 JSON 片段（60ms 合并） |
 | `retry_state` | 广播 | LLM 请求进入自动重试、或重试状态结束时 | `session_id`, `retry`（同 `session_loaded.retry`；非空表示此前的流式草稿作废）, `seq`（已发出增量的最大序号） |
-| `running_state` | 广播 | 内核触发 `on_running_change`（任务加入或退出 `running_tasks` 时） | `running_sessions` |
+| `running_state` | 广播 | 内核触发 `on_running_change`（`running_tasks` 或 `sync_callers` 变化时） | `running_sessions`（忙碌会话） |
 | `workspace_error` | 单发 | 新会话首条 `submit_chat` 或 `update_config` 校验工作区目录不存在时 | `message` |
-| `error` | 单发 | 客户端请求被拒绝时（运行中操作、缺少参数、目标会话不存在等） | `request_type`, `message` |
+| `error` | 单发 | 客户端请求被拒绝时（运行中操作、缺少参数、目标会话不存在等） | `request_type`, `message`；`load_session` 因会话不存在或存档损坏失败时另带 `session_id` |

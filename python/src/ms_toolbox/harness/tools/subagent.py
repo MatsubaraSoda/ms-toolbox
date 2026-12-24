@@ -1,12 +1,12 @@
 import asyncio
 from pathlib import Path
 
-from ms_toolbox.harness import kernel
+from ms_toolbox.harness import kernel, queue
 from ms_toolbox.harness.config import get_sessions_dir, get_subagents
 from ms_toolbox.harness.llm import get_model_modalities
 from ms_toolbox.harness.session import Session
 from ms_toolbox.harness.tools import BUILTIN_TOOLS, SHELL_TOOLS, format_tools_doc
-from ms_toolbox.harness.tools.bash import active_containers, stop_container
+from ms_toolbox.harness.tools.bash import needs_container_cleanup, stop_container
 from ms_toolbox.harness.tools.utils import ToolError
 
 _MODALITY_ORDER = ("text", "image", "audio", "video", "file")
@@ -76,6 +76,12 @@ def describe_result(session: Session) -> tuple[str, str]:
         blocks = session.ui_messages[-1].get("blocks", []) if session.ui_messages else []
         text_blocks = [b["content"] for b in blocks if b["type"] == "text" and b.get("content")]
         body = text_blocks[-1] if text_blocks else "（子会话已完成执行，但未输出正文内容。）"
+        if queue.list_items(session.id):
+            return "max_steps", (
+                "队列中仍有未汇总的子任务通知或消息（通常是自动唤醒次数已达上限），任务尚未完成。\n"
+                f'如需汇总，请调用 subagent(session_id="{session.id}") 并将 prompt 留空。'
+                f"以下是处理这些消息之前的中间结论：\n\n{body}"
+            )
         return "completed", body
 
     reason = interrupt["reason"]
@@ -141,6 +147,15 @@ def _find_session_id(session_id: str) -> str | None:
     return target_dir.name
 
 
+def _is_finished(session: Session) -> bool:
+    """空 prompt 调用时是否已无可继续的内容"""
+    return (
+        session.get_interrupt() is None
+        and not queue.list_items(session.id)
+        and not kernel.has_pending_jobs(session.id)
+    )
+
+
 def _not_found(session_id: str) -> str:
     return ToolError(f"未找到子会话 '{session_id}'，请核对 session_id 是否正确，或停下来向我确认。")
 
@@ -198,7 +213,8 @@ async def _await_child(session: Session, caller_id: str) -> str:
     """前台同步执行：挂入取消穿透链，等子会话彻底静默后读取结果"""
     # 结果将直接返回给调用方，撤销旧归属避免重复通知
     kernel.release_background_job(session.id)
-    kernel.sync_callers[session.id] = caller_id
+    kernel.reset_auto_wakes(session.id)
+    kernel.add_sync_caller(session.id, caller_id)
     try:
         await kernel.run(session)
     except asyncio.CancelledError:
@@ -206,7 +222,7 @@ async def _await_child(session: Session, caller_id: str) -> str:
         if task and task.cancelling() > 0:
             raise
     finally:
-        kernel.sync_callers.pop(session.id, None)
+        kernel.remove_sync_caller(session.id)
 
     return format_subagent_result(Session.load(session.id))
 
@@ -304,7 +320,7 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
             return _follow_up_busy(target_id, caller_id, prompt, run_in_background)
 
         session = Session.load(target_id)
-        if not prompt and session.get_interrupt() is None:
+        if not prompt and _is_finished(session):
             return format_subagent_result(session)
 
         updates = {"workspace_dir": workspace_dir}
@@ -319,7 +335,7 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
             Path(session.meta["workspace_dir"]).resolve() != Path(workspace_dir).resolve()
         )
         new_tools = updates.get("tools", session.meta["tools"])
-        if (workspace_changed or "bash" not in new_tools) and target_id in active_containers:
+        if needs_container_cleanup(target_id, session.meta["tools"], new_tools, workspace_changed):
             await asyncio.to_thread(stop_container, target_id)
         if run_in_background:
             # 仅在内存中套用新配置做校验，通过后才落盘
@@ -331,7 +347,7 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
         if kernel.is_busy(target_id):
             return _follow_up_busy(target_id, caller_id, prompt, run_in_background)
         session = Session.load(target_id)
-        if not prompt and session.get_interrupt() is None:
+        if not prompt and _is_finished(session):
             return format_subagent_result(session)
         session.update_config(updates)
         if prompt:

@@ -86,6 +86,7 @@ async def pwsh(command: str, timeout: int = 30) -> str:
    - 在 `build_tools()` 中：若会话启用了 `"bash"`，自动注入 **`ContainerFS(container_id, workspace_dir)`**（通过 `docker exec -e MSH_PATH` 在隔离容器 `msh-{session_id}` 内以 `/workspace` 为基准目录执行原始字节读写；容器未启动时自动拉起）；
    - 若未启用 `"bash"`（启用了 `"pwsh"` 或纯文件会话），自动注入 **`HostFS(workspace_dir)`**（以宿主机 `workspace_dir` 为相对路径锚点读写宿主机文件）。
    - 两个后端统一暴露极简双原语接口：`read_bytes(path) -> bytes` 与 `write_bytes(path, data)`。
+   - `read_bytes` 拒绝非普通文件；超过 `READ_MAX_BYTES`（20MB）且文件头不是光栅图的文件直接报错（`read` 与 `edit` 共用）。`ContainerFS` 的每次读写 `docker exec` 超时 30 秒。
 2. **`read(path, offset=1, limit=2000)` 多模态与分页契约**：
    - **只认二进制魔数，不信文件后缀**：嗅探文件头字节精确识别 5 种光栅图（`PNG`、`JPEG`、`GIF`、`WEBP` 以及带 DIB 头部合法性校验的 `BMP`），防止伪装成 `.png` 的 HTML 错误页混入多模态块触发上游 `400` 错误。
    - **纯内存图片压缩与第一层模态降级**：命中光栅图时在内存中经 Pillow 统一色彩/调色板模式并等比缩放至 `1568x1568` 编码为 `WEBP` Base64 Data URL（`HostFS` 与 `ContainerFS` 共用同一纯内存管线）；若当前模型不支持 `"image"` 输入，不产出 `pending_user_content`，仅读取图片宽高并返回温和省略提示。
@@ -114,7 +115,7 @@ async def pwsh(command: str, timeout: int = 30) -> str:
    - 注入无 BOM UTF-8 控制台编码与 `NO_COLOR=1`，Python 侧 `decode_bytes()` 支持按行从 UTF-8 降级至 GBK 解码；
    - 超时捕获后通过 `taskkill /F /T /PID` 连根强杀整棵子进程树并抢救已输出内容；手动停止（`CancelledError`）时同样强杀整棵进程树后继续向上抛出。
 4. **`bash` 专属细节**：
-   - 容器挂载当前工作区至 `/workspace`（及可选全局 `skills_dir` 至 `/skills`），在取消勾选 `bash`、工作区变更、删除会话或 `msh` 退出时自动 `docker rm -f` 销毁；
+   - 容器挂载当前工作区至 `/workspace`（及可选全局 `skills_dir` 至 `/skills`），在取消勾选 `bash`、工作区变更、删除会话或 `msh` 退出时自动 `docker rm -f` 销毁（前三者不依赖内存中的 `active_containers`，服务重启后遗留的容器同样清理）；
    - 前台命令被停止时，除终止 `docker exec` 客户端外，还会在容器内按该次命令注入的环境变量 `MSH_EXEC_ID` 扫描 `/proc` 并 `kill -9` 全部后代进程（含 `setsid` / `nohup` 派生者，不落 PID 文件，要求镜像提供 `tr` 与 `grep`）；`background=True` 启动的进程不受影响；
    - `background=True` 时通过子 Shell `(__msh_c=$MSH_CMD; unset MSH_CMD; eval -- "$__msh_c") > /tmp/bg_<hex>.log 2>&1` 完整捕获多语句后台输出；
    - 超长输出以宿主机 `sessions/<id>/bash_outputs/00001.txt` 的自增序号为准留档，并同步写入容器 `/tmp/bash_outputs/00001.txt`（向容器内模型返回容器侧路径）；
@@ -122,7 +123,7 @@ async def pwsh(command: str, timeout: int = 30) -> str:
 
 ### 3.3 独立联网工具契约（`tools/web.py`）
 
-`web_search(query)` 与 `web_fetch(url)` 作为两个完全独立的扁平工具暴露（分别返回 JSON 数组摘要与 Markdown 网页正文），直接运行在 Harness 宿主进程中调用底层提供商接口（当前支持 Tavily），不受当前会话终端环境（`pwsh` / `bash`）影响。请求超时 30 秒，任何失败都返回 `ToolError("错误：…")` 而不抛异常。
+`web_search(query)` 与 `web_fetch(url)` 作为两个完全独立的扁平工具暴露（分别返回 JSON 数组摘要与 Markdown 网页正文），直接运行在 Harness 宿主进程中调用底层提供商接口（当前支持 Tavily），不受当前会话终端环境（`pwsh` / `bash`）影响。请求超时 30 秒，任何失败（含正文为空）都返回 `ToolError("错误：…")` 而不抛异常。`web_fetch` 正文超过 50,000 字符时截断并注明总长度。
 
 ### 3.4 `subagent` 空参懒加载手册与跨环境编排契约（`tools/subagent.py`）
 
@@ -133,7 +134,7 @@ async def pwsh(command: str, timeout: int = 30) -> str:
 2. **第二阶段：纯空参 `subagent()` 返回动态完整手册**：
    当所有入参均为默认值时，不创建会话，而是实时读取 `subagents.yaml`（以 OpenRouter 标准 `model` 为唯一键）并联动 `llm.get_model_modalities()` 标注各模型支持的输入模态（对不支持 `"image"` 的纯文本模型显式提示勿派看图任务），同时输出 `format_tools_doc()` 提取的 8 工具职责清单、终端互斥与文件系统跟随规则、**跨环境工作区相对路径交接铁律**以及三种调用模式速查。
 3. **四分支路由、独立容器隔离与类 HTTP 报文回传**：
-   - 根据入参路由为：**查阅手册**（全空参）、**新建会话**（`session_id` 空 + `prompt` + `model`）、**多轮追问**（已有 `session_id` + 非空 `prompt`）或**中断续跑**（已有 `session_id` + 空 `prompt`；对已正常完成的会话则直接返回最终结果，无任何写入）。
+   - 根据入参路由为：**查阅手册**（全空参）、**新建会话**（`session_id` 空 + `prompt` + `model`）、**多轮追问**（已有 `session_id` + 非空 `prompt`）或**中断续跑**（已有 `session_id` + 空 `prompt`；对已正常完成、队列为空且无未结后台子任务的会话则直接返回最终结果，无任何写入；否则继续运行以消费队列或等待子任务汇总）。
    - 子会话拥有独立的 `child_session_id` 与专属容器 `msh-{child_session_id}`，与主会话环境互不干扰；多轮唤醒时若移除了 `"bash"` 或工作区变更，自动调用 `stop_container(child_session_id)` 回收闲置容器。
    - 执行完毕后统一按 **`session_id: <id>\nstatus: <completed|max_steps|error|stopped|async_launched|queued|running>\n\n<body>`** 格式回传，正常完成时仅提纯最后一轮最后一个 `text` 正文块带回主对话。
 4. **前台 / 后台与只读查询**（`run_in_background`、`status_only`，均默认 `False`；调度细节见 [内核契约](./kernel.md) §3.4）：
@@ -142,7 +143,7 @@ async def pwsh(command: str, timeout: int = 30) -> str:
    | --- | --- | --- |
    | 任意带 `session_id` 的执行调用 | 自身，或沿同步等待链 / 后台归属链的祖先 | 拒绝（防环路与死锁） |
    | `status_only=True` | 任意（须已存在） | 只读：运行中返回 `running` + 正在生成参数的工具名 / 草稿 / 当前工具 / 最近正文摘要；空闲返回真实状态与结论。忽略其他参数，不启动、不弹中断、不改归属 |
-   | 空 `prompt` | 空闲且无中断 | 直接返回最终结果 |
+   | 空 `prompt` | 空闲、无中断、队列空且无后台子任务 | 直接返回最终结果 |
    | `run_in_background=True` | 空闲（新建 / 追问 / 续跑） | 先用 `build_request` 校验（失败则不落盘、不启动），再启动并返回 `async_launched` |
    | `run_in_background=True` + `prompt` | 忙碌 | `prompt` 以 `kind="user"` 入子会话队列，归属改挂当前会话，返回 `queued`；`tools` / `system_prompt` / `title` 不生效 |
    | `run_in_background=True` 无 `prompt` | 忙碌 | 仅返回 `running` 提示 |

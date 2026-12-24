@@ -15,7 +15,11 @@
 - `session.make_default_title()` 直接按该固定字符切片生成初始默认标题（如 `11-17 20:51 · 07f55bc3`）。
 - `session.list_sessions()` 扫描所有包含 `meta.json` 的会话目录，仅读取轻量的 `meta.json` 获取标题，并按 `meta.json` 与 `ui_messages.json` 两者较大的最后修改时间（`st_mtime`）**从新到旧**排序返回。
 
+- 单个目录读取失败（`meta.json` 损坏、缺少 `ui_messages.json` 等）时打印一行告警并跳过，不影响其他会话。
+
 ### 1.2 目录内文件职责
+
+`meta.json`、`ui_messages.json`、`api_messages.json` 与 `http_logs/` 一律经 `_atomic_write_json()`（同目录临时文件 + `os.replace`）写入；两条消息轨之间不保证事务性。
 
 | 路径 | 落盘方法 / 时机 | 说明 |
 | --- | --- | --- |
@@ -51,7 +55,7 @@
 
 其中思考强度由两个平铺字符串字段协同维护（历史旧会话缺省时统一按 `""` 兜底兼容）：
 
-- **`baseline_effort`**：会话创建时锁定的顶层思考强度基线（`""` 对应 `default`，或 `max` / `xhigh` / `high` / `medium` / `low` / `minimal` / `none` 7 档之一），专供 `kernel.build_request()` 固定组装请求体顶层 `reasoning.effort`。除会话被 `rewind` 撤回至空历史（`len(api_messages) == 0`）后重发首条消息外，整个会话生命周期内**恒定不变**。
+- **`baseline_effort`**：会话创建时锁定的顶层思考强度基线（`""` 对应 `default`，或 `max` / `xhigh` / `high` / `medium` / `low` / `minimal` / `none` 7 档之一），专供 `kernel.build_request()` 固定组装请求体顶层 `reasoning.effort`。仅当历史为空（`len(api_messages) == 0`）时改了 `effort` 再发首条消息才会刷新，其余情况**恒定不变**（`rewind` 同时把 `effort` 回滚到保留历史实际生效的值）。
 - **`effort`**：右侧边栏当前保存的目标思考强度（专供前端表单回显，并在下一轮发送 `user` 消息时触发 `configuration_update`）。受双向防呆规则约束：当 `baseline_effort == ""` 时锁定为 `""` 不可修改；当 `baseline_effort` 非空时仅允许在 7 个具体档位间切换，不可退回 `""`（`default`）。
 
 > **设计动机：为什么本地需要多维护一个 `baseline_effort`，而不能只存一个 `effort`？**
@@ -131,4 +135,6 @@
    - `self.ui_messages = self.ui_messages[:ui_index]`
    - `self.api_messages = self.api_messages[:rewind_to]`
 
-由此，该轮提问（连同其可能附带的 `configuration_update` 控制消息）及之后产生的所有模型回复、工具调用与多模态借道消息在两条轨道上被精确抹除，同时原提问文本返回前端回填至输入框。
+3. **回滚思考强度**：`meta.effort` 设为保留的 `api_messages` 中最后一条 `configuration_update` 的值，没有则取 `baseline_effort`，并落盘 `meta.json`。
+
+由此，该轮提问（连同其可能附带的 `configuration_update` 控制消息）及之后产生的所有模型回复、工具调用与多模态借道消息在两条轨道上被精确抹除，同时原提问的文本与 `assets` 返回前端回填至输入框。队列与后台归属的清理由 `kernel.rewind_session()` 负责（见 kernel.md §3.4）。

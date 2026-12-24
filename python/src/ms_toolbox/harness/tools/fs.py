@@ -19,6 +19,18 @@ from ms_toolbox.harness.tools.utils import (
 
 READ_MAX_LINES = 2000
 READ_MAX_CHARS = 50000
+# 非图片文件超过该体积时拒绝整体读入内存
+READ_MAX_BYTES = 20 * 1024 * 1024
+# 嗅探图片魔数所需的文件头长度
+_HEADER_BYTES = 32
+_CONTAINER_TIMEOUT = 30
+
+
+def _too_large(path: str) -> RuntimeError:
+    return RuntimeError(
+        f"错误：文件 '{path}' 超过 {READ_MAX_BYTES // (1024 * 1024)}MB，read / edit 不支持整体读入。"
+        "请改用终端命令按需分段查看或处理。"
+    )
 
 
 class HostFS:
@@ -37,6 +49,12 @@ class HostFS:
             raise FileNotFoundError(f"错误：文件 '{path}' 不存在。")
         if p.is_dir():
             raise IsADirectoryError(f"错误：'{path}' 是目录而不是文件。")
+        if not p.is_file():
+            raise RuntimeError(f"错误：'{path}' 不是普通文件。")
+        if p.stat().st_size > READ_MAX_BYTES:
+            with p.open("rb") as f:
+                if detect_image_mime(f.read(_HEADER_BYTES)) is None:
+                    raise _too_large(path)
         return p.read_bytes()
 
     def write_bytes(self, path: str, data: bytes) -> None:
@@ -63,24 +81,47 @@ class ContainerFS:
         else:
             active_containers.add(self.session_id)
 
-    def read_bytes(self, path: str) -> bytes:
-        self._ensure_running()
+    def _exec(self, path: str, script: str, action: str, data: bytes | None = None):
         env = os.environ.copy()
         env["MSH_PATH"] = path
-        script = (
+        prelude = (
             'p=$MSH_PATH; unset MSH_PATH; '
             'case "$p" in "~") p="$HOME" ;; "~/"*) p="$HOME/${p#~/}" ;; esac; '
+        )
+        interactive = [] if data is None else ["-i"]
+        stdin = {"stdin": subprocess.DEVNULL} if data is None else {"input": data}
+        try:
+            return subprocess.run(
+                ["docker", "exec", *interactive, "-e", "MSH_PATH",
+                 self.container_name, "sh", "-c", prelude + script],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=_CONTAINER_TIMEOUT,
+                **stdin,
+            )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"错误：{action}文件 '{path}' 超时（{_CONTAINER_TIMEOUT} 秒）。") from None
+
+    def read_bytes(self, path: str) -> bytes:
+        self._ensure_running()
+        check = (
             'if [ ! -e "$p" ]; then exit 44; fi; '
             'if [ -d "$p" ]; then exit 45; fi; '
-            'cat -- "$p"'
+            'if [ ! -f "$p" ]; then exit 46; fi; '
         )
-        res = subprocess.run(
-            ["docker", "exec", "-e", "MSH_PATH", self.container_name, "sh", "-c", script],
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+        # 超限时只回传文件头，确认是图片后再整体读取
+        limited = (
+            f'if [ "$(stat -L -c %s "$p" 2>/dev/null || echo 0)" -gt {READ_MAX_BYTES} ]; '
+            f'then head -c {_HEADER_BYTES} "$p"; exit 47; fi; '
         )
+        res = self._exec(path, check + limited + 'cat -- "$p"', "读取")
+        if res.returncode == 47:
+            if detect_image_mime(res.stdout) is None:
+                raise _too_large(path)
+            res = self._exec(path, check + 'cat -- "$p"', "读取")
+        if res.returncode == 46:
+            raise RuntimeError(f"错误：'{path}' 不是普通文件。")
         if res.returncode == 44:
             raise FileNotFoundError(f"错误：文件 '{path}' 不存在。")
         if res.returncode == 45:
@@ -92,21 +133,11 @@ class ContainerFS:
 
     def write_bytes(self, path: str, data: bytes) -> None:
         self._ensure_running()
-        env = os.environ.copy()
-        env["MSH_PATH"] = path
         script = (
-            'p=$MSH_PATH; unset MSH_PATH; '
-            'case "$p" in "~") p="$HOME" ;; "~/"*) p="$HOME/${p#~/}" ;; esac; '
             'if [ -d "$p" ]; then exit 45; fi; '
             'mkdir -p -- "$(dirname -- "$p")" && cat > "$p"'
         )
-        res = subprocess.run(
-            ["docker", "exec", "-i", "-e", "MSH_PATH", self.container_name, "sh", "-c", script],
-            env=env,
-            input=data,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+        res = self._exec(path, script, "写入", data=data)
         if res.returncode == 45:
             raise IsADirectoryError(f"错误：'{path}' 是目录而不是文件。")
         if res.returncode != 0:

@@ -74,7 +74,7 @@
 
 ### 3.1 统一活跃进程表（`running_tasks`）
 
-内核集中维护全局字典 `running_tasks: dict[str, asyncio.Task]`，对外提供 `is_running(session_id)` 与 `get_running_sessions()`。无论是人类在 Web UI 发起的对话，还是 `subagent` 工具唤醒的对话，运行期间均登记在册：
+内核集中维护全局字典 `running_tasks: dict[str, asyncio.Task]`，对外提供 `is_running(session_id)` 与 `get_running_sessions()`。外壳层的锁定判定一律用**忙碌**口径：`is_busy(session_id)` / `get_busy_sessions()`（运行中，或在 `sync_callers` 中被同步等待）。无论是人类在 Web UI 发起的对话，还是 `subagent` 工具唤醒的对话，运行期间均登记在册：
 
 - **天然防跨端并发踩踏**：阻止 Web UI 与 Subagent 同时向同一运行中会话发消息、改配置、重命名、回溯或删除。
 - **零索引防环形死锁**：在 `A ➔ B ➔ A` 调用链中，`subagent` 通过 `kernel.is_ancestor()` 沿内存中的 `sync_callers` 与 `background_jobs` 两条链回溯，目标是自身或祖先即拒绝，杜绝自调用、循环死锁与归属成环（不向 `meta.json` 写父子字段）。
@@ -85,7 +85,7 @@
 | --- | --- | --- | --- |
 | `kernel.start(session)` | 同步调用（返回 `Task`） | `webui.py` | 创建后台协程任务立即登记入 `running_tasks` 并挂载 `add_done_callback` 兜底清理，非阻塞返回 |
 | `await kernel.run(session)` | 异步 `await` | `subagent.py` / 未来 `cli.py` | 内部调用 `start(session)` 并等待会话彻底静默（含续跑与后台子任务汇总，见 §3.4）；若外层父任务被取消，自动将取消信号向下穿透给子任务 |
-| `kernel.stop(session_id)` | 同步调用 | `webui.py` | 对 `running_tasks[session_id]` 调用 `task.cancel()` 发送取消信号 |
+| `kernel.stop(session_id)` | 同步调用 | `webui.py` | 对 `running_tasks[session_id]` 调用 `task.cancel()` 发送取消信号；目标空闲但正被同步等待时，补记 `stopped` 中断并结束该等待（不取消其后台后代） |
 
 取消信号的穿透与隔离遵循以下契约：
 
@@ -132,13 +132,18 @@
 | --- | --- |
 | `launch_background(session, parent_id)` | 重置子会话唤醒计数、登记归属并 `start`，不 await |
 | `register_background_job` / `release_background_job` | 登记、转移或撤销归属；原归属方若因此不再有未完子任务，一并结算 |
-| `is_busy` / `is_ancestor` / `has_pending_jobs` | 供 `subagent` 做并发与防环校验 |
+| `is_busy` / `is_ancestor` / `has_pending_jobs` | 供 `subagent` 做并发与防环校验（`is_busy` 同时用于外壳锁定） |
+| `add_sync_caller` / `remove_sync_caller` | 维护同步等待链并广播 `on_running_change` |
+| `rewind_session(session, ui_index)` | 回溯存档，清空队列并广播，移除父会话为本会话、但保留历史中已无 `async_launched` / `queued` 回执的后台归属（不结算） |
 
 **静默结算**（`_settle_background_job`，全程无 `await`）。触发点：`runner` 收尾同步段（在队列续跑判定之后）、首拍前取消兜底、`notification` 入队但未能唤醒目标、归属被撤销或转移。
 
 - 仍在运行（含刚被自身队列续跑）：不结算。
 - 停在 `stopped` / `error` / `max_steps` 或任务异常退出（记 `error`）：立即结算。
 - 正常完成但仍有未结算的后台子任务：暂不结算；后代完工通知唤醒它汇总后再结算。若通知因中断态或唤醒上限无法唤醒它，则按现状结算，避免悬空。
+
+- 正常完成但队列非空（通常因达到 `MAX_AUTO_WAKES` 未消费）：`status` 降级为 `max_steps` 并附说明；`subagent` 空 `prompt` 续跑即可消费。
+- 子会话被删除：不为它投递通知；父会话若因此结束且本应记 `completed`，改记 `stopped` 并说明结论未经汇总。
 
 结算即移除归属，并 `submit(parent_id, {kind: "notification", child_session_id, child_title, status, content})`（`child_title` 为结算时子会话的标题，仅供界面展示，不进入协议轨），`content` 为 `<subagent_notification session_id="…" status="…">` 包裹的结论（注明非用户发言）。投递复用 §3.3：忙时安全边界吸纳、闲时 Idle-Wake、中断态只排队、连续自动唤醒上限 8。父会话已删除则丢弃；`clear_session_state` 同时清理相关归属。
 

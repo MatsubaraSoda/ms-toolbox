@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from ms_toolbox.harness.config import get_sessions_dir
+from ms_toolbox.harness.config import _atomic_write, get_sessions_dir
 from ms_toolbox.harness.tools.utils import to_image_url
 
 # 会话待处理队列文件名（读写逻辑见 queue.py）
@@ -29,6 +29,12 @@ def save_asset_files(assets_dir: Path, files: list[dict]) -> list[dict]:
     return saved
 
 
+def _atomic_write_json(path: Path, data):
+    """同目录临时文件 + os.replace，进程中途被杀也不会留下半截存档"""
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    _atomic_write(path, lambda f: f.write(text))
+
+
 def make_default_title(session_id: str) -> str:
     """将 '20261117_205125_07f55bc3-...' 格式化为默认标题 '11-17 20:51 · 07f55bc3'"""
     return f"{session_id[4:6]}-{session_id[6:8]} {session_id[9:11]}:{session_id[11:13]} · {session_id[16:24]}"
@@ -36,21 +42,26 @@ def make_default_title(session_id: str) -> str:
 
 def list_sessions() -> list[dict]:
     """扫描本地 sessions/ 文件夹，按最后编辑时间从新到旧排序，返回会话 id 与标题列表"""
-    dirs = [d for d in get_sessions_dir().iterdir() if (d / "meta.json").exists()]
-    dirs.sort(
-        key=lambda d: max(
-            (d / "meta.json").stat().st_mtime,
-            (d / "ui_messages.json").stat().st_mtime,
-        ),
-        reverse=True,
-    )
-
-    sessions = []
-    for d in dirs:
-        meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+    found = []
+    for d in get_sessions_dir().iterdir():
+        if not (d / "meta.json").exists():
+            continue
+        try:
+            mtime = max(
+                (d / "meta.json").stat().st_mtime,
+                (d / "ui_messages.json").stat().st_mtime,
+            )
+            meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+            if not isinstance(meta, dict):
+                raise ValueError("meta.json 顶层不是对象")
+        except (OSError, json.JSONDecodeError, KeyError, ValueError) as e:
+            print(f"[Session] 跳过损坏的会话目录 {d.name}: {e}")
+            continue
         title = meta.get("title") or make_default_title(d.name)
-        sessions.append({"id": d.name, "title": title})
-    return sessions
+        found.append((mtime, {"id": d.name, "title": title}))
+
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [session for _, session in found]
 
 
 class Session:
@@ -132,10 +143,7 @@ class Session:
 
         meta["id"] = new_id
         meta["title"] = f"{base} ({max_num + 1})"
-        (new_dir / "meta.json").write_text(
-            json.dumps(meta, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        _atomic_write_json(new_dir / "meta.json", meta)
         return new_id
 
     @classmethod
@@ -159,21 +167,12 @@ class Session:
 
     def save_meta(self):
         """覆盖保存会话元数据与配置 meta.json"""
-        (self.session_dir / "meta.json").write_text(
-            json.dumps(self.meta, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        _atomic_write_json(self.session_dir / "meta.json", self.meta)
 
     def save_messages(self):
         """覆盖保存最新的 ui_messages.json 与 api_messages.json"""
-        (self.session_dir / "ui_messages.json").write_text(
-            json.dumps(self.ui_messages, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        (self.session_dir / "api_messages.json").write_text(
-            json.dumps(self.api_messages, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        _atomic_write_json(self.session_dir / "ui_messages.json", self.ui_messages)
+        _atomic_write_json(self.session_dir / "api_messages.json", self.api_messages)
 
     def save_http(self, request_body: dict, response_body: dict):
         """按五位序号保存单次 HTTP 请求与响应流水（00001.json）"""
@@ -183,10 +182,7 @@ class Session:
             "request": request_body,
             "response": response_body,
         }
-        (self.http_dir / filename).write_text(
-            json.dumps(data, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        _atomic_write_json(self.http_dir / filename, data)
 
     def save_error(self, err_text: str):
         """保存最近一次异常堆栈到 error.txt"""
@@ -250,17 +246,19 @@ class Session:
         self.save_messages()
         return assistant
 
+    def _active_effort(self) -> str:
+        """协议轨当前实际生效的思考强度"""
+        for msg in reversed(self.api_messages):
+            if "configuration_update" in msg:
+                return msg["configuration_update"]["reasoning"]["effort"]
+        return self.meta.get("baseline_effort", "")
+
     def _apply_effort_update(self):
         """发送新提问前，按需延迟注入思考强度变更"""
         baseline = self.meta.get("baseline_effort", "")
         target_effort = self.meta.get("effort", "")
-        active_effort = baseline
-        for msg in reversed(self.api_messages):
-            if "configuration_update" in msg:
-                active_effort = msg["configuration_update"]["reasoning"]["effort"]
-                break
 
-        if baseline and target_effort and target_effort != active_effort:
+        if baseline and target_effort and target_effort != self._active_effort():
             if len(self.api_messages) == 0:
                 self.meta["baseline_effort"] = target_effort
                 self.save_meta()
@@ -313,13 +311,15 @@ class Session:
         self.api_messages.append({"role": "user", "content": user_content})
         self.ui_messages.append(user_ui_msg)
 
-    def rewind(self, ui_index: int) -> str:
-        """撤回到指定 user 消息之前，并返回该条 user 消息的文本内容"""
+    def rewind(self, ui_index: int) -> tuple[str, list[dict]]:
+        """撤回到指定 user 消息之前，并返回该条 user 消息的 (文本, assets)"""
         target_msg = self.ui_messages[ui_index]
         rewind_to = target_msg["rewind_to"]
         content = target_msg["content"]
 
         self.ui_messages = self.ui_messages[:ui_index]
         self.api_messages = self.api_messages[:rewind_to]
+        self.meta["effort"] = self._active_effort()
         self.save_messages()
-        return content
+        self.save_meta()
+        return content, target_msg.get("assets") or []

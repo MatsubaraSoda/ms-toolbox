@@ -86,6 +86,20 @@ def _atomic_write(path: Path, write):
         tmp.unlink(missing_ok=True)
 
 
+def _load_list(path: Path) -> list[dict]:
+    """读取顶层为条目列表的 YAML；空文件与空条目忽略，结构不符抛 RuntimeError"""
+    items = _load_yaml(path)
+    if items is None:
+        return []
+    if not isinstance(items, list):
+        raise RuntimeError(f"配置文件解析异常: {path}（顶层不是列表，每个条目应以 '- ' 开头）")
+    items = [item for item in items if item is not None]
+    for index, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            raise RuntimeError(f"配置文件解析异常: {path}（第 {index} 个条目不是键值映射）")
+    return items
+
+
 def get_harness_config() -> dict:
     """读取 harness/config.yaml，不存在或为空时生成默认文件，并补齐缺失键。
 
@@ -125,11 +139,11 @@ def get_agents() -> list[dict]:
             _atomic_write(agents_yaml, lambda f: None)
             return []
 
-        items = _load_yaml(agents_yaml) or []
+        items = _load_list(agents_yaml)
 
     agents = []
     for item in items:
-        if not item or not item.get("name"):
+        if not item.get("name"):
             continue
 
         agent = {"name": str(item["name"])}
@@ -140,7 +154,10 @@ def get_agents() -> list[dict]:
                     val = ""
                 agent[key] = val
         if "tools" in item:
-            agent["tools"] = list(item["tools"] or [])
+            tools = item["tools"] or []
+            if not isinstance(tools, list):
+                raise RuntimeError(f"配置文件解析异常: {agents_yaml}（{agent['name']} 的 tools 不是列表）")
+            agent["tools"] = list(tools)
         agents.append(agent)
 
     return agents
@@ -155,11 +172,11 @@ def get_subagents() -> dict[str, dict]:
             _atomic_write(subagents_yaml, lambda f: None)
             return {}
 
-        items = _load_yaml(subagents_yaml) or []
+        items = _load_list(subagents_yaml)
 
     subagents = {}
     for item in items:
-        if not item or not item.get("model"):
+        if not item.get("model"):
             continue
 
         model_id = str(item["model"]).strip()

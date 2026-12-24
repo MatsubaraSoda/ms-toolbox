@@ -290,7 +290,13 @@ async def _fetch_non_stream(url: str, headers: dict, request_body: dict) -> dict
     )
     if not response.ok:
         return _http_error_body(response)
-    return response.json()
+    try:
+        return response.json()
+    except ValueError:
+        # 2xx 但返回 HTML 等非 JSON 内容（代理或门户页）：保留状态码与正文开头
+        return {"error": {
+            "message": f"HTTP {response.status_code}: 响应不是合法 JSON: {response.text[:500]}",
+        }}
 
 
 async def _fetch_stream(url: str, headers: dict, request_body: dict, on_delta=None) -> dict:

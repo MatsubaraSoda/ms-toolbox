@@ -221,19 +221,34 @@ async def exec_in_container(
     return ToolError(report) if proc.returncode != 0 else report
 
 
-def stop_container(session_id: str):
-    if session_id not in active_containers:
-        return
+def needs_container_cleanup(
+    session_id: str, old_tools: list[str], new_tools: list[str], workspace_changed: bool
+) -> bool:
+    """配置变更后旧容器是否需要销毁。不能只看 active_containers：服务重启后旧容器仍可能存活"""
+    if workspace_changed:
+        return True
+    return "bash" not in new_tools and ("bash" in old_tools or session_id in active_containers)
 
+
+def stop_container(session_id: str):
+    """无条件 docker rm -f（容器可能由上一个服务进程启动）；不存在或无 docker 时静默"""
     container_name = f"msh-{session_id}"
     cmd = ["docker", "rm", "-f", container_name]
     try:
-        subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30
+        )
     except FileNotFoundError:
         pass
+    except (OSError, subprocess.TimeoutExpired) as e:
+        # 保留在 active_containers 中，退出时再试一次
+        print(f"[Docker] 销毁容器失败: {container_name}: {e}")
+        return
+    else:
+        if result.returncode == 0 and result.stdout.strip():
+            print(f"[Docker] 已销毁容器: {container_name}")
 
     active_containers.discard(session_id)
-    print(f"[Docker] 已销毁容器: {container_name}")
 
 
 def stop_all_containers():
