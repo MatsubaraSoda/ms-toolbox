@@ -105,6 +105,8 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web_se
   解析 `--port` 命令行参数并按需启动 `webui.start_webui(port)`。
 - **`kernel.py`（核心 Agent 循环与全局调度中枢）**
   系统唯一运行中枢（详细调度原语、取消穿透与状态广播见 [内核调度与执行循环契约](./harness/kernel.md)）。集中维护活跃会话表 `running_tasks`，进入循环前通过 `build_request()` 完成模型模态校验与终端互斥检查，发请求前通过 `strip_unsupported_images()` 对纯文本模型执行内存图像块动态降级，并通过 `run_agent_loop()` 驱动 ReAct 循环与状态广播。
+- **`queue.py`（会话统一持久化队列）**
+  读写 `sessions/{session_id}/queue.json`，承接运行中提交的用户消息与后台通知；安全边界吸纳与 Idle-Wake 规则见 [内核调度契约](./harness/kernel.md) §3.3。
 - **`webui.py`（单端口 HTTP + WebSocket 服务与 Web 外壳）**
   利用 `websockets` 的 `process_request` 钩子在单端口上同时托管 `site/` 静态资源、`sessions/` 会话图片与 WebSocket 通信（详细协议与视图架构见 [Web UI 外壳与前端视图契约](./harness/webui.md)）；在更新会话配置移除 `bash`、变更工作区或删除会话时自动触发容器回收。
 - **`llm.py`（大模型 HTTP 通信、SSE 流式组装与模态缓存）**

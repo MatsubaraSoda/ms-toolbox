@@ -14,7 +14,7 @@ from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Response
 
-from ms_toolbox.harness import kernel
+from ms_toolbox.harness import kernel, queue
 from ms_toolbox.harness.config import (
     get_agents,
     get_sessions_dir,
@@ -131,6 +131,14 @@ async def _on_delta(session_id: str, block_type: str, delta: str, seq: int):
     })
 
 
+async def _on_queue_change(session_id: str, items: list[dict]):
+    await broadcast_to_frontend({
+        "type": "queue_state",
+        "session_id": session_id,
+        "queue": items,
+    })
+
+
 async def _on_update(session: Session):
     await broadcast_to_frontend({
         "type": "messages",
@@ -144,21 +152,13 @@ kernel.add_listener(
     on_running_change=_on_running_change,
     on_update=_on_update,
     on_delta=_on_delta,
+    on_queue_change=_on_queue_change,
 )
 
 
-def start_chat(session: Session, prompt: str, files: list[dict] | None):
-    """记录用户提问与附件，并交由内核启动后台 Agent 循环"""
-    session.add_user_message(prompt, files)
-    kernel.start(session)
-
-
 def continue_chat(session: Session) -> bool:
-    """若会话处于中断状态，移除末尾中断块并交由内核继续执行"""
-    if session.pop_interrupt():
-        kernel.start(session)
-        return True
-    return False
+    """续跑中断会话，或消费尚未处理的排队消息"""
+    return kernel.continue_session(session)
 
 
 async def ws_handler(websocket):
@@ -214,6 +214,7 @@ async def ws_handler(websocket):
                     "sessions": list_sessions(),
                     "draft": draft,
                     "draft_seq": draft_seq,
+                    "queue": queue.list_items(session_id),
                 })
 
             elif msg_type == "copy_session":
@@ -268,6 +269,10 @@ async def ws_handler(websocket):
 
                 if session_id in active_containers:
                     await asyncio.to_thread(stop_container, session_id)
+                    # 停容器期间可能有新消息唤醒了会话
+                    if kernel.is_running(session_id):
+                        await send_error(msg_type, "会话正在运行中，无法删除")
+                        continue
 
                 Session.delete(session_id)
                 kernel.clear_session_state(session_id)
@@ -318,7 +323,7 @@ async def ws_handler(websocket):
 
             elif msg_type == "submit_chat":
                 session_id = data.get("session_id")
-                if "content" not in data:
+                if not isinstance(data.get("content"), str):
                     await send_error(msg_type, "缺少消息内容 content")
                     continue
 
@@ -346,17 +351,44 @@ async def ws_handler(websocket):
                         "sessions": list_sessions(),
                         "draft": None,
                         "draft_seq": 0,
+                        "queue": [],
                     })
+                    session_id = session.id
                 else:
                     if not _session_exists(session_id):
                         await send_error(msg_type, f"会话不存在: {session_id}")
                         continue
-                    if kernel.is_running(session_id):
-                        await send_error(msg_type, "会话正在运行中，请等待当前回复完成或点击停止")
-                        continue
-                    session = Session.load(session_id)
 
-                start_chat(session, data["content"], data.get("files"))
+                try:
+                    kernel.submit(session_id, {
+                        "id": data.get("client_id"),
+                        "kind": "user",
+                        "content": data["content"],
+                        "files": data.get("files"),
+                    })
+                except (KeyError, TypeError, ValueError) as e:
+                    await send_error(msg_type, f"附件无法解析: {e}")
+
+            elif msg_type == "withdraw_queued":
+                session_id = data.get("session_id")
+                item_id = data.get("item_id")
+                if not session_id or not item_id:
+                    await send_error(msg_type, "缺少 session_id 或 item_id")
+                    continue
+                if not _session_exists(session_id):
+                    await send_error(msg_type, f"会话不存在: {session_id}")
+                    continue
+
+                item = kernel.withdraw(session_id, item_id)
+                reply = {
+                    "type": "queue_withdrawn",
+                    "session_id": session_id,
+                    "item_id": item_id,
+                    "ok": item is not None,
+                }
+                if item is not None:
+                    reply["item"] = item
+                await send_fn(reply)
 
             elif msg_type == "stop_chat":
                 session_id = data.get("session_id")
@@ -379,7 +411,7 @@ async def ws_handler(websocket):
 
                 session = Session.load(session_id)
                 if not continue_chat(session):
-                    await send_error(msg_type, "当前会话未处于中断状态，无法继续")
+                    await send_error(msg_type, "当前会话未处于中断状态且没有排队消息，无法继续")
 
             elif msg_type == "rewind_session":
                 session_id = data.get("session_id")

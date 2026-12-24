@@ -183,6 +183,10 @@ def create_subagent_tool(workspace_dir: str):
             workspace_changed = Path(old_workspace).resolve() != Path(workspace_dir).resolve()
             if (workspace_changed or "bash" not in session.meta["tools"]) and session_id in active_containers:
                 await asyncio.to_thread(stop_container, session_id)
+                # 停容器期间会话可能已被唤醒，重新核对并读取最新存档
+                if kernel.is_running(session_id):
+                    return f"目标会话 '{session_id}' 当前正在运行中，无法并发调用或调用自身。"
+                session = Session.load(session_id)
 
             if prompt:
                 session.add_user_message(prompt)
@@ -202,6 +206,6 @@ def create_subagent_tool(workspace_dir: str):
             if task and task.cancelling() > 0:
                 raise
 
-        return format_subagent_result(session)
+        return format_subagent_result(Session.load(session.id))
 
     return subagent

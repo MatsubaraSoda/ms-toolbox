@@ -4,7 +4,7 @@ import json
 import time
 import traceback
 
-from ms_toolbox.harness import llm
+from ms_toolbox.harness import llm, queue
 from ms_toolbox.harness.config import get_harness_config
 from ms_toolbox.harness.llm import (
     fetch_llm,
@@ -20,6 +20,13 @@ running_tasks: dict[str, asyncio.Task] = {}
 # 活跃会话流式内存草稿与单调递增序号（session_id -> draft dict / int）
 _session_drafts: dict[str, dict[str, str]] = {}
 _session_seqs: dict[str, int] = {}
+
+# 连续无用户输入时，notification 自动唤醒的次数上限（防自激）
+MAX_AUTO_WAKES = 8
+_auto_wakes: dict[str, int] = {}
+
+# 同步入口调度出的广播任务（持有强引用防止被回收）
+_background_broadcasts: set[asyncio.Task] = set()
 
 # 已挂载的外壳层事件监听器列表
 _listeners: list[dict] = []
@@ -53,14 +60,17 @@ def get_draft(session_id: str) -> tuple[dict[str, str] | None, int]:
 
 
 def clear_session_state(session_id: str):
-    """清理指定会话的草稿与序号缓存（供删除会话时调用）"""
+    """清理指定会话的内存状态与待处理队列（供删除会话时调用）"""
+    queue.clear(session_id)
+    _auto_wakes.pop(session_id, None)
     _session_drafts.pop(session_id, None)
     _session_seqs.pop(session_id, None)
 
 
-def add_listener(on_running_change=None, on_update=None, on_delta=None):
-    """注册外壳层状态监听回调（广播运行集变更、消息落盘与流式增量）"""
+def add_listener(on_running_change=None, on_update=None, on_delta=None, on_queue_change=None):
+    """注册外壳层状态监听回调（广播运行集变更、消息落盘、流式增量与队列变动）"""
     _listeners.append({
+        "on_queue_change": on_queue_change,
         "on_running_change": on_running_change,
         "on_update": on_update,
         "on_delta": on_delta,
@@ -87,6 +97,83 @@ async def _notify_delta(session_id: str, block_type: str, delta: str, seq: int):
                 await listener["on_delta"](session_id, block_type, delta, seq)
             else:
                 await listener["on_delta"](session_id, block_type, delta)
+
+
+async def _notify_queue(session_id: str):
+    for listener in _listeners:
+        if listener.get("on_queue_change"):
+            await listener["on_queue_change"](session_id, queue.list_items(session_id))
+
+
+def _schedule_queue_broadcast(session_id: str):
+    task = asyncio.get_running_loop().create_task(_notify_queue(session_id))
+    _background_broadcasts.add(task)
+    task.add_done_callback(_background_broadcasts.discard)
+
+
+def submit(session_id: str, item: dict) -> dict:
+    """统一入口：同步入队 → 广播 → 按唤醒规则启动，返回规范化后的队列项"""
+    stored = queue.enqueue(session_id, item)
+    _schedule_queue_broadcast(session_id)
+    _wake(session_id, by_user=stored["kind"] == "user")
+    return stored
+
+
+def withdraw(session_id: str, item_id: str) -> dict | None:
+    """撤回尚未消费的队列项；已消费返回 None"""
+    item = queue.withdraw(session_id, item_id)
+    if item is not None:
+        _schedule_queue_broadcast(session_id)
+    return item
+
+
+def _wake(session_id: str, by_user: bool):
+    """空闲会话的唤醒判定。user 总是启动；notification 受中断态与连续次数限制"""
+    if by_user:
+        _auto_wakes.pop(session_id, None)
+    if is_running(session_id):
+        return
+    session = Session.load(session_id)
+    if not by_user:
+        count = _auto_wakes.get(session_id, 0)
+        if session.get_interrupt() is not None or count >= MAX_AUTO_WAKES:
+            return
+        _auto_wakes[session_id] = count + 1
+    start(session)
+
+
+def continue_session(session: Session) -> bool:
+    """手动继续：弹出中断块续跑；无中断但队列非空时也启动消费"""
+    if is_running(session.id):
+        return False
+    if session.pop_interrupt() is None and not queue.list_items(session.id):
+        return False
+    _auto_wakes.pop(session.id, None)
+    start(session)
+    return True
+
+
+def _mark_stopped(session: Session) -> bool:
+    """为被停止但尚未写中断块的会话补记 stopped"""
+    if (
+        not session.ui_messages
+        or session.ui_messages[-1].get("role") != "assistant"
+        or session.get_interrupt() is not None
+    ):
+        return False
+    session.ui_messages[-1]["blocks"].append({"type": "interrupt", "reason": "stopped"})
+    session.save_messages()
+    return True
+
+
+def _is_resumable(session: Session) -> bool:
+    """未吸纳到任何队列项时，判断是否仍有可请求的内容（排队项可能在启动前已被撤回）"""
+    if not session.api_messages or not session.ui_messages:
+        return False
+    if session.ui_messages[-1]["role"] != "assistant" or session.get_interrupt() is not None:
+        return False
+    last = session.api_messages[-1]
+    return last["role"] != "assistant" or bool(last.get("tool_calls"))
 
 
 def is_running(session_id: str) -> bool:
@@ -158,7 +245,7 @@ async def run_agent_loop(
     raw_steps = get_harness_config().get("max_steps")
     max_steps = 5 if raw_steps in (None, "") else int(raw_steps)
 
-    ui_assistant = session.ui_messages[-1]
+    ui_assistant: dict | None = None
     pending_tool_calls: list[tuple[dict, dict]] = []
     pending_user_content: list[dict] = []
     active_tool_block: dict | None = None
@@ -170,7 +257,33 @@ async def run_agent_loop(
             await on_update()
 
     step = 0
+
+    async def drain_queue() -> bool:
+        """安全边界吸纳队列。只能在协议轨没有悬空 tool_calls 时调用"""
+        nonlocal ui_assistant, step
+
+        def commit(items: list[dict]):
+            nonlocal ui_assistant
+            ui_assistant = session.add_queued_messages(items)
+
+        items = queue.drain(session.id, commit)
+        if not items:
+            return False
+        if any(item["kind"] == "user" for item in items):
+            step = 0
+            _auto_wakes.pop(session.id, None)
+        await _notify_queue(session.id)
+        if on_update:
+            await on_update()
+        return True
+
     try:
+        # 边界 (a)：首次请求前吸纳（早于 build_request，因吸纳可能刷新 meta.baseline_effort）
+        if not await drain_queue():
+            if not _is_resumable(session):
+                return
+            ui_assistant = session.ui_messages[-1]
+
         # 进入主循环与发送网络请求前先校验模型与工具表（如 OpenRouter 模型名存在性、pwsh 与 bash 互斥）；
         # 校验不通过则直接记录 error 中断并提前返回，不浪费 API 请求
         try:
@@ -304,6 +417,10 @@ async def run_agent_loop(
             _clear_draft(session.id)
 
             if "tool_calls" not in assistant_message:
+                # 边界 (c)：本应结束时队列非空则续跑；仅剩通知且步数用尽时交给收尾唤醒
+                within_limit = max_steps <= 0 or step < max_steps
+                if (within_limit or queue.has_user_item(session.id)) and await drain_queue():
+                    continue
                 break
 
             await save_and_update()
@@ -386,13 +503,16 @@ async def run_agent_loop(
 
                 await save_and_update()
 
-            if max_steps > 0 and step >= max_steps:
+            if max_steps > 0 and step >= max_steps and not queue.has_user_item(session.id):
                 # reason="max_steps": 本轮工具已执行完毕，但连续循环步数达到 max_steps 上限
                 ui_assistant["blocks"].append({
                     "type": "interrupt",
                     "reason": "max_steps",
                 })
                 break
+
+            # 边界 (b)：本轮 tool 消息（及借道 user 消息）已全部落盘
+            await drain_queue()
 
     except asyncio.CancelledError:
         _clear_draft(session.id)
@@ -439,7 +559,10 @@ async def run_agent_loop(
 
 
 def start(session: Session) -> asyncio.Task:
-    """非阻塞启动指定会话的后台任务并登记到 running_tasks（供 Web UI 等异步入口调用）"""
+    """非阻塞启动指定会话的后台任务并登记到 running_tasks；已在运行则返回现有任务"""
+    if session.id in running_tasks:
+        return running_tasks[session.id]
+
     async def handle_delta(block_type: str, delta: str, seq: int):
         await _notify_delta(session.id, block_type, delta, seq)
 
@@ -450,6 +573,7 @@ def start(session: Session) -> asyncio.Task:
 
     async def runner():
         nonlocal cleaned
+        finished = False
         try:
             await _notify_running_change()
             await handle_update()
@@ -458,11 +582,21 @@ def start(session: Session) -> asyncio.Task:
                 on_delta=handle_delta,
                 on_update=handle_update,
             )
+            finished = True
         finally:
+            # 从这里到唤醒复查之间不得插入 await，否则收尾瞬间入队的消息会漏掉
             _clear_draft(session.id)
+            stopped = task.cancelling() > 0
+            marked = stopped and _mark_stopped(session)
             if running_tasks.get(session.id) is task:
                 running_tasks.pop(session.id, None)
+                if finished and not stopped and session.get_interrupt() is None:
+                    items = queue.list_items(session.id)
+                    if items:
+                        _wake(session.id, by_user=any(i["kind"] == "user" for i in items))
             cleaned = True
+            if marked:
+                await handle_update()
             await _notify_running_change()
 
     task = asyncio.create_task(runner())
@@ -472,17 +606,9 @@ def start(session: Session) -> asyncio.Task:
         if running_tasks.get(session.id) is done_task:
             running_tasks.pop(session.id, None)
         if not cleaned:
-            if (
-                done_task.cancelled()
-                and session.ui_messages
-                and session.ui_messages[-1].get("role") == "assistant"
-                and session.get_interrupt() is None
-            ):
-                session.ui_messages[-1]["blocks"].append({
-                    "type": "interrupt",
-                    "reason": "stopped",
-                })
-                session.save_messages()
+            # 首拍前即被取消：runner 的 finally 从未执行
+            if done_task.cancelled() and session.id not in running_tasks:
+                _mark_stopped(session)
 
             async def _flush_callbacks():
                 try:
@@ -502,15 +628,28 @@ def start(session: Session) -> asyncio.Task:
 
 
 async def run(session: Session):
-    """启动并等待指定会话执行完毕，支持父任务取消信号向下穿透（供 Subagent / CLI 调用）"""
+    """启动并等待指定会话彻底静默（含收尾瞬间续跑的新任务），父任务取消向下穿透。
+
+    续跑任务使用从磁盘重读的 Session 实例，调用方应在返回后重新 Session.load。
+    """
     task = start(session)
-    try:
-        await task
-    except asyncio.CancelledError:
-        if not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-        raise
+    while True:
+        try:
+            await task
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling() > 0:
+                pending = running_tasks.get(session.id)
+                if pending and not pending.done():
+                    pending.cancel()
+                    try:
+                        await pending
+                    except asyncio.CancelledError:
+                        pass
+                raise
+            # 仅子会话被单独停止：若随后又被新消息唤醒则继续等待
+            if running_tasks.get(session.id) in (None, task):
+                raise
+        follow_up = running_tasks.get(session.id)
+        if follow_up is None or follow_up is task:
+            return
+        task = follow_up

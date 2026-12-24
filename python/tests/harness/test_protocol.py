@@ -543,7 +543,6 @@ def test_ws_rejected_operations_return_error(
                         },
                     },
                     {"type": "rewind_session", "session_id": session.id, "ui_index": 0},
-                    {"type": "submit_chat", "session_id": session.id, "content": "并发发送"},
                 ]
                 for req in rejected_requests:
                     await ws.send(json.dumps(req))

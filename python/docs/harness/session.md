@@ -22,6 +22,7 @@
 | `meta.json` | `save_meta()`（创建、改名或更新配置时覆盖保存） | **会话元数据与配置**：平铺保存 `id`、`title` 与会话级模型/工具/环境参数 |
 | `ui_messages.json` | `save_messages()`（每次消息或状态变更覆盖保存） | **前端渲染轨**：纯消息列表（`list[dict]`），供外壳界面展示思考、工具、正文与中断块 |
 | `api_messages.json` | `save_messages()`（每次消息或状态变更覆盖保存） | **模型协议轨**：纯历史消息列表（`list[dict]`），供内核组装 `chat/completions` 请求 |
+| `queue.json` | 由 `queue.py` 原子覆盖；队列为空时删除 | 尚未被模型吸纳的排队消息（见 kernel.md §3.3）；`copy` 的副本不继承，`delete` 随目录移除 |
 | `assets/` | 首次上传或粘贴图片附件时创建 | 存放当前会话独立的图片附件文件，统一重命名为 `{uuid4}.{ext}`，通过 HTTP `/sessions/{session_id}/assets/{filename}` 暴露预览 |
 | `pwsh_outputs/` | `pwsh` 工具单次输出超过 `shell_max_output_chars`（默认 `50000`）触发截断时懒创建 | 按五位递增序号存放未截断的宿主机完整命令输出（如 `00001.txt`，UTF-8 无 BOM），并在截断提示中向模型返回该宿主机文件绝对路径 |
 | `bash_outputs/` | `bash` 工具单次输出超过 `shell_max_output_chars`（默认 `50000`）触发截断时懒创建 | 按宿主机侧五位递增序号留档完整命令输出（如 `00001.txt`），同时按相同序号同步写入容器内 `/tmp/bash_outputs/00001.txt`（截断提示中向模型返回容器侧路径以便直接回读） |
@@ -71,6 +72,8 @@
 | `user` | 每轮调用 `add_user_message()` 追加一条 | `role`, `content` (`str`), `rewind_to` (`int`), `assets` (`list[dict]`, 可选) | `rewind_to` 记录追加前 `api_messages` 的长度；若有图片附件，`assets` 元素为 `{"saved_name": str, "orig_name": str}` |
 | `assistant` | 紧跟每条 `user` 消息一并初始化占位 | `role`, `blocks` (`list[dict]`) | 单轮 Agent 多步循环产生的所有思考、工具调用、正文与中断状态均按序追加进同一个 `blocks` 数组 |
 
+排队消息经 `add_queued_messages(items)` 写入：多条连续 `user` 消息后只接**一个** `assistant` 占位（末尾无任何 block 的旧占位会先移除）。这些条目额外带 `client_id`（队列项 `id`）；通知项另带 `kind: "subagent_notification"`、`child_session_id`、`status`，协议轨中仍是普通 `role: "user"` 文本。无法读取的图片附件在协议轨降级为文字说明。
+
 ### 3.2 `assistant.blocks` 四类内容块与中断接口契约
 
 内核 `kernel.py` 写入与前端 `message-list.js` 渲染严格对齐以下 4 种 `block.type`：
@@ -108,7 +111,7 @@
 
 ### `rewind_to` 锚点截断机制
 
-1. **打锚点**：每次调用 `Session.add_user_message()`（清理旧中断块之后、**按需插入本轮 `configuration_update` 与追加 `user` 消息之前**），将当前 `len(self.api_messages)` 记录到该条 UI `user` 消息的 `"rewind_to"` 字段中。
+1. **打锚点**：每次调用 `Session.add_user_message()`（`add_queued_messages()` 对每条消息同样逐条记录，回溯到任意一条都精确截断）（清理旧中断块之后、**按需插入本轮 `configuration_update` 与追加 `user` 消息之前**），将当前 `len(self.api_messages)` 记录到该条 UI `user` 消息的 `"rewind_to"` 字段中。
 2. **双轨同步截断**：当触发 `Session.rewind(ui_index)` 时，读取目标 `user` 消息的 `rewind_to` 索引并同步切片落盘：
    - `self.ui_messages = self.ui_messages[:ui_index]`
    - `self.api_messages = self.api_messages[:rewind_to]`

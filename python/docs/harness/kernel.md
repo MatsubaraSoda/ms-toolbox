@@ -78,16 +78,45 @@
 
 ---
 
+### 3.3 会话统一队列与 Idle-Wake（`queue.py` + `kernel.py`）
+
+**队列项**：`{id, kind: "user"|"notification", content, assets?, child_session_id?, status?, created_at}`，持久化于 `sessions/<id>/queue.json`（空队列即删除文件），与运行中的 `Session` 实例互不争写。`id` 取前端 `client_id`，缺省生成 uuid；同 `id` 仍在排队时重复提交幂等。base64 附件 `files` 在入队时落盘到 `assets/`，队列只存 `{saved_name, orig_name}`。队列函数全部同步，仅在事件循环线程调用。
+
+**入口**：`kernel.submit(session_id, item)`（同步入队 → 调度广播 → 按规则唤醒）、`kernel.withdraw(session_id, item_id)`（已消费返回 `None`）、`kernel.continue_session(session)`。
+
+**安全边界**：只在以下三处吸纳，绝不插在 `assistant(tool_calls)` 与 `tool` 之间：
+
+- (a) 任务启动、首次请求前（早于 `build_request`）；若没吸纳到任何项且会话无可续跑内容（例如排队项已被撤回），直接结束不发请求。
+- (b) 本轮全部 `tool` 消息及借道 `user` 消息落盘后、下次请求前。
+- (c) 模型无 `tool_calls` 本应结束时，队列非空则续跑。
+
+每次全量取出（`user` 在前、`notification` 在后，同类保序），经 `Session.add_queued_messages()` 落盘后才清空队列。含 `user` 项时步数与自动唤醒计数清零；纯 `notification` 不清零步数：步数用尽时，(b) 记 `max_steps` 中断并保留队列，(c) 正常结束并交给收尾唤醒。
+
+**唤醒规则**：
+
+| 触发 | 行为 |
+| --- | --- |
+| `user` 入队且空闲 | 重置计数并启动（吸纳时清掉旧中断） |
+| `notification` 入队且空闲 | 无中断且连续自动唤醒 `< MAX_AUTO_WAKES`（8）才启动，否则只排队 |
+| 任务正常收尾且队列非空 | `runner` 的 `finally` 在无 `await` 的同步段内 pop 并复查：有 `user` 项直接启动，否则按 `notification` 规则 |
+| 被 Stop / `error` / `max_steps` / 任务异常 | 队列原样保留，不自动唤醒 |
+| `continue_session` | 弹出中断块，或无中断但队列非空时启动，并重置计数 |
+
+自动唤醒计数仅存内存。任务被取消时（含吸纳前被停止），末尾 assistant 一律补记 `stopped`。`kernel.start` 对运行中会话返回现有任务；`kernel.run` 会一直等到该会话彻底静默（含收尾续跑的新任务），续跑任务使用磁盘新实例，调用方须重新 `Session.load` 取结果。
+
+---
+
 ## 4. 外壳事件广播与三端中断对称契约
 
 ### 4.1 监听器钩子（`kernel.add_listener`）
 
-外壳层通过 `kernel.add_listener(on_running_change=..., on_update=..., on_delta=...)` 挂载异步回调，内核在三个生命周期节点自动向所有外壳广播：
+外壳层通过 `kernel.add_listener(on_running_change=..., on_update=..., on_delta=..., on_queue_change=...)` 挂载异步回调，内核在各生命周期节点自动向所有外壳广播：
 
 | 回调钩子 | 触发时机 | Web UI 消费效果示例 |
 | --- | --- | --- |
 | `on_running_change()` | 任务登记入 `running_tasks` 首拍，以及任务结束移出 `finally` 时 | 实时刷新左侧边栏运行指示灯与输入框/配置栏禁用态 |
 | `on_update(session)` | 任务启动首帧（落盘用户提问后），以及每次 `save_messages()` 后 | 左侧边栏**立即浮现新创建的 Subagent 子会话**，并增量同步消息块 |
+| `on_queue_change(session_id, queue)` | 入队、撤回、吸纳后 | 广播排队列表全量 |
 | `on_delta(session_id, block_type, delta, seq)` | `fetch_llm` 流式吐出 `thought` 或 `text` 增量时 | 人类在左侧边栏点开任意运行中的主/子会话，即可实时观看流式打字输出，并通过 `seq` 与 `get_draft()` 去重对齐 |
 
 ### 4.2 三端 `interrupt` 中断状态对称消费矩阵
@@ -97,5 +126,5 @@
 | 场景 | Web UI（图形交互） | Subagent 工具（参数驱动） | 未来 CLI（命令交互） |
 | --- | --- | --- | --- |
 | **循环结束检查** | 末尾为 `interrupt` 时渲染提示框与「继续执行 / 点击重试」按钮 | `get_interrupt()` 为 `None` 提取末尾 `text` 汇报；非空则返回对应 `status` 与续跑指引 | `get_interrupt()` 非空时打印中断原因，提示输入 `/continue` |
-| **原地恢复继续** | 点击按钮 ➔ `if session.pop_interrupt(): kernel.start(session)` | `session_id` 非空且 `prompt=""` ➔ 校验 `get_interrupt()` 后 `pop_interrupt()` ➔ `await kernel.run(session)` | 输入 `/continue` ➔ 校验 `get_interrupt()` 后 `pop_interrupt()` ➔ `await kernel.run(session)` |
-| **放弃恢复直接提问** | 输入框发新消息 ➔ `add_user_message`（自动清旧中断）➔ `kernel.start(session)` | `session_id` 与 `prompt` 均非空 ➔ `add_user_message`（自动清旧中断）➔ `await kernel.run(session)` | 直接输入新文本 ➔ `add_user_message`（自动清旧中断）➔ `await kernel.run(session)` |
+| **原地恢复继续** | 点击按钮 ➔ `kernel.continue_session(session)` | `session_id` 非空且 `prompt=""` ➔ 校验 `get_interrupt()` 后 `pop_interrupt()` ➔ `await kernel.run(session)` | 输入 `/continue` ➔ 校验 `get_interrupt()` 后 `pop_interrupt()` ➔ `await kernel.run(session)` |
+| **放弃恢复直接提问** | 输入框发新消息 ➔ `kernel.submit`（吸纳时自动清旧中断） | `session_id` 与 `prompt` 均非空 ➔ `add_user_message`（自动清旧中断）➔ `await kernel.run(session)` | 直接输入新文本 ➔ `add_user_message`（自动清旧中断）➔ `await kernel.run(session)` |

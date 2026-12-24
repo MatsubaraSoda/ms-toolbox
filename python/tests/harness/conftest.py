@@ -114,6 +114,7 @@ def isolated_msh_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     kernel.running_tasks.clear()
     kernel._session_drafts.clear()
     kernel._session_seqs.clear()
+    kernel._auto_wakes.clear()
 
     # 预先填充默认测试模型模态，避免测试期间向外网请求 OpenRouter /models
     llm.MODEL_MODALITIES.clear()

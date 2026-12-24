@@ -9,6 +9,25 @@ from pathlib import Path
 from ms_toolbox.harness.config import get_sessions_dir
 from ms_toolbox.harness.tools.utils import to_image_url
 
+# 会话待处理队列文件名（读写逻辑见 queue.py）
+QUEUE_FILENAME = "queue.json"
+
+
+def save_asset_files(assets_dir: Path, files: list[dict]) -> list[dict]:
+    """将前端传来的 Base64 文件落盘到指定 assets/ 目录，返回文件元数据"""
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    saved = []
+    for f in files:
+        suffix = Path(f["name"]).suffix or ".png"
+        saved_name = f"{uuid.uuid4()}{suffix}"
+        _, b64_data = f["data_url"].split(",", 1)
+        (assets_dir / saved_name).write_bytes(base64.b64decode(b64_data))
+        saved.append({
+            "saved_name": saved_name,
+            "orig_name": f["name"],
+        })
+    return saved
+
 
 def make_default_title(session_id: str) -> str:
     """将 '20261117_205125_07f55bc3-...' 格式化为默认标题 '11-17 20:51 · 07f55bc3'"""
@@ -108,6 +127,8 @@ class Session:
         new_dir = sessions_dir / new_id
 
         shutil.copytree(source_dir, new_dir)
+        # 待处理队列属于原会话，副本不继承
+        (new_dir / QUEUE_FILENAME).unlink(missing_ok=True)
 
         meta["id"] = new_id
         meta["title"] = f"{base} ({max_num + 1})"
@@ -173,18 +194,7 @@ class Session:
 
     def save_assets(self, files: list[dict]) -> list[dict]:
         """将前端传来的 Base64 文件落盘到 assets/ 目录，返回文件元数据"""
-        self.assets_dir.mkdir(parents=True, exist_ok=True)
-        saved = []
-        for f in files:
-            suffix = Path(f["name"]).suffix or ".png"
-            saved_name = f"{uuid.uuid4()}{suffix}"
-            _, b64_data = f["data_url"].split(",", 1)
-            (self.assets_dir / saved_name).write_bytes(base64.b64decode(b64_data))
-            saved.append({
-                "saved_name": saved_name,
-                "orig_name": f["name"],
-            })
-        return saved
+        return save_asset_files(self.assets_dir, files)
 
     def get_interrupt(self) -> dict | None:
         """若末尾 assistant 消息处于中断状态则返回该 interrupt 块，否则返回 None"""
@@ -207,7 +217,38 @@ class Session:
         """清理可能残留的旧中断块，保存附件并向双轨消息列表追加用户提问与空 assistant 占位"""
         self.pop_interrupt()
         rewind_to = len(self.api_messages)
+        self._apply_effort_update()
+        assets = self.save_assets(files) if files else []
+        self._append_user(prompt, assets, rewind_to)
+        self.ui_messages.append({"role": "assistant", "blocks": []})
+        self.save_messages()
 
+    def add_queued_messages(self, items: list[dict]) -> dict:
+        """按序写入一批队列项，末尾仅追加一个 assistant 占位并返回它"""
+        self.pop_interrupt()
+        # 尚无任何输出的旧占位直接收掉，让连续的 user 消息共享下面这一个占位
+        last = self.ui_messages[-1] if self.ui_messages else None
+        if last and last["role"] == "assistant" and not last["blocks"]:
+            self.ui_messages.pop()
+
+        for index, item in enumerate(items):
+            rewind_to = len(self.api_messages)
+            if index == 0:
+                self._apply_effort_update()
+            extra = {"client_id": item["id"]}
+            if item["kind"] == "notification":
+                extra["kind"] = "subagent_notification"
+                extra["child_session_id"] = item.get("child_session_id")
+                extra["status"] = item.get("status")
+            self._append_user(item["content"], item.get("assets") or [], rewind_to, extra)
+
+        assistant = {"role": "assistant", "blocks": []}
+        self.ui_messages.append(assistant)
+        self.save_messages()
+        return assistant
+
+    def _apply_effort_update(self):
+        """发送新提问前，按需延迟注入思考强度变更"""
         baseline = self.meta.get("baseline_effort", "")
         target_effort = self.meta.get("effort", "")
         active_effort = baseline
@@ -229,6 +270,14 @@ class Session:
                     },
                 })
 
+    def _append_user(
+        self,
+        prompt: str,
+        assets: list[dict],
+        rewind_to: int,
+        extra: dict | None = None,
+    ):
+        """向双轨追加一条 user 消息（不含 assistant 占位、不落盘）"""
         user_content = []
         if prompt:
             user_content.append({"type": "text", "text": prompt})
@@ -237,22 +286,29 @@ class Session:
             "role": "user",
             "content": prompt,
             "rewind_to": rewind_to,
+            **(extra or {}),
         }
 
-        if files:
-            saved_assets = self.save_assets(files)
-            user_ui_msg["assets"] = saved_assets
-            for asset in saved_assets:
+        if assets:
+            user_ui_msg["assets"] = assets
+            for asset in assets:
                 img_path = (self.assets_dir / asset["saved_name"]).as_posix()
+                try:
+                    url = to_image_url(img_path)
+                except Exception:
+                    # 损坏附件降级为文字说明，避免整批排队消息永远无法被吸纳
+                    user_content.append({
+                        "type": "text",
+                        "text": f"(附件读取失败: {asset['orig_name']})",
+                    })
+                    continue
                 user_content.append({
                     "type": "image_url",
-                    "image_url": {"url": to_image_url(img_path), "detail": "auto"},
+                    "image_url": {"url": url, "detail": "auto"},
                 })
 
         self.api_messages.append({"role": "user", "content": user_content})
         self.ui_messages.append(user_ui_msg)
-        self.ui_messages.append({"role": "assistant", "blocks": []})
-        self.save_messages()
 
     def rewind(self, ui_index: int) -> str:
         """撤回到指定 user 消息之前，并返回该条 user 消息的文本内容"""
