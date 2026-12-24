@@ -22,7 +22,7 @@
 工具函数不继承任何基类，由 `kernel.py` 通过 `inspect.iscoroutinefunction` 自动分流：
 
 - **普通同步函数（`def`）**：适用于文件 I/O、子进程执行或同步 HTTP 请求，内核统一通过 `asyncio.to_thread()` 放入工作线程执行，不阻塞事件循环。
-- **异步协程函数（`async def`）**：适用于直接调度内核协程的工具（如 `subagent`），内核直接在当前事件循环中 `await` 调用。
+- **异步协程函数（`async def`）**：适用于直接调度内核协程的工具（`subagent`）以及必须响应停止的长耗时命令（`pwsh`、`bash`），内核直接在当前事件循环中 `await` 调用。同步工具被停止时只能放弃等待，线程本身仍会跑完，因此会启动子进程的工具应写成协程，并在 `CancelledError` 时自行清理。
 - **上下文闭包注入**：大模型无需感知的会话级环境参数（如文件系统后端实例 `fs`、`container_id`、`workspace_dir`、`pwsh_outputs_dir`、`bash_outputs_dir`、`model_id`、`supports_image`），统一通过外层工厂函数（如 `create_fs_tools(...)`、`create_pwsh_tool(...)`）以闭包形式绑定，**不出现在工具函数的形参列表中**，保证暴露给模型的 Schema 最简正交。
 
 ### 1.3 Google 风格 Docstring 契约
@@ -30,7 +30,7 @@
 `tools/utils.py` 中的 `function_to_tool(func)` 使用 `docstring_parser` 直接解析函数的 `__doc__` 生成 OpenAI Function Calling JSON Schema：
 
 ```python
-def pwsh(command: str, timeout: int = 30) -> str:
+async def pwsh(command: str, timeout: int = 30) -> str:
     """在当前工作区所在的 Windows 宿主机上执行 PowerShell 7 (pwsh) 命令。
 
     Args:
@@ -57,7 +57,11 @@ def pwsh(command: str, timeout: int = 30) -> str:
 
 ### 2.1 错误反馈原则（个人自用 Harness 沟通风格）
 
-- **预期内的业务错误（直接返回 `str`）**：如文件不存在、`edit` 的 `old_str` 未命中或命中多次、未知二进制文件拦截、命令执行超时等，直接返回清晰的中文提示字符串，引导模型修正参数或换用合适命令。
+- **预期内的业务错误（返回 `ToolError`）**：`ToolError` 是 `str` 子类（定义于 `tools/utils.py`），模型收到的文本不变，内核据此把 UI 工具块标为 `failed`。不按文本前缀猜测，失败分支须显式返回：
+  - `read` / `write` / `edit`：所有 `错误：…` 分支（`read` 对不支持图像模型的 `提示：…` 不算失败）；
+  - `pwsh` / `bash`：启动失败、超时、前台命令 `exit_code != 0`（文本格式不变）、`bash` 后台启动失败；
+  - `web_search` / `web_fetch`：配置缺失、不支持的 provider、HTTP / 网络错误、抓取失败；
+  - `subagent`：所有前置校验拒绝，以及回执 `status: error`（查阅手册、`completed`、`async_launched`、`queued`、`running`、`stopped`、`max_steps` 不算失败）。
 - **配置缺失或编排边界不确定（第一人称沟通引导）**：针对个人项目唯一开发者兼使用者的定位，当遇到用户配置缺失（如 `subagents.yaml` 为空、`skills_dir` 目录不存在）或编排决策模糊（如 `subagent` 模型未配置、环境冲突）时，提示语采用第一人称（“我”指代用户本人），明确引导主 Agent 先查手册或**直接停止硬凑、停下来与“我”讨论汇报**。
 - **非预期的代码异常（`kernel.py` 兜底捕获）**：若工具函数内部抛出未捕获异常，`kernel.py` 捕获完整 Traceback 回传给模型，指示其区分传参错误（修正重试）与 Harness 自身 Python 代码 Bug（立即停止并向“我”汇报）。
 
@@ -108,16 +112,17 @@ def pwsh(command: str, timeout: int = 30) -> str:
 3. **`pwsh` 专属细节**：
    - 尾部自动追加 `if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }` 确保外部程序非零退出码与 Cmdlet 错误可靠透传；
    - 注入无 BOM UTF-8 控制台编码与 `NO_COLOR=1`，Python 侧 `decode_bytes()` 支持按行从 UTF-8 降级至 GBK 解码；
-   - 超时捕获后通过 `taskkill /F /T /PID` 连根强杀整棵子进程树并抢救已输出内容。
+   - 超时捕获后通过 `taskkill /F /T /PID` 连根强杀整棵子进程树并抢救已输出内容；手动停止（`CancelledError`）时同样强杀整棵进程树后继续向上抛出。
 4. **`bash` 专属细节**：
    - 容器挂载当前工作区至 `/workspace`（及可选全局 `skills_dir` 至 `/skills`），在取消勾选 `bash`、工作区变更、删除会话或 `msh` 退出时自动 `docker rm -f` 销毁；
+   - 前台命令被停止时，除终止 `docker exec` 客户端外，还会在容器内按该次命令注入的环境变量 `MSH_EXEC_ID` 扫描 `/proc` 并 `kill -9` 全部后代进程（含 `setsid` / `nohup` 派生者，不落 PID 文件，要求镜像提供 `tr` 与 `grep`）；`background=True` 启动的进程不受影响；
    - `background=True` 时通过子 Shell `(__msh_c=$MSH_CMD; unset MSH_CMD; eval -- "$__msh_c") > /tmp/bg_<hex>.log 2>&1` 完整捕获多语句后台输出；
    - 超长输出以宿主机 `sessions/<id>/bash_outputs/00001.txt` 的自增序号为准留档，并同步写入容器 `/tmp/bash_outputs/00001.txt`（向容器内模型返回容器侧路径）；
    - 通过镜像构建约定 `COPY Dockerfile /etc/Dockerfile` 与简短 Docstring，零常驻 Token 引导模型按需自省环境配方并利用容器原生 `/tmp` 加速高频小文件 I/O。
 
 ### 3.3 独立联网工具契约（`tools/web.py`）
 
-`web_search(query)` 与 `web_fetch(url)` 作为两个完全独立的扁平工具暴露（分别返回 JSON 数组摘要与 Markdown 网页正文），直接运行在 Harness 宿主进程中调用底层提供商接口（当前支持 Tavily），不受当前会话终端环境（`pwsh` / `bash`）影响。
+`web_search(query)` 与 `web_fetch(url)` 作为两个完全独立的扁平工具暴露（分别返回 JSON 数组摘要与 Markdown 网页正文），直接运行在 Harness 宿主进程中调用底层提供商接口（当前支持 Tavily），不受当前会话终端环境（`pwsh` / `bash`）影响。请求超时 30 秒，任何失败都返回 `ToolError("错误：…")` 而不抛异常。
 
 ### 3.4 `subagent` 空参懒加载手册与跨环境编排契约（`tools/subagent.py`）
 

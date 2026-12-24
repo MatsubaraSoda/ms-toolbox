@@ -1,11 +1,8 @@
 import asyncio
-import ctypes
 import json
-import sys
 import traceback
 from http import HTTPStatus
 from pathlib import Path
-from tkinter import Tk, filedialog
 from urllib.parse import unquote, urlparse, urlsplit
 
 from websockets.asyncio.server import serve
@@ -17,10 +14,9 @@ from ms_toolbox.harness import kernel, queue
 from ms_toolbox.harness.config import (
     get_agents,
     get_sessions_dir,
-    open_agents,
-    open_config,
+    open_harness_dir,
 )
-from ms_toolbox.harness.session import Session, list_sessions
+from ms_toolbox.harness.session import Session, list_sessions, make_default_title
 from ms_toolbox.harness.tools import BUILTIN_TOOLS
 from ms_toolbox.harness.tools.bash import (
     active_containers,
@@ -145,17 +141,14 @@ def serve_site(_, request):
         return _http_response(HTTPStatus.OK, _CONTENT_TYPES[".html"], _MISSING_BUILD_PAGE.encode())
     return _error_response(HTTPStatus.NOT_FOUND)
 
-def pick_directory() -> str:
-    """弹出系统原生文件夹选择框并返回所选路径"""
-    if sys.platform == "win32":
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+def _pop_title(data: dict, cfg: dict) -> str | None:
+    """取出可选的会话标题（顶层优先于 config 内附带值），未提供返回 None。
 
-    root = Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
-    path = filedialog.askdirectory()
-    root.destroy()
-    return path
+    必须从 config 中摘除，避免 title 混入会话配置。
+    """
+    nested = cfg.pop("title", None)
+    title = data["title"] if "title" in data else nested
+    return title.strip() if isinstance(title, str) else None
 
 
 async def send_to_frontend(websocket, data: dict):
@@ -371,9 +364,13 @@ async def ws_handler(websocket):
                     continue
 
                 cfg["workspace_dir"] = workspace_dir
+                title = _pop_title(data, cfg)
                 session = Session.load(session_id)
                 old_workspace = session.meta["workspace_dir"]
                 session.update_config(cfg)
+                if title is not None:
+                    # 传空串即恢复默认标题
+                    session.rename(title or make_default_title(session_id))
 
                 workspace_changed = Path(old_workspace).resolve() != Path(workspace_dir).resolve()
                 if (workspace_changed or "bash" not in session.meta["tools"]) and session_id in active_containers:
@@ -383,6 +380,7 @@ async def ws_handler(websocket):
                     "type": "config_updated",
                     "session_id": session_id,
                     "meta": session.meta,
+                    "sessions": list_sessions(),
                 })
 
             elif msg_type == "submit_chat":
@@ -406,7 +404,8 @@ async def ws_handler(websocket):
                         continue
 
                     cfg["workspace_dir"] = workspace_dir
-                    session = Session.create(cfg)
+                    title = _pop_title(data, cfg)
+                    session = Session.create(cfg, title=title or "")
                     await send_fn({
                         "type": "session_loaded",
                         "session_id": session.id,
@@ -507,19 +506,11 @@ async def ws_handler(websocket):
                     "sessions": list_sessions(),
                 })
 
-            elif msg_type == "pick_dir":
-                path = await asyncio.to_thread(pick_directory)
-                if path:
-                    await send_fn({
-                        "type": "dir_picked",
-                        "path": path,
-                    })
-
-            elif msg_type == "open_settings":
-                open_config()
-
-            elif msg_type == "open_agents":
-                open_agents()
+            elif msg_type == "open_app_dir":
+                try:
+                    open_harness_dir()
+                except OSError as e:
+                    await send_error(msg_type, f"无法打开应用目录: {e}")
 
             elif msg_type == "reload_agents":
                 await send_fn({

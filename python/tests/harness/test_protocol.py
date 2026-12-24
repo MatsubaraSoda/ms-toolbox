@@ -273,7 +273,7 @@ def test_tool_cancel_updates_running_block_in_place_and_failed_statuses(
     asyncio.run(run_case())
 
 
-def test_tool_unknown_and_exception_set_failed_while_business_error_completed(
+def test_tool_unknown_exception_and_business_error_set_failed(
     fake_llm,
     make_session,
     monkeypatch: pytest.MonkeyPatch,
@@ -311,9 +311,9 @@ def test_tool_unknown_and_exception_set_failed_while_business_error_completed(
         assert tool_blocks[1]["status"] == "failed"
         assert "disk boom" in tool_blocks[1]["result"]
 
-        # read 返回“文件不存在”等业务错误文本，工具本身正常返回 -> completed
+        # read 返回“文件不存在”的 ToolError，工具本身正常返回 -> failed
         assert tool_blocks[2]["call_id"] == "call_biz"
-        assert tool_blocks[2]["status"] == "completed"
+        assert tool_blocks[2]["status"] == "failed"
 
     asyncio.run(run_case())
 

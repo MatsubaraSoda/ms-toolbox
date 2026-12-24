@@ -39,14 +39,16 @@
 
 ### 2.2 核心执行循环（`run_agent_loop`）
 
-单次循环受全局 `config.yaml` 中的 `max_steps` 控制（留空默认 `5`，设为 `0` 则无限循环）。进入主循环发送网络请求前，先在工作线程中执行 `build_request(session)`（已纳入主 `CancelledError` 保护范围：若在拉取模态列表等前置校验阶段被手动停止，同样会对称写入 `{"type": "interrupt", "reason": "stopped"}` 并落盘广播）；若模型名无效或终端工具互斥校验未通过，直接写入 `error.txt` 并在 UI 轨追加 `{"type": "interrupt", "reason": "error", "detail": str(e)}` 提前返回（不浪费任何 API 请求）。通过前置校验后，每步严格遵循以下顺序：
+单次循环受全局 `config.yaml` 中的 `max_steps` 控制（留空默认 `5`，设为 `0` 则无限循环）。进入主循环发送网络请求前，先读取 `max_steps` 并在工作线程中执行 `build_request(session)`（已纳入主 `CancelledError` 保护范围：若在拉取模态列表等前置校验阶段被手动停止，同样会对称写入 `{"type": "interrupt", "reason": "stopped"}` 并落盘广播）；若 `config.yaml` 损坏、模型名无效或终端工具互斥校验未通过，直接写入 `error.txt` 并在 UI 轨追加 `{"type": "interrupt", "reason": "error", "detail": str(e)}` 提前返回（不浪费任何 API 请求）。通过前置校验后，每步严格遵循以下顺序：
+
+请求超时（连接 15s、读取 180s）或流式响应提前 EOF（未收到 `data: [DONE]`、无 `error` 且无 `finish_reason`）时 `fetch_llm()` 抛异常，半截回复不落盘，按下述异常流程记 `interrupt(error)`。
 
 1. **原始流水先行落盘**：调用 `fetch_llm()` 拿到响应后，第一时间执行 `session.save_http(request_body, response_body)` 写入 `http_logs/00001.json`，避免后续字段解析报错导致丢失上游现场。
 2. **三级响应验货**：依次拦截顶层 `error`（如 429 限流、401 鉴权失败）、`choices[0]` 中途断流错误（如上游 502），并提前对所有 `tool_calls` 执行 `json.loads` 校验参数合法性。任一环节异常均写入 `error.txt`，并在 UI 轨末尾追加 `{"type": "interrupt", "reason": "error", "detail": ...}` 暂停循环。
 3. **同步 / 异步工具双模分发与生命周期原地更新**：遍历 `pending_tool_calls` 时先在 `ui_assistant["blocks"]` 追加 `{"type": "tool", "call_id": call_id, "name": func_name, "args": func_args, "result": "", "status": "running"}` 并立即落盘广播；随后校验 `func_name` 是否存在于 `tool_map`——若模型幻觉调用了不存在或未启用的工具名，不会触发 `KeyError` 崩溃，而是生成明确错误提示、原地更新该 `tool` 块为 `status="failed"` 并写入 `api_messages`（`role: "tool"`）使协议轨合法闭合让模型自纠；存在则通过 `inspect.iscoroutinefunction(tool_func)` 自动分流：
-   - **`async def` 异步协程工具**（如 `subagent`）：直接在事件循环中 `await tool_func(**func_args)`；
-   - **普通 `def` 同步阻塞工具**（如文件读写、Docker 命令、HTTP 请求）：通过 `await asyncio.to_thread(tool_func, **func_args)` 放入工作线程执行，不阻塞主事件循环。
-   - 工具正常返回（含返回业务错误文本）时原地更新 `status="completed"` 与 `result`；若工具内部抛出未捕获异常（非 `CancelledError`），内核捕获完整 Traceback 并原地更新 `status="failed"` 回传模型，引导模型区分传参错误（自行修正重试）与工具代码 Bug（立即停止汇报）。
+   - **`async def` 异步协程工具**（如 `subagent`、`pwsh`、`bash`）：直接在事件循环中 `await tool_func(**func_args)`；
+   - **普通 `def` 同步阻塞工具**（如文件读写、HTTP 请求）：通过 `await asyncio.to_thread(tool_func, **func_args)` 放入工作线程执行，不阻塞主事件循环。
+   - 工具正常返回时原地更新 `result`（统一存为纯 `str`）：返回值（或 `ToolResult.result`）是 `ToolError` 时记 `status="failed"`，否则记 `"completed"`；若工具内部抛出未捕获异常（非 `CancelledError`），内核捕获完整 Traceback 并原地更新 `status="failed"` 回传模型，引导模型区分传参错误（自行修正重试）与工具代码 Bug（立即停止汇报）。
 4. **流式思考计时与草稿序号（`seconds` / `draft` / `seq`）**：流式模式（`llm.STREAM=True`）下，从收到本轮第一个非空 `reasoning` 增量起计时（`time.monotonic()`），至收到第一个正文/工具调用增量或本轮 `fetch_llm` 返回时截止，记录 `max(1, round(elapsed))` 至 `thought.seconds`（非流式模式省略该字段）。同时为每个会话维护未落盘流式内存草稿 `draft`（`{"thought": "...", "text": "..."}`，无未落盘内容时为 `None`）与单调递增序号 `seq`；每条流式增量推进 `seq` 并更新 `draft`，在写入正式消息块落盘前清空 `draft`。
 5. **步数上限中断**：本轮全部工具闭合落盘后，若 `max_steps > 0 and step >= max_steps`，追加 `{"type": "interrupt", "reason": "max_steps"}` 并退出循环。
 
@@ -82,7 +84,7 @@
 
 ### 3.3 会话统一队列与 Idle-Wake（`queue.py` + `kernel.py`）
 
-**队列项**：`{id, kind: "user"|"notification", content, assets?, child_session_id?, status?, created_at}`，持久化于 `sessions/<id>/queue.json`（空队列即删除文件），与运行中的 `Session` 实例互不争写。`id` 取前端 `client_id`，缺省生成 uuid；同 `id` 仍在排队时重复提交幂等。base64 附件 `files` 在入队时落盘到 `assets/`，队列只存 `{saved_name, orig_name}`。队列函数全部同步，仅在事件循环线程调用。
+**队列项**：`{id, kind: "user"|"notification", content, assets?, child_session_id?, child_title?, status?, created_at}`，持久化于 `sessions/<id>/queue.json`（空队列即删除文件），与运行中的 `Session` 实例互不争写。`id` 取前端 `client_id`，缺省生成 uuid；同 `id` 仍在排队时重复提交幂等。base64 附件 `files` 在入队时落盘到 `assets/`，队列只存 `{saved_name, orig_name}`。队列函数全部同步，仅在事件循环线程调用。
 
 **入口**：`kernel.submit(session_id, item)`（同步入队 → 调度广播 → 按规则唤醒）、`kernel.withdraw(session_id, item_id)`（已消费返回 `None`）、`kernel.continue_session(session)`。
 
@@ -122,7 +124,7 @@
 - 停在 `stopped` / `error` / `max_steps` 或任务异常退出（记 `error`）：立即结算。
 - 正常完成但仍有未结算的后台子任务：暂不结算；后代完工通知唤醒它汇总后再结算。若通知因中断态或唤醒上限无法唤醒它，则按现状结算，避免悬空。
 
-结算即移除归属，并 `submit(parent_id, {kind: "notification", child_session_id, status, content})`，`content` 为 `<subagent_notification session_id="…" status="…">` 包裹的结论（注明非用户发言）。投递复用 §3.3：忙时安全边界吸纳、闲时 Idle-Wake、中断态只排队、连续自动唤醒上限 8。父会话已删除则丢弃；`clear_session_state` 同时清理相关归属。
+结算即移除归属，并 `submit(parent_id, {kind: "notification", child_session_id, child_title, status, content})`（`child_title` 为结算时子会话的标题，仅供界面展示，不进入协议轨），`content` 为 `<subagent_notification session_id="…" status="…">` 包裹的结论（注明非用户发言）。投递复用 §3.3：忙时安全边界吸纳、闲时 Idle-Wake、中断态只排队、连续自动唤醒上限 8。父会话已删除则丢弃；`clear_session_state` 同时清理相关归属。
 
 **`kernel.run` 的静默语义**：任务结束后若会话无中断且仍有后台后代，旁观等待后代任务（不取消它们），直到它被唤醒汇总完毕。等待期间会话不在 `running_tasks` 中，但因处于 `sync_callers` 而对 `subagent` 视为忙碌。
 

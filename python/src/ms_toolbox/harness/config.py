@@ -1,7 +1,14 @@
 import os
+import tempfile
+import threading
 from pathlib import Path
 
-from ms_toolbox.config import CONFIG_DIR, sync_defaults, yaml
+from ruamel.yaml import YAML
+
+from ms_toolbox.config import CONFIG_DIR, sync_defaults
+
+# 配置读写会被工作线程并发调用：整段读写加锁，且每次使用独立的 YAML 实例（其内部状态非线程安全）
+_config_lock = threading.RLock()
 
 
 def get_harness_dir() -> Path:
@@ -48,25 +55,59 @@ web_api_key:
 TEXT_KEYS = ["effort", "workspace_dir", "model", "provider", "system_prompt"]
 
 
+def _make_yaml() -> YAML:
+    yaml = YAML()
+    yaml.preserve_quotes = True
+    yaml.indent(mapping=2, sequence=4, offset=2)
+    return yaml
+
+
+def _load_yaml(path: Path):
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            return _make_yaml().load(f)
+    except Exception as e:
+        # 不串联原异常：ruamel 的报错会引用出错行原文，可能带出 api_key
+        mark = getattr(e, "problem_mark", None)
+        where = f"第 {mark.line + 1} 行，" if mark else ""
+        raise RuntimeError(f"配置文件解析异常: {path}（{where}{type(e).__name__}）") from None
+
+
+def _atomic_write(path: Path, write):
+    """写入同目录临时文件后原子替换，避免中途失败留下半截配置"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            write(f)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def get_harness_config() -> dict:
-    """读取 harness/config.yaml，不存在时自动生成默认文件并补齐缺失键"""
-    harness_dir = get_harness_dir()
-    config_yaml = harness_dir / "config.yaml"
-    default_cfg = yaml.load(DEFAULT_HARNESS_CONFIG_YAML.strip())
+    """读取 harness/config.yaml，不存在或为空时生成默认文件，并补齐缺失键。
 
-    if not config_yaml.exists():
-        harness_dir.mkdir(parents=True, exist_ok=True)
-        config_yaml.write_text(DEFAULT_HARNESS_CONFIG_YAML.strip(), encoding="utf-8")
-        return default_cfg
+    非空文件解析失败时抛 RuntimeError，绝不用默认值覆盖用户已有配置。
+    """
+    with _config_lock:
+        config_yaml = get_harness_dir() / "config.yaml"
+        default_text = DEFAULT_HARNESS_CONFIG_YAML.strip()
+        default_cfg = _make_yaml().load(default_text)
 
-    with config_yaml.open("r", encoding="utf-8") as f:
-        cfg = yaml.load(f) or {}
+        if not config_yaml.exists() or config_yaml.stat().st_size == 0:
+            _atomic_write(config_yaml, lambda f: f.write(default_text))
+            return default_cfg
 
-    if sync_defaults(cfg, default_cfg):
-        with config_yaml.open("w", encoding="utf-8") as f:
-            yaml.dump(cfg, f)
+        cfg = _load_yaml(config_yaml)
+        if not isinstance(cfg, dict):
+            raise RuntimeError(f"配置文件解析异常: {config_yaml}（顶层不是键值映射）")
 
-    return cfg
+        if sync_defaults(cfg, default_cfg):
+            _atomic_write(config_yaml, lambda f: _make_yaml().dump(cfg, f))
+
+        return cfg
 
 
 def get_shell_max_output_chars() -> int:
@@ -77,16 +118,14 @@ def get_shell_max_output_chars() -> int:
 
 def get_agents() -> list[dict]:
     """读取 harness/agents.yaml，仅保留各条目实际声明的字段以支持前端局部覆盖"""
-    harness_dir = get_harness_dir()
-    agents_yaml = harness_dir / "agents.yaml"
+    with _config_lock:
+        agents_yaml = get_harness_dir() / "agents.yaml"
 
-    if not agents_yaml.exists():
-        harness_dir.mkdir(parents=True, exist_ok=True)
-        agents_yaml.write_text("", encoding="utf-8")
-        return []
+        if not agents_yaml.exists():
+            _atomic_write(agents_yaml, lambda f: None)
+            return []
 
-    with agents_yaml.open("r", encoding="utf-8") as f:
-        items = yaml.load(f) or []
+        items = _load_yaml(agents_yaml) or []
 
     agents = []
     for item in items:
@@ -109,16 +148,14 @@ def get_agents() -> list[dict]:
 
 def get_subagents() -> dict[str, dict]:
     """读取 harness/subagents.yaml，返回以 model 为键的可用子会话模型配置表"""
-    harness_dir = get_harness_dir()
-    subagents_yaml = harness_dir / "subagents.yaml"
+    with _config_lock:
+        subagents_yaml = get_harness_dir() / "subagents.yaml"
 
-    if not subagents_yaml.exists():
-        harness_dir.mkdir(parents=True, exist_ok=True)
-        subagents_yaml.write_text("", encoding="utf-8")
-        return {}
+        if not subagents_yaml.exists():
+            _atomic_write(subagents_yaml, lambda f: None)
+            return {}
 
-    with subagents_yaml.open("r", encoding="utf-8") as f:
-        items = yaml.load(f) or []
+        items = _load_yaml(subagents_yaml) or []
 
     subagents = {}
     for item in items:
@@ -138,13 +175,8 @@ def get_subagents() -> dict[str, dict]:
     return subagents
 
 
-def open_config():
-    """确保 harness/config.yaml 存在并使用系统默认程序打开"""
-    get_harness_config()
-    os.startfile(get_harness_dir() / "config.yaml")
-
-
-def open_agents():
-    """确保 harness/agents.yaml 存在并使用系统默认程序打开"""
-    get_agents()
-    os.startfile(get_harness_dir() / "agents.yaml")
+def open_harness_dir():
+    """确保 Harness 数据目录存在，并用系统资源管理器打开"""
+    harness_dir = get_harness_dir()
+    harness_dir.mkdir(parents=True, exist_ok=True)
+    os.startfile(harness_dir)

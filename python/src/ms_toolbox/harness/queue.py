@@ -69,7 +69,7 @@ def enqueue(session_id: str, item: dict) -> dict:
         assets += save_asset_files(session_dir / "assets", item["files"])
     if assets:
         stored["assets"] = assets
-    for key in ("child_session_id", "status"):
+    for key in ("child_session_id", "child_title", "status"):
         if item.get(key) is not None:
             stored[key] = item[key]
 

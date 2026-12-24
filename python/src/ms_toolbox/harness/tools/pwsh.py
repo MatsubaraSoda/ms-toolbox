@@ -1,10 +1,11 @@
+import asyncio
 import os
 import shutil
 import subprocess
 from pathlib import Path
 
 from ms_toolbox.harness.config import get_shell_max_output_chars
-from ms_toolbox.harness.tools.utils import save_full_output
+from ms_toolbox.harness.tools.utils import ToolError, save_full_output
 
 RUNNER = (
     "$ProgressPreference = 'SilentlyContinue'; "
@@ -68,7 +69,7 @@ def kill_process_tree(pid: int) -> None:
         pass
 
 
-def exec_pwsh(
+async def exec_pwsh(
     command: str,
     workspace_dir: str,
     timeout: int = 30,
@@ -77,7 +78,7 @@ def exec_pwsh(
 ) -> str:
     pwsh_path = shutil.which("pwsh")
     if not pwsh_path:
-        return "error: 未在宿主机 PATH 中找到 pwsh (PowerShell 7)，请确认本机已安装 PowerShell 7。"
+        return ToolError("error: 未在宿主机 PATH 中找到 pwsh (PowerShell 7)，请确认本机已安装 PowerShell 7。")
 
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
@@ -108,41 +109,47 @@ def exec_pwsh(
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
 
+    timed_out = False
     try:
-        output_bytes, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        kill_process_tree(proc.pid)
-        output_bytes, _ = proc.communicate()
-        output = truncate_output(
-            decode_bytes(output_bytes),
-            outputs_dir=outputs_dir,
-            max_chars=max_chars,
-        )
-        return (
+        try:
+            output_bytes, _ = await asyncio.to_thread(proc.communicate, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            kill_process_tree(proc.pid)
+            output_bytes, _ = await asyncio.to_thread(proc.communicate)
+    finally:
+        # 被停止（CancelledError）或异常退出时连根杀掉进程树，绝不让命令在后台继续产生副作用
+        if proc.poll() is None:
+            kill_process_tree(proc.pid)
+
+    output = await asyncio.to_thread(
+        truncate_output,
+        decode_bytes(output_bytes),
+        outputs_dir=outputs_dir,
+        max_chars=max_chars,
+    )
+    if timed_out:
+        return ToolError(
             f"error: 命令执行超时（超过 {timeout} 秒已被终止进程树）。"
             f"耗时较长的任务可调大 timeout。\n"
             f"output:\n{output}"
         )
 
-    output = truncate_output(
-        decode_bytes(output_bytes),
-        outputs_dir=outputs_dir,
-        max_chars=max_chars,
-    )
-    return (
+    report = (
         f"exit_code: {proc.returncode}\n"
         f"output:\n{output}"
     )
+    return ToolError(report) if proc.returncode != 0 else report
 
 
 def create_pwsh_tool(workspace_dir: str, outputs_dir: Path | None = None):
-    def pwsh(command: str, timeout: int = 30) -> str:
+    async def pwsh(command: str, timeout: int = 30) -> str:
         """在当前工作区所在的 Windows 宿主机上执行 PowerShell 7 (pwsh) 命令。
 
         Args:
             command (str): 要执行的 PowerShell 7 命令（工作目录已自动设为当前工作区根目录；如需启动 npm run dev 等长期常驻服务，请使用 Start-Process 在独立窗口中启动并立即返回）。
             timeout (int, optional): 超时时间（秒），默认为 30。耗时较长的任务可调大此值，超时后将自动终止整棵子进程树。
         """
-        return exec_pwsh(command, workspace_dir, timeout, outputs_dir=outputs_dir)
+        return await exec_pwsh(command, workspace_dir, timeout, outputs_dir=outputs_dir)
 
     return pwsh

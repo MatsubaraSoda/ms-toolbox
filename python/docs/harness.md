@@ -18,10 +18,12 @@ msh --port 8080
 
 首次运行时，程序会在用户配置目录的 `harness/` 子目录（Windows 下为 `%LOCALAPPDATA%\ms-toolbox\harness\`，可通过环境变量 `MSH_HOME` 覆盖该根目录）自动生成配置文件与会话目录：
 
-- **`config.yaml`**：全局服务与环境配置（可点击网页左侧边栏底部的 `⚙ 设置` 按钮打开）。
-- **`agents.yaml`**：自定义多套 Agent 预设与局部覆盖配置块（可点击右侧边栏 `agent` 栏的 `⚙` 按钮打开，切回浏览器窗口自动刷新下拉选项；新建对话时自动填入列表第 1 项）。
+- **`config.yaml`**：全局服务与环境配置。仅当文件不存在或为空时写入默认模板；非空文件解析失败会直接报错，绝不用默认值覆盖（避免丢失 `api_key`）。
+- **`agents.yaml`**：自定义多套 Agent 预设与局部覆盖配置块（切回浏览器窗口自动刷新下拉选项；新建对话时自动填入列表第 1 项）。
 - **`subagents.yaml`**：自定义 `subagent` 工具可用的子会话模型列表（按需动态读取，修改后无需重启 `msh` 即时生效）。
 - **`sessions/`**：所有历史对话的持久化数据目录。
+
+以上文件均位于同一应用目录，Web 端通过 `open_app_dir` 请求在系统资源管理器中打开该目录后自行编辑。
 
 `harness/config.yaml` 配置项如下：
 
@@ -43,7 +45,7 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web_se
 ```yaml
 - name: 编程老师
   effort: medium                          # 思考强度（可选 default / max / xhigh / high / medium / low / minimal / none；留空或 default 则不传顶层 reasoning）
-  workspace_dir: D:/path/to/your/project  # 工作区目录（可在网页修改或弹窗选择）
+  workspace_dir: D:/path/to/your/project  # 工作区目录（可在网页修改）
   model: google/gemini-4-carbon           # 模型名称
   provider: google-ai-studio/flex         # 锁定单一上游渠道以保证 KV 缓存命中（非空时固定写入单元素 order 且 allow_fallbacks: false）
   tools:                                  # 勾选的独立内置工具（pwsh 与 bash 二选一互斥）
@@ -100,7 +102,7 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web_se
 模块位于 [`src/ms_toolbox/harness/`](../src/ms_toolbox/harness/)，按“存储层 ➔ 内核层 ➔ 外壳与工具层”清晰解耦：
 
 - **`config.py`（配置、Agent 预设与 Subagent 模型表加载）**
-  管理 `harness/` 子目录下的 `config.yaml`（含 `get_shell_max_output_chars()`）、`agents.yaml`、`subagents.yaml`（直接以 `model` 为键动态读取）与 `sessions/`。
+  管理 `harness/` 子目录下的 `config.yaml`（含 `get_shell_max_output_chars()`）、`agents.yaml`、`subagents.yaml`（直接以 `model` 为键动态读取）与 `sessions/`，并提供 `open_harness_dir()`。YAML 读写线程安全（`RLock` + 每次新建 `YAML()` 实例），回写采用临时文件原子替换。
 - **`main.py`（极简命令行入口）**
   解析 `--port` 命令行参数并按需启动 `webui.start_webui(port)`。
 - **`kernel.py`（核心 Agent 循环与全局调度中枢）**
@@ -110,16 +112,16 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web_se
 - **`webui.py`（单端口 HTTP + WebSocket 服务与 Web 外壳）**
   利用 `websockets` 的 `process_request` 钩子在单端口上同时托管 `webdist/` 前端构建产物、`sessions/{id}/assets/` 会话附件与 WebSocket 通信（详见 [Web UI 外壳与通信协议契约](./harness/webui.md)）；在更新会话配置移除 `bash`、变更工作区或删除会话时自动触发容器回收。
 - **`llm.py`（大模型 HTTP 通信、SSE 流式组装与模态缓存）**
-  向上游屏蔽流式与非流式接口差异，对外统一提供 `fetch_llm(request_body, on_delta)`；同时维护 OpenRouter `/api/v1/models` 进程级输入模态缓存 `get_model_modalities()`（未命中刷新后仍无此模型则直接报错拦截）与历史图片内存降级函数 `strip_unsupported_images()`。
+  向上游屏蔽流式与非流式接口差异，对外统一提供 `fetch_llm(request_body, on_delta)`（连接超时 15s、读取超时 180s；流式响应提前断开且无结束标志时抛 `ConnectionError`）；同时维护 OpenRouter `/api/v1/models` 进程级输入模态缓存 `get_model_modalities()`（未命中刷新后仍无此模型则直接报错拦截）与历史图片内存降级函数 `strip_unsupported_images()`。
 - **`session.py`（纯同步会话存档管理）**
   不依赖异步事件循环与网络通信，纯粹负责本地 `sessions/{session_id}/` 下三件套存档与双轨状态维护（见 [会话存档与双轨消息契约](./harness/session.md)）：包括会话增删改查、配置同步、附件落盘、`pwsh_outputs/` 与 `bash_outputs/` 路径管理、原始流水与错误留痕、安全中断块读写及 `rewind_to` 双轨回溯截断。
 - **`tools/`（自动 Schema 解析与 8 大内置工具实现）**
   （工具签名规范、`ToolResult` 返回值契约与各原语实现边界见 [工具开发与接入契约](./harness/tools.md)）
   - `__init__.py`：定义 `BUILTIN_TOOLS`（8 个扁平工具）与 `SHELL_TOOLS`（互斥终端），在 `build_tools()` 单一入口完成未知旧名忽略、终端互斥校验及 `ContainerFS` / `HostFS` 自动注入，并提供 `format_tools_doc()` 动态提取工具首句简述。
-  - `utils.py`：提供双字段 `ToolResult`、纯内存 Pillow WebP 压缩编码 `encode_image_bytes()`、超长输出序号落盘 `save_full_output()` 以及基于 Google Docstring 自动生成 JSON Schema 的 `function_to_tool()`。
+  - `utils.py`：提供双字段 `ToolResult`、业务失败标记 `ToolError`、纯内存 Pillow WebP 压缩编码 `encode_image_bytes()`、超长输出序号落盘 `save_full_output()` 以及基于 Google Docstring 自动生成 JSON Schema 的 `function_to_tool()`。
   - `fs.py`：实现无路径栅栏的可插拔文件系统后端 `HostFS` 与 `ContainerFS`、二进制文件头魔数识图与防呆拦截，以及 `read`、`write`、`edit` 文件三原语。
-  - `pwsh.py`：通过 `MSH_CMD` 环境变量传参 + `stdin=DEVNULL` 在 Windows 宿主机执行 PowerShell 7 命令（含退出码透传、UTF-8/GBK 编码兼容、输出流合并、超长输出落盘 `pwsh_outputs/` 与超时进程树强杀）。
-  - `bash.py`：通过 `docker exec -e MSH_CMD` 管理并调用 `msh-{session_id}` 隔离容器执行 Bash 命令（含输出流合并、后台子 Shell 运行、宿主机 `bash_outputs/` 与容器 `/tmp/bash_outputs/` 双侧同步落盘及容器生命周期销毁）。
+  - `pwsh.py`：通过 `MSH_CMD` 环境变量传参 + `stdin=DEVNULL` 在 Windows 宿主机执行 PowerShell 7 命令（含退出码透传、UTF-8/GBK 编码兼容、输出流合并、超长输出落盘 `pwsh_outputs/`、超时与手动停止时进程树强杀）。
+  - `bash.py`：通过 `docker exec -e MSH_CMD` 管理并调用 `msh-{session_id}` 隔离容器执行 Bash 命令（含输出流合并、后台子 Shell 运行、手动停止时清理容器内命令进程、宿主机 `bash_outputs/` 与容器 `/tmp/bash_outputs/` 双侧同步落盘及容器生命周期销毁）。
   - `web.py`：封装底层提供商（当前支持 Tavily）暴露独立的 `web_search` 与 `web_fetch` 工具。
   - `subagent.py`：异步协程工具，支持空参 `subagent()` 懒加载动态完整手册，基于真实 `session_id` 寻址前台通过 `await kernel.run(session)`、后台通过 `kernel.launch_background()` 驱动子会话，采用第一人称沟通提示并以类 HTTP 报文回传最终结论或中断状态。
 - **`web/harness/`（前端源码，Vite + TypeScript + Tailwind CSS v4）**

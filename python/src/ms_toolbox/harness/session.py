@@ -240,6 +240,8 @@ class Session:
                 extra["kind"] = "subagent_notification"
                 extra["child_session_id"] = item.get("child_session_id")
                 extra["status"] = item.get("status")
+                if item.get("child_title"):
+                    extra["child_title"] = item["child_title"]
             self._append_user(item["content"], item.get("assets") or [], rewind_to, extra)
 
         assistant = {"role": "assistant", "blocks": []}

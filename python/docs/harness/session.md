@@ -19,7 +19,7 @@
 
 | 路径 | 落盘方法 / 时机 | 说明 |
 | --- | --- | --- |
-| `meta.json` | `save_meta()`（创建、改名或更新配置时覆盖保存） | **会话元数据与配置**：平铺保存 `id`、`title` 与会话级模型/工具/环境参数 |
+| `meta.json` | `save_meta()`（创建、改名或更新配置时覆盖保存） | **会话元数据与配置**：平铺保存 `id`、`title`（新建时可自定义，留空用默认标题）与会话级模型/工具/环境参数 |
 | `ui_messages.json` | `save_messages()`（每次消息或状态变更覆盖保存） | **前端渲染轨**：纯消息列表（`list[dict]`），供外壳界面展示思考、工具、正文与中断块 |
 | `api_messages.json` | `save_messages()`（每次消息或状态变更覆盖保存） | **模型协议轨**：纯历史消息列表（`list[dict]`），供内核组装 `chat/completions` 请求 |
 | `queue.json` | 由 `queue.py` 原子覆盖；队列为空时删除 | 尚未被模型吸纳的排队消息（见 kernel.md §3.3）；`copy` 的副本不继承，`delete` 随目录移除 |
@@ -72,7 +72,7 @@
 | `user` | 每轮调用 `add_user_message()` 追加一条 | `role`, `content` (`str`), `rewind_to` (`int`), `assets` (`list[dict]`, 可选) | `rewind_to` 记录追加前 `api_messages` 的长度；若有图片附件，`assets` 元素为 `{"saved_name": str, "orig_name": str}` |
 | `assistant` | 紧跟每条 `user` 消息一并初始化占位 | `role`, `blocks` (`list[dict]`) | 单轮 Agent 多步循环产生的所有思考、工具调用、正文与中断状态均按序追加进同一个 `blocks` 数组 |
 
-排队消息经 `add_queued_messages(items)` 写入：多条连续 `user` 消息后只接**一个** `assistant` 占位（末尾无任何 block 的旧占位会先移除）。这些条目额外带 `client_id`（队列项 `id`）；通知项另带 `kind: "subagent_notification"`、`child_session_id`、`status`，协议轨中仍是普通 `role: "user"` 文本。后台子会话完工通知即此类条目（`status` 为 `completed` / `max_steps` / `error` / `stopped`，`content` 为 `<subagent_notification …>` 报文，见 kernel.md §3.4）；父子归属只存内存，不写 `meta.json`。无法读取的图片附件在协议轨降级为文字说明。
+排队消息经 `add_queued_messages(items)` 写入：多条连续 `user` 消息后只接**一个** `assistant` 占位（末尾无任何 block 的旧占位会先移除）。这些条目额外带 `client_id`（队列项 `id`）；通知项另带 `kind: "subagent_notification"`、`child_session_id`、`child_title`（投递时的子会话标题快照，旧存档无此字段）、`status`，协议轨中仍是普通 `role: "user"` 文本。后台子会话完工通知即此类条目（`status` 为 `completed` / `max_steps` / `error` / `stopped`，`content` 为 `<subagent_notification …>` 报文，见 kernel.md §3.4）；父子归属只存内存，不写 `meta.json`。无法读取的图片附件在协议轨降级为文字说明。
 
 ### 3.2 `assistant.blocks` 四类内容块与中断接口契约
 

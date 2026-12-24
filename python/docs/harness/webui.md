@@ -64,14 +64,12 @@ HTTP 请求路径先剥离 `?query` 再做百分号解码，`Content-Type` 取�
 | `rename_session` | 点击左侧会话菜单中的「重命名」并确认新标题 | `session_id`, `title` | `session_renamed` |
 | `delete_session` | 点击左侧会话菜单中的「删除」并确认 | `session_id` | `session_deleted` |
 | `rewind_session` | 点击用户消息旁的 `↩` 撤销此条及之后的对话 | `session_id`, `ui_index` | `session_rewound` |
-| `submit_chat` | 发送消息（含文本或图片附件），**运行中可用** | `session_id`, `content`, `files`, `client_id`（可选，作为队列项 `id`）, `config`（仅新会话首条携带） | 新会话首条先回 `session_loaded`（目录无效回 `workspace_error`）；消息入队后广播 `queue_state`，空闲则启动并广播 `running_state`、`messages`、`stream_delta` |
+| `submit_chat` | 发送消息（含文本或图片附件），**运行中可用** | `session_id`, `content`, `files`, `client_id`（可选，作为队列项 `id`）, `config`（仅新会话首条携带）, `title`（可选，仅新会话生效；留空用默认标题） | 新会话首条先回 `session_loaded`（目录无效回 `workspace_error`）；消息入队后广播 `queue_state`，空闲则启动并广播 `running_state`、`messages`、`stream_delta` |
 | `withdraw_queued` | 撤回尚未被吸纳的排队消息 | `session_id`, `item_id` | `queue_withdrawn`（成功时另广播 `queue_state`） |
 | `stop_chat` | 运行中点击 `⏹` 停止按钮 | `session_id` | 调用 `kernel.stop()`，触发 `messages` 与 `running_state` |
 | `continue_chat` | 点击中断提示框的「继续执行 / 点击重试」 | `session_id` | 弹出末尾中断块（或在无中断但队列非空时）启动内核，触发 `running_state`、`messages`、`stream_delta` |
-| `update_config` | 右侧边栏编辑当前会话配置后点击保存 | `session_id`, `config` | `config_updated`（目录不存在回 `workspace_error`；若变更工作区或取消勾选 `bash` 且存在活跃容器则自动销毁容器） |
-| `pick_dir` | 右侧边栏点击 `...` 选择工作区文件夹 | 无 | 选中目录后回 `dir_picked` |
-| `open_settings` | 点击左侧底部 `⚙ 设置` 打开 `config.yaml` | 无 | 无（直接调用系统默认编辑器） |
-| `open_agents` | 点击右侧 `agent` 栏 `⚙` 打开 `agents.yaml` | 无 | 无（直接调用系统默认编辑器） |
+| `update_config` | 右侧边栏编辑当前会话配置后点击保存 | `session_id`, `config`, `title`（可选；也接受 `config.title`，顶层优先；传空串恢复默认标题，缺省不改） | `config_updated`（目录不存在回 `workspace_error`；若变更工作区或取消勾选 `bash` 且存在活跃容器则自动销毁容器） |
+| `open_app_dir` | 打开应用目录（`config.yaml` 等所在处） | 无 | 无（系统资源管理器打开；失败回 `error`） |
 | `reload_agents` | 浏览器窗口重新获得焦点（`focus` 事件） | 无 | `agents_updated` |
 
 #### 后端 ➔ 前端：完成回执（单发）
@@ -84,8 +82,7 @@ HTTP 请求路径先剥离 `?query` 再做百分号解码，`Content-Type` 取�
 | `session_renamed` | `rename_session` 更新会话标题并落盘后 | `sessions` |
 | `session_deleted` | `delete_session` 清理容器与本地会话目录后 | `session_id`, `sessions` |
 | `session_rewound` | `rewind_session` 截断双轨历史并落盘后 | `session_id`, `messages`, `content`（回填输入框的原文本）, `sessions` |
-| `config_updated` | `update_config` 校验通过并保存配置后 | `session_id`, `meta` |
-| `dir_picked` | `pick_dir` 系统文件夹选择框返回有效路径后 | `path` |
+| `config_updated` | `update_config` 校验通过并保存配置后 | `session_id`, `meta`, `sessions` |
 | `agents_updated` | `reload_agents` 重新读取 Agent 预设列表后 | `agents` |
 
 #### 后端 ➔ 前端：状态同步

@@ -6,6 +6,10 @@ from docstring_parser import parse
 from PIL import Image
 
 
+class ToolError(str):
+    """工具业务失败返回字符串：模型侧文本不变，内核将 UI 工具块标记为 failed"""
+
+
 class ToolResult:
     """统一封装工具执行结果：基础文本与借道 user 消息传递的多模态内容"""
 

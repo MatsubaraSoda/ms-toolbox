@@ -1,15 +1,34 @@
+import asyncio
 import os
 import subprocess
 import uuid
 from pathlib import Path
 
 from ms_toolbox.harness.config import get_harness_config, get_shell_max_output_chars
-from ms_toolbox.harness.tools.utils import save_full_output
+from ms_toolbox.harness.tools.utils import ToolError, save_full_output
 
 # 记录本次进程启动过的容器（存 session_id），便于退出或删除会话时精准清理
 active_containers: set[str] = set()
 
 BASH_RUNNER = '__msh_c=$MSH_CMD; unset MSH_CMD; eval -- "$__msh_c"'
+
+# 按继承的 MSH_EXEC_ID 环境变量找出某次前台命令的全部后代进程（含另起进程组者）并强杀，不落任何 PID 文件。
+# 扫三遍：兼顾扫描期间新 fork 的子进程，以及停止瞬间 docker exec 尚未真正拉起命令的情况
+KILL_EXEC_SCRIPT = (
+    'for _ in 1 2 3; do '
+    'for p in /proc/[0-9]*; do '
+    'if tr "\\0" "\\n" 2>/dev/null < "$p/environ" | grep -qxF "MSH_EXEC_ID=$1"; then '
+    'kill -9 "${p#/proc/}" 2>/dev/null; fi; '
+    'done; sleep 0.2; done'
+)
+
+
+def kill_exec_processes(container_name: str, exec_id: str) -> None:
+    cmd = ["docker", "exec", container_name, "sh", "-c", KILL_EXEC_SCRIPT, "sh", exec_id]
+    try:
+        subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"[Docker] 清理容器内命令进程失败: {container_name}: {e}")
 
 
 def save_container_output(container_name: str, filename: str, text: str) -> str | None:
@@ -115,7 +134,7 @@ def start_container(session_id: str, workspace_dir: str) -> str | None:
     return None
 
 
-def exec_in_container(
+async def exec_in_container(
     session_id: str,
     command: str,
     timeout: int = 30,
@@ -136,52 +155,70 @@ def exec_in_container(
             container_name,
             "bash", "-c", bg_runner,
         ]
-        subprocess.run(
+        result = await asyncio.to_thread(
+            subprocess.run,
             cmd,
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
+        if result.returncode != 0:
+            return ToolError(
+                f"error: 后台命令启动失败（docker exec 返回码 {result.returncode}）。\n"
+                f"output:\n{result.stdout.decode('utf-8', errors='replace')}"
+            )
         return (
             f"命令已在后台启动。\n"
             f"log_path: {log_path}\n"
             f"提示: 可使用 `cat {log_path}` 查看运行日志。"
         )
 
+    exec_id = uuid.uuid4().hex
+    env["MSH_EXEC_ID"] = exec_id
     cmd = [
         "docker", "exec",
         "-e", "MSH_CMD",
+        "-e", "MSH_EXEC_ID",
         container_name,
         "timeout", str(timeout),
         "bash", "-c", BASH_RUNNER,
     ]
-    result = subprocess.run(
+    proc = subprocess.Popen(
         cmd,
         env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
-    raw_output = result.stdout.decode("utf-8", errors="replace")
-    output = truncate_output(
-        raw_output,
+    try:
+        stdout, _ = await asyncio.to_thread(proc.communicate)
+    except asyncio.CancelledError:
+        # 杀掉 docker 客户端并不会终止容器内进程，需另行清理
+        proc.kill()
+        await asyncio.to_thread(kill_exec_processes, container_name, exec_id)
+        raise
+
+    output = await asyncio.to_thread(
+        truncate_output,
+        stdout.decode("utf-8", errors="replace"),
         container_name=container_name,
         outputs_dir=outputs_dir,
         max_chars=max_chars,
     )
 
-    if result.returncode == 124:
-        return (
+    if proc.returncode == 124:
+        return ToolError(
             f"error: 命令执行超时（超过 {timeout} 秒已被终止）。"
             f"耗时任务可调大 timeout，常驻服务请设置 background=True。\n"
             f"output:\n{output}"
         )
 
-    return (
-        f"exit_code: {result.returncode}\n"
+    report = (
+        f"exit_code: {proc.returncode}\n"
         f"output:\n{output}"
     )
+    return ToolError(report) if proc.returncode != 0 else report
 
 
 def stop_container(session_id: str):
@@ -205,7 +242,7 @@ def stop_all_containers():
 
 
 def create_bash_tool(session_id: str, workspace_dir: str, outputs_dir: Path | None = None):
-    def bash(command: str, timeout: int = 30, background: bool = False) -> str:
+    async def bash(command: str, timeout: int = 30, background: bool = False) -> str:
         """在当前会话专属的隔离 Linux Docker 容器中执行 Bash 命令。
 
         容器工作目录默认为 `/workspace`（挂载自当前工作区）。容器镜像的构建配方位于 `/etc/Dockerfile`，如需确认预装软件与工具链（如 TeXLive、RDKit、编译器等）可执行 `cat /etc/Dockerfile` 查看。
@@ -216,14 +253,16 @@ def create_bash_tool(session_id: str, workspace_dir: str, outputs_dir: Path | No
             timeout (int, optional): 超时时间（秒），默认为 30。耗时较长的任务（如安装依赖、编译）可调大此值。
             background (bool, optional): 是否在后台常驻运行，默认为 False。启动 Web 服务等不会主动退出的命令时设为 True。
         """
-        if not is_container_running(session_id):
-            err = start_container(session_id, workspace_dir)
-            if err:
-                return err
-        else:
-            active_containers.add(session_id)
+        def ensure_container() -> str | None:
+            if is_container_running(session_id):
+                active_containers.add(session_id)
+                return None
+            return start_container(session_id, workspace_dir)
 
-        return exec_in_container(
+        if err := await asyncio.to_thread(ensure_container):
+            return ToolError(err)
+
+        return await exec_in_container(
             session_id,
             command,
             timeout,

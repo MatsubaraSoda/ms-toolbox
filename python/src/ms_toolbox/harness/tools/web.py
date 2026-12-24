@@ -3,6 +3,29 @@ import json
 import requests
 
 from ms_toolbox.harness.config import get_harness_config
+from ms_toolbox.harness.tools.utils import ToolError
+
+WEB_TIMEOUT = 30
+PROVIDERS = ("tavily",)
+
+
+def _raise_for_status(response):
+    if not response.ok:
+        raise RuntimeError(f"HTTP {response.status_code}: {response.text[:500]}")
+
+
+def _call_provider(tool_name: str, action):
+    """读取联网配置并执行请求，配置缺失与请求异常统一转为 ToolError"""
+    try:
+        cfg = get_harness_config()
+        provider, api_key = cfg.get("web_provider"), cfg.get("web_api_key")
+        if provider not in PROVIDERS:
+            return ToolError(f"错误：不支持的 web_provider: {provider!r}（目前仅支持 tavily），请停下来提醒我修改 config.yaml。")
+        if not api_key:
+            return ToolError("错误：config.yaml 中的 web_api_key 为空，请停下来提醒我填写。")
+        return action(provider, api_key)
+    except Exception as e:
+        return ToolError(f"错误：{tool_name} 请求失败：{type(e).__name__}: {e}")
 
 
 def search(provider: str, api_key: str, query: str) -> list[dict]:
@@ -12,7 +35,9 @@ def search(provider: str, api_key: str, query: str) -> list[dict]:
             "https://api.tavily.com/search",
             headers={"Authorization": f"Bearer {api_key}"},
             json={"query": query, "max_results": 5},
+            timeout=WEB_TIMEOUT,
         )
+        _raise_for_status(response)
         data = response.json()
         return [
             {
@@ -31,11 +56,13 @@ def fetch(provider: str, api_key: str, url: str) -> str:
             "https://api.tavily.com/extract",
             headers={"Authorization": f"Bearer {api_key}"},
             json={"urls": [url], "format": "markdown"},
+            timeout=WEB_TIMEOUT,
         )
+        _raise_for_status(response)
         data = response.json()
         if data["results"]:
             return data["results"][0]["raw_content"]
-        return f"错误：{data['failed_results'][0]['error']}"
+        return ToolError(f"错误：{data['failed_results'][0]['error']}")
 
 
 def web_search(query: str) -> str:
@@ -44,9 +71,10 @@ def web_search(query: str) -> str:
     Args:
         query (str): 搜索关键词。
     """
-    cfg = get_harness_config()
-    results = search(cfg["web_provider"], cfg["web_api_key"], query)
-    return json.dumps(results, ensure_ascii=False)
+    return _call_provider(
+        "web_search",
+        lambda provider, api_key: json.dumps(search(provider, api_key, query), ensure_ascii=False),
+    )
 
 
 def web_fetch(url: str) -> str:
@@ -55,5 +83,4 @@ def web_fetch(url: str) -> str:
     Args:
         url (str): 目标网页的完整链接（以 http:// 或 https:// 开头）。
     """
-    cfg = get_harness_config()
-    return fetch(cfg["web_provider"], cfg["web_api_key"], url)
+    return _call_provider("web_fetch", lambda provider, api_key: fetch(provider, api_key, url))

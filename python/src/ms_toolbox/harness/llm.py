@@ -11,6 +11,9 @@ from ms_toolbox.harness.config import get_harness_config
 _raw_stream = get_harness_config().get("stream")
 STREAM = True if _raw_stream is None else bool(_raw_stream)
 
+# 大模型请求超时（连接, 两次读到数据之间的最长间隔），单位秒
+LLM_TIMEOUT = (15, 180)
+
 # OpenRouter 进程级模型输入模态缓存（model_id -> {"text", "image", ...}）
 MODEL_MODALITIES: dict[str, set[str]] = {}
 _models_lock = threading.Lock()
@@ -78,12 +81,17 @@ def strip_unsupported_images(messages: list[dict], supports_image: bool) -> list
     return result
 
 
-def iter_sse_chunks(lines):
-    """过滤空行、心跳注释与结束符，逐个产出解析后的 chunk 字典"""
+def iter_sse_chunks(lines, state: dict | None = None):
+    """过滤空行、心跳注释与结束符，逐个产出解析后的 chunk 字典。
+
+    读到结束符 `data: [DONE]` 时置 state["done"]，供调用方识别流是否完整。
+    """
     for line in lines:
         if not line or line.startswith(":"):
             continue
         if line == "data: [DONE]":
+            if state is not None:
+                state["done"] = True
             break
         if line.startswith("data: "):
             yield json.loads(line[6:])
@@ -203,7 +211,7 @@ class StreamAssembler:
 async def _fetch_non_stream(url: str, headers: dict, request_body: dict) -> dict:
     """非流式请求：等待上游生成完毕后一次性返回完整 JSON"""
     response = await asyncio.to_thread(
-        requests.post, url, json=request_body, headers=headers
+        requests.post, url, json=request_body, headers=headers, timeout=LLM_TIMEOUT
     )
     return response.json()
 
@@ -219,15 +227,24 @@ async def _fetch_stream(url: str, headers: dict, request_body: dict, on_delta=No
     queue = asyncio.Queue()
     loop = asyncio.get_running_loop()
     stop_event = threading.Event()
+    stream_state = {"done": False}
 
     def pump_sse():
         try:
-            with requests.post(url, json=body, headers=headers, stream=True) as response:
+            with requests.post(
+                url, json=body, headers=headers, stream=True, timeout=LLM_TIMEOUT
+            ) as response:
                 response.encoding = "utf-8"
                 if not response.ok:
-                    loop.call_soon_threadsafe(queue.put_nowait, response.json())
+                    error_body = response.json()
+                    if "error" not in error_body:
+                        error_body = {"error": {
+                            "code": response.status_code,
+                            "message": f"HTTP {response.status_code}: {error_body}",
+                        }}
+                    loop.call_soon_threadsafe(queue.put_nowait, error_body)
                 else:
-                    for chunk in iter_sse_chunks(response.iter_lines(decode_unicode=True)):
+                    for chunk in iter_sse_chunks(response.iter_lines(decode_unicode=True), stream_state):
                         if stop_event.is_set():
                             break
                         loop.call_soon_threadsafe(queue.put_nowait, chunk)
@@ -264,6 +281,10 @@ async def _fetch_stream(url: str, headers: dict, request_body: dict, on_delta=No
                     await on_delta("text", delta["content"])
     finally:
         stop_event.set()
+
+    # 走到这里说明并非本地停止（那会抛 CancelledError）：既无结束标志也无错误，即上游提前断流
+    if not (stream_state["done"] or assembler.error is not None or assembler.finish_reason):
+        raise ConnectionError("上游流式传输意外中断（未收到结束标志）")
 
     result = assembler.build()
     if thought_start is not None and "choices" in result:

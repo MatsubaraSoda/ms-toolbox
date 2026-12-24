@@ -11,6 +11,7 @@ from ms_toolbox.harness.tools.bash import (
     start_container,
 )
 from ms_toolbox.harness.tools.utils import (
+    ToolError,
     ToolResult,
     encode_image_bytes,
     get_image_dimensions,
@@ -163,12 +164,12 @@ def create_fs_tools(
             limit (int, optional): 单次最多读取的行数，默认为 2000。
         """
         if not path or not path.strip():
-            return "错误：文件路径 path 不能为空。"
+            return ToolError("错误：文件路径 path 不能为空。")
 
         try:
             raw_bytes = fs.read_bytes(path)
         except (FileNotFoundError, IsADirectoryError, RuntimeError, OSError) as e:
-            return str(e) if str(e).startswith("错误：") else f"错误：{e}"
+            return ToolError(e if str(e).startswith("错误：") else f"错误：{e}")
 
         mime_type = detect_image_mime(raw_bytes)
         if mime_type is not None:
@@ -176,7 +177,7 @@ def create_fs_tools(
                 try:
                     width, height = get_image_dimensions(raw_bytes)
                 except (UnidentifiedImageError, OSError, ValueError):
-                    return f"错误：图片文件 '{path}' 已损坏或无法解析。"
+                    return ToolError(f"错误：图片文件 '{path}' 已损坏或无法解析。")
                 return (
                     f"提示：文件 '{path}' 是图片 ({mime_type}, {width}x{height})，"
                     f"但当前模型 '{model_id}' 不支持图像输入，已省略图像画面"
@@ -186,7 +187,7 @@ def create_fs_tools(
             try:
                 data_url, width, height = encode_image_bytes(raw_bytes)
             except (UnidentifiedImageError, OSError, ValueError):
-                return f"错误：图片文件 '{path}' 已损坏或无法解析。"
+                return ToolError(f"错误：图片文件 '{path}' 已损坏或无法解析。")
 
             return ToolResult(
                 result=f"已加载图片 '{path}' ({mime_type}, {width}x{height})，附在随后的用户消息中。",
@@ -199,7 +200,7 @@ def create_fs_tools(
             )
 
         if b"\x00" in raw_bytes[:8192]:
-            return (
+            return ToolError(
                 f"错误：文件 '{path}' 为二进制文件，"
                 "当前 read 仅支持纯文本文件与光栅图片（PNG/JPEG/GIF/WEBP/BMP）。"
             )
@@ -207,20 +208,20 @@ def create_fs_tools(
         try:
             text = raw_bytes.decode("utf-8")
         except UnicodeDecodeError:
-            return (
+            return ToolError(
                 f"错误：文件 '{path}' 不是有效的 UTF-8 纯文本文件（或为不支持的二进制文件），"
                 "当前 read 仅支持 UTF-8 文本与光栅图片（PNG/JPEG/GIF/WEBP/BMP）。"
             )
 
         if limit < 1:
-            return "错误：limit 必须为正整数。"
+            return ToolError("错误：limit 必须为正整数。")
         if offset < 1:
             offset = 1
 
         normalized = text.replace("\r\n", "\n")
         if normalized == "":
             if offset > 1:
-                return f"错误：offset={offset} 超出文件总行数（空文件，共 0 行）。"
+                return ToolError(f"错误：offset={offset} 超出文件总行数（空文件，共 0 行）。")
             return ""
 
         lines = normalized.split("\n")
@@ -229,7 +230,7 @@ def create_fs_tools(
 
         total_lines = len(lines)
         if offset > total_lines:
-            return f"错误：offset={offset} 超出文件总行数（共 {total_lines} 行）。"
+            return ToolError(f"错误：offset={offset} 超出文件总行数（共 {total_lines} 行）。")
 
         start_idx = offset - 1
         max_lines = min(limit, READ_MAX_LINES)
@@ -279,13 +280,13 @@ def create_fs_tools(
             content (str): 要写入文件的完整文本内容。
         """
         if not path or not path.strip():
-            return "错误：文件路径 path 不能为空。"
+            return ToolError("错误：文件路径 path 不能为空。")
 
         normalized = content.replace("\r\n", "\n")
         try:
             fs.write_bytes(path, normalized.encode("utf-8"))
         except (IsADirectoryError, RuntimeError, OSError) as e:
-            return str(e) if str(e).startswith("错误：") else f"错误：{e}"
+            return ToolError(e if str(e).startswith("错误：") else f"错误：{e}")
         return f"文件 '{path}' 写入成功。"
 
     def edit(path: str, old_str: str, new_str: str) -> str:
@@ -297,22 +298,22 @@ def create_fs_tools(
             new_str (str): 替换后的新文本片段。
         """
         if not path or not path.strip():
-            return "错误：文件路径 path 不能为空。"
+            return ToolError("错误：文件路径 path 不能为空。")
         if not old_str:
-            return "错误：old_str 不能为空。"
+            return ToolError("错误：old_str 不能为空。")
 
         try:
             raw_bytes = fs.read_bytes(path)
         except (FileNotFoundError, IsADirectoryError, RuntimeError, OSError) as e:
-            return str(e) if str(e).startswith("错误：") else f"错误：{e}"
+            return ToolError(e if str(e).startswith("错误：") else f"错误：{e}")
 
         if b"\x00" in raw_bytes[:8192]:
-            return f"错误：文件 '{path}' 为二进制文件，无法使用 edit 修改。"
+            return ToolError(f"错误：文件 '{path}' 为二进制文件，无法使用 edit 修改。")
 
         try:
             raw_text = raw_bytes.decode("utf-8")
         except UnicodeDecodeError:
-            return f"错误：文件 '{path}' 不是有效的 UTF-8 文本文件，无法使用 edit 修改。"
+            return ToolError(f"错误：文件 '{path}' 不是有效的 UTF-8 文本文件，无法使用 edit 修改。")
 
         line_ending = "\r\n" if b"\r\n" in raw_bytes else "\n"
         content = raw_text.replace("\r\n", "\n")
@@ -321,9 +322,9 @@ def create_fs_tools(
 
         count = content.count(norm_old)
         if count == 0:
-            return "错误：未找到 old_str，请核对原文件内容后重写。"
+            return ToolError("错误：未找到 old_str，请核对原文件内容后重写。")
         if count > 1:
-            return f"错误：old_str 在文件中命中了 {count} 次，无法确定修改位置。请补充前后上下文使其唯一后重写。"
+            return ToolError(f"错误：old_str 在文件中命中了 {count} 次，无法确定修改位置。请补充前后上下文使其唯一后重写。")
 
         updated = content.replace(norm_old, norm_new, 1)
         if line_ending == "\r\n":
@@ -332,7 +333,7 @@ def create_fs_tools(
         try:
             fs.write_bytes(path, updated.encode("utf-8"))
         except (IsADirectoryError, RuntimeError, OSError) as e:
-            return str(e) if str(e).startswith("错误：") else f"错误：{e}"
+            return ToolError(e if str(e).startswith("错误：") else f"错误：{e}")
 
         return f"文件 '{path}' 修改成功。"
 

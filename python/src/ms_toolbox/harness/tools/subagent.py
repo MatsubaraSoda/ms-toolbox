@@ -7,6 +7,7 @@ from ms_toolbox.harness.llm import get_model_modalities
 from ms_toolbox.harness.session import Session
 from ms_toolbox.harness.tools import BUILTIN_TOOLS, SHELL_TOOLS, format_tools_doc
 from ms_toolbox.harness.tools.bash import active_containers, stop_container
+from ms_toolbox.harness.tools.utils import ToolError
 
 _MODALITY_ORDER = ("text", "image", "audio", "video", "file")
 
@@ -98,7 +99,8 @@ def describe_result(session: Session) -> tuple[str, str]:
 
 
 def _report(session_id: str, status: str, body: str) -> str:
-    return f"session_id: {session_id}\nstatus: {status}\n\n{body}"
+    report = f"session_id: {session_id}\nstatus: {status}\n\n{body}"
+    return ToolError(report) if status == "error" else report
 
 
 def format_subagent_result(session: Session) -> str:
@@ -137,13 +139,13 @@ def _find_session_id(session_id: str) -> str | None:
 
 
 def _not_found(session_id: str) -> str:
-    return f"未找到子会话 '{session_id}'，请核对 session_id 是否正确，或停下来向我确认。"
+    return ToolError(f"未找到子会话 '{session_id}'，请核对 session_id 是否正确，或停下来向我确认。")
 
 
 def _read_status(session_id: str) -> str:
     """status_only：纯只读，不启动、不弹中断、不改归属"""
     if not session_id:
-        return "status_only=True 需要传入已存在的 session_id。"
+        return ToolError("status_only=True 需要传入已存在的 session_id。")
     target_id = _find_session_id(session_id)
     if target_id is None:
         return _not_found(session_id)
@@ -159,7 +161,7 @@ def _read_status(session_id: str) -> str:
 def _follow_up_busy(target_id: str, caller_id: str, prompt: str, run_in_background: bool) -> str:
     """目标忙碌时：后台追问只入队，其余拒绝"""
     if not run_in_background:
-        return (
+        return ToolError(
             f"目标会话 '{target_id}' 当前正在运行中，无法并发调用或调用自身。"
             "如需追加指令请使用 run_in_background=True，查看进度请使用 status_only=True。"
         )
@@ -185,7 +187,7 @@ async def _preflight(session: Session) -> str | None:
     try:
         await asyncio.to_thread(kernel.build_request, session)
     except Exception as e:
-        return f"后台启动前置校验失败，子会话未启动：{e}"
+        return ToolError(f"后台启动前置校验失败，子会话未启动：{e}")
     return None
 
 
@@ -252,22 +254,22 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
             return await asyncio.to_thread(build_subagent_manual, subagent)
 
         if not session_id and not prompt:
-            return "新建子会话时 prompt 不能为空（若想查阅使用手册，请不传任何参数调用 subagent()）。"
+            return ToolError("新建子会话时 prompt 不能为空（若想查阅使用手册，请不传任何参数调用 subagent()）。")
 
         if tools is not None:
             invalid = [t for t in tools if t not in BUILTIN_TOOLS]
             if invalid:
-                return f"包含不存在的工具名称 {invalid}。请空参调用 subagent() 核对可用 tools 清单，或停下来向我确认。"
+                return ToolError(f"包含不存在的工具名称 {invalid}。请空参调用 subagent() 核对可用 tools 清单，或停下来向我确认。")
             active_shells = [t for t in dict.fromkeys(tools) if t in SHELL_TOOLS]
             if len(active_shells) > 1:
-                return "同一子会话不能同时启用 pwsh 与 bash，请只保留其一；若不确定子任务该跑在宿主机还是容器环境，请停下来和我讨论。"
+                return ToolError("同一子会话不能同时启用 pwsh 与 bash，请只保留其一；若不确定子任务该跑在宿主机还是容器环境，请停下来和我讨论。")
 
         if not session_id:
             subagent_map = get_subagents()
             if not subagent_map:
-                return "我的 subagents.yaml 目前还是空的，尚未配置可用模型。请不要重试，直接停下来提醒我去配置 subagents.yaml（配好后无需重启即可生效）。"
+                return ToolError("我的 subagents.yaml 目前还是空的，尚未配置可用模型。请不要重试，直接停下来提醒我去配置 subagents.yaml（配好后无需重启即可生效）。")
             if model not in subagent_map:
-                return (
+                return ToolError(
                     f"无法创建子会话：未传入已配置的 model（当前传入: {model!r}）。"
                     "如果你还没查阅过手册，请先空参调用 subagent() 查看可用 model 列表；"
                     "如果现有模型都不合适或你不确定该选哪个，请不要硬凑，直接停下来和我讨论。"
@@ -294,7 +296,7 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
         if target_id is None:
             return _not_found(session_id)
         if caller_id and kernel.is_ancestor(target_id, caller_id):
-            return f"目标会话 '{target_id}' 是当前会话自身或正在等待本会话结果的祖先会话，无法调用（会形成环路）。"
+            return ToolError(f"目标会话 '{target_id}' 是当前会话自身或正在等待本会话结果的祖先会话，无法调用（会形成环路）。")
         if kernel.is_busy(target_id):
             return _follow_up_busy(target_id, caller_id, prompt, run_in_background)
 

@@ -11,8 +11,8 @@ from ms_toolbox.harness.llm import (
     get_model_modalities,
     strip_unsupported_images,
 )
-from ms_toolbox.harness.session import Session
-from ms_toolbox.harness.tools.utils import ToolResult
+from ms_toolbox.harness.session import Session, make_default_title
+from ms_toolbox.harness.tools.utils import ToolError, ToolResult
 
 # 全局活跃会话进程表（session_id -> asyncio.Task）
 running_tasks: dict[str, asyncio.Task] = {}
@@ -232,6 +232,7 @@ def _settle_background_job(child_id: str, crashed: bool = False):
         submit(parent_id, {
             "kind": "notification",
             "child_session_id": child_id,
+            "child_title": child.meta.get("title") or make_default_title(child_id),
             "status": status,
             "content": (
                 f'<subagent_notification session_id="{child_id}" status="{status}">\n'
@@ -336,9 +337,6 @@ async def run_agent_loop(
     on_delta=None,
     on_update=None,
 ):
-    raw_steps = get_harness_config().get("max_steps")
-    max_steps = 5 if raw_steps in (None, "") else int(raw_steps)
-
     ui_assistant: dict | None = None
     pending_tool_calls: list[tuple[dict, dict]] = []
     pending_user_content: list[dict] = []
@@ -381,6 +379,8 @@ async def run_agent_loop(
         # 进入主循环与发送网络请求前先校验模型与工具表（如 OpenRouter 模型名存在性、pwsh 与 bash 互斥）；
         # 校验不通过则直接记录 error 中断并提前返回，不浪费 API 请求
         try:
+            raw_steps = get_harness_config().get("max_steps")
+            max_steps = 5 if raw_steps in (None, "") else int(raw_steps)
             request_base, tool_map, supports_image = await asyncio.to_thread(build_request, session)
         except Exception as e:
             err = traceback.format_exc()
@@ -550,7 +550,8 @@ async def run_agent_loop(
                             tool_result = await tool_func(**func_args)
                         else:
                             tool_result = await asyncio.to_thread(tool_func, **func_args)
-                        tool_status = "completed"
+                        raw = tool_result.result if isinstance(tool_result, ToolResult) else tool_result
+                        tool_status = "failed" if isinstance(raw, ToolError) else "completed"
                     except Exception:
                         error_detail = traceback.format_exc()
                         tool_result = (
@@ -564,6 +565,7 @@ async def run_agent_loop(
 
                 if not isinstance(tool_result, ToolResult):
                     tool_result = ToolResult(str(tool_result))
+                tool_result.result = str(tool_result.result)
 
                 tool_block["result"] = tool_result.result
                 tool_block["status"] = tool_status
