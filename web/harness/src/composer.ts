@@ -1,3 +1,4 @@
+import { createContextRing } from "./context-ring";
 import { el } from "./dom";
 import { icon, iconButton } from "./ui";
 import { Paperclip, ArrowUp, Square, X } from "lucide";
@@ -118,8 +119,9 @@ export function createComposer(callbacks: ComposerCallbacks) {
     );
   }
 
-  const actions = el("div", "ml-auto flex items-center gap-2", stopButton, sendButton);
+  const contextRing = createContextRing();
+  const actions = el("div", "ml-auto flex items-center gap-2", contextRing.root, stopButton, sendButton);
   root.append(previews, textarea, el("div", "flex items-center px-2 pb-2", attachmentButton, actions), picker);
 
-  return { root, render };
+  return { root, render, setContext: contextRing.render };
 }

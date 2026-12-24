@@ -33,6 +33,7 @@ const loaded = (id: string, draft_seq = 0): ServerMessage => ({
   draft_seq,
   retry: null,
   queue: [],
+  context_length: null,
 });
 
 const delta = (seq: number, text: string, block_type: "text" | "thought" = "text"): ServerMessage => ({

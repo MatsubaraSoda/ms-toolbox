@@ -2,7 +2,7 @@ import { el } from "../dom";
 import type { RetryState, SessionSummary } from "../protocol";
 import { renderWaitingHint, setWaitingText } from "./waiting-hint";
 import { clearMath } from "../markdown";
-import { copyButton } from "../ui";
+import { renderAssistantFooter } from "./assistant-footer";
 import { renderInterruptBlock } from "./interrupt-block";
 import { renderNotificationCard } from "./notification-card";
 import { REWIND_TITLE } from "./rewind-control";
@@ -17,7 +17,7 @@ import {
   updateStreamingThoughtBlock,
 } from "./thought-block";
 import { renderToolBlock, type ToolBlockContext } from "./tool-block";
-import type { AssistantMessage, Block, Message } from "./types";
+import type { Block, Message } from "./types";
 import { renderUserBubble } from "./user-bubble";
 
 export interface MessageCallbacks {
@@ -48,20 +48,6 @@ export function isAwaitingModel(message: Message | undefined, running: boolean):
   );
 }
 
-function createReplyCopyButton(message: AssistantMessage): HTMLButtonElement | null {
-  if (!message.complete) return null;
-  const text = message.blocks
-    .filter((block) => block.type === "text")
-    .map((block) => block.content)
-    .join("\n\n");
-  if (!text) return null;
-
-  const button = copyButton(text);
-  button.setAttribute("data-copy-reply", "");
-  // 让图标与正文左缘对齐
-  button.classList.add("-ml-2");
-  return button;
-}
 
 export function createSessionMessages({ onResume, onRewind, onOpenSession }: MessageCallbacks) {
   const root = el("section", "w-full max-w-180 min-w-0 h-fit py-6 px-4 flex flex-col gap-5");
@@ -166,7 +152,7 @@ export function createSessionMessages({ onResume, onRewind, onOpenSession }: Mes
 
       const beforeBlocks = old?.role === "assistant" ? old.blocks : [];
       // 附加节点先摘除：行内子元素下标须与块一一对应
-      assistantRow.querySelector(":scope > [data-copy-reply]")?.remove();
+      assistantRow.querySelector(":scope > [data-assistant-footer]")?.remove();
       assistantRow.querySelector(":scope > [data-waiting]")?.remove();
 
       message.blocks.forEach((block, j) => {
@@ -226,10 +212,8 @@ export function createSessionMessages({ onResume, onRewind, onOpenSession }: Mes
 
       trim(assistantRow, message.blocks.length);
 
-      const replyCopy = createReplyCopyButton(message);
-      if (replyCopy) {
-        assistantRow.append(replyCopy);
-      }
+      const footer = renderAssistantFooter(message);
+      if (footer) assistantRow.append(footer);
     });
 
     trim(list, messages.length);

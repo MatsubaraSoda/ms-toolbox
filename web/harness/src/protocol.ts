@@ -44,6 +44,27 @@ export type StoredBlock =
     }
   | { type: "interrupt"; reason: "stopped" | "max_steps" | "error"; detail?: string };
 
+/** 一个回合（可能含多次 LLM 请求）的用量；口径见后端 usage.py */
+export interface TurnUsage {
+  model?: string;
+  provider?: string;
+  steps?: number;
+  /** 末步输入 */
+  prompt_tokens: number;
+  /** 各步累加 */
+  completion_tokens: number;
+  /** 各步累加 */
+  total_tokens: number;
+  /** 末步输入 + 输出：当前上下文占用 */
+  context_tokens: number;
+  /** 各步累加，美元 */
+  cost?: number;
+  /** 末步缓存命中 */
+  cached_tokens?: number;
+  /** 各步累加 */
+  reasoning_tokens?: number;
+}
+
 export type StoredMessage =
   | {
       role: "user";
@@ -57,7 +78,7 @@ export type StoredMessage =
       child_title?: string;
       status?: string;
     }
-  | { role: "assistant"; blocks: StoredBlock[] };
+  | { role: "assistant"; blocks: StoredBlock[]; usage?: TurnUsage };
 
 export interface Draft {
   thought: string;
@@ -132,6 +153,8 @@ export type ServerMessage =
       draft_seq: number;
       retry: RetryState | null;
       queue: QueueItem[];
+      /** 会话模型的上下文窗口；未知时为 null */
+      context_length: number | null;
     }
   | { type: "messages"; session_id: string; data: StoredMessage[]; sessions: SessionSummary[] }
   | {
@@ -148,7 +171,15 @@ export type ServerMessage =
   | { type: "queue_withdrawn"; session_id: string; item_id: string; ok: boolean; item?: QueueItem }
   | { type: "session_copied" | "session_renamed"; sessions: SessionSummary[] }
   | { type: "session_deleted"; session_id: string; sessions: SessionSummary[] }
-  | { type: "config_updated"; session_id: string; meta: SessionMeta; sessions: SessionSummary[] }
+  | {
+      type: "config_updated";
+      session_id: string;
+      meta: SessionMeta;
+      sessions: SessionSummary[];
+      context_length: number | null;
+    }
+  /** 快照发出时模型目录尚未拉取，拿到后补发 */
+  | { type: "context_length"; session_id: string; model: string; context_length: number }
   | {
       type: "session_rewound";
       session_id: string;

@@ -7,7 +7,7 @@ import { initialState, reduce } from "../../src/store";
 const meta = { id: "a", title: "A", effort: "" as const, workspace_dir: ".", model: "m", provider: "", tools: [], system_prompt: "" };
 const retry = { attempt: 1, max_attempts: 3 };
 const loaded: ServerMessage = {
-  type: "session_loaded", session_id: "a", meta, sessions: [{ id: "a", title: "A" }], queue: [],
+  type: "session_loaded", session_id: "a", meta, sessions: [{ id: "a", title: "A" }], queue: [], context_length: null,
   messages: [{ role: "assistant", blocks: [{ type: "text", content: "上一步" }] }],
   draft: { thought: "", text: "半截" }, draft_seq: 2, retry: null,
 };

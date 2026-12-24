@@ -17,7 +17,7 @@ npx playwright test            # 含浏览器 E2E，需先 npm run build，并�
 
 `npm run build` 直接产出到 `python/src/ms_toolbox/harness/webdist/`（不入库），由 `msh` 在同一端口托管并随 wheel 分发；发布流程（`publish.yml`）会在 `uv build` 前执行构建。
 
-`e2e/app.spec.ts` 是全场景验收：`harness.ts` 建临时 `MSH_HOME` 并在空闲端口启动真实 `uv run msh`，模型请求指向 `fake_llm.py`（按消息中的关键词回放剧本，全程离线）。截图输出到仓库根的 `tmp/e2e-screenshots/`。
+`e2e/app.spec.ts` 是全场景验收：`harness.ts` 建临时 `MSH_HOME` 并在空闲端口启动真实后端，模型请求指向 `fake_llm.py`（按消息中的关键词回放剧本，全程离线）。后端经 `msh_stub.py` 启动，仅把模型目录指向假 LLM，以便离线获得 `context_length`。截图输出到仓库根的 `tmp/e2e-screenshots/`。
 
 ## 单向数据流
 
@@ -38,11 +38,15 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 | `shell.ts` / `sessions.ts` / `session-settings.ts` / `composer.ts` | 视图；不碰 WebSocket 与 store，互不 import |
 | `select.ts` | 自定义下拉框（替代原生 `<select>`） |
 | `auto-scroll.ts` | 消息区贴底跟随 |
+| `usage.ts` | 用量格式化与上下文占用派生（纯函数） |
+| `context-ring.ts` | Composer 内的上下文圆环与浮层 |
+| `messages/assistant-footer.ts` | 回复底栏：复制按钮与用量 |
 | `messages/system-prompt-card.ts` / `session-title.ts` | 置顶 System Prompt 卡片；跨会话标题引用 |
 | `messages/*`、`markdown.ts` | 消息渲染 |
 
 ## 状态约定
 
+- **未知事件**：reducer 忽略不认识的消息类型，服务端升级后仍开着的旧页面不会崩溃。
 - **结构共享**：`message-list.ts` 按引用复用 DOM。`share()` 让内容未变的消息与块沿用旧引用，从而保留折叠展开状态。不要原地修改 State。
 - **流式去重**：`session_loaded` 给出 `draft` + `draft_seq`；`stream_delta.seq <= seq` 丢弃。`messages` 快照清空草稿但保留 `seq`。未加载会话的增量忽略。
 - **自动重试**：`retry_state.retry` 非空时丢弃半截草稿并把 `seq` 推进到事件携带值；是否在重试完全以后端事件与 `session_loaded.retry` 为准。
@@ -52,6 +56,8 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 ## 视图约定
 
 - 视图消息与 `ui_messages` 下标一一对应。`AssistantMessage.complete` 为「非运行或非末条，且末块非 `interrupt`」，为真时显示复制回复按钮。
+- 回复底栏（`[data-assistant-footer]`）在本条不再生成中（`streaming` 为假）时挂载：左侧复制按钮，右侧 `{model} ({provider}) · {tokens} · ${cost}`（缺项省略，悬浮显示明细）。中断的回复只显示用量；旧存档没有 `usage` 则不显示。
+- 上下文圆环取最新一条带 `usage.context_tokens` 的回复，占比 75% 起琥珀色、90% 起红色；悬浮或键盘聚焦展开明细与本会话现存消息的累计花费。`#draft`、`context_length` 未知、或有回复内容却无任何用量记录（旧存档）时隐藏；空会话显示 0%。
 - `ThoughtBlock.streaming` 仅实时生成时为 `true`；没有 `seconds` 的已完成思考显示「已思考」。
 - 旧存档工具块缺 `status` 按 `completed`（结果为手动停止文案时按 `cancelled`）；会话未运行而块仍为 `running` 按 `cancelled`。
 - 草稿合成为末条助手消息尾部的临时 `thought` / `text` 块。

@@ -5,6 +5,7 @@ import { icon } from "./ui";
 import { createShell } from "./shell";
 import { createSessions, type SessionView } from "./sessions";
 import { createComposer } from "./composer";
+import { contextUsage } from "./usage";
 import { createSessionMessages } from "./messages/message-list";
 import { createSessionSettings } from "./session-settings";
 import { createStore, findCopiedSession, isCreationReceipt, type State } from "./store";
@@ -180,6 +181,7 @@ function render(state: State): void {
   const error = state.workspaceError;
   sessionSettings.setWorkspaceError(error && error.sessionId === state.activeId ? error.message : "");
   composer.render(state.drafts[draftKey(state.activeId)] ?? EMPTY_DRAFT, running);
+  composer.setContext(session ? contextUsage(session.stored, session.contextLength) : null);
   queueTray.render(queueEntries(state));
   notice.textContent = state.connected ? "" : "连接已断开，正在重连…";
 }

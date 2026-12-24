@@ -9,7 +9,7 @@ const meta = { id: "a", title: "A", effort: "" as const, workspace_dir: ".", mod
 const file = { name: "a.png", data_url: "data:image/png;base64,AA==" };
 const loaded = (queue: { id: string; kind: "user"; content: string }[] = []): ServerMessage => ({
   type: "session_loaded", session_id: "a", meta, messages: [], sessions: [{ id: "a", title: "A" }],
-  draft: null, draft_seq: 0, retry: null, queue,
+  draft: null, draft_seq: 0, retry: null, queue, context_length: null,
 });
 const run = (state: State, ...actions: Action[]) => actions.reduce(reduce, state);
 const inA = run(initialState, { type: "select", id: "a" }, loaded(), { type: "connection", connected: true });

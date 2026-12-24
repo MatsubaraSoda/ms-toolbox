@@ -31,6 +31,7 @@ export interface SessionState {
   /** 自动重试中；null 表示没有 */
   retry: RetryState | null;
   queue: QueueItem[];
+  contextLength: number | null;
   messages: Message[];
 }
 
@@ -273,6 +274,7 @@ export function reduce(state: State, action: Action): State {
           seq: action.draft_seq,
           retry: action.retry,
           queue: action.queue,
+          contextLength: action.context_length,
         }
       );
     }
@@ -335,8 +337,15 @@ export function reduce(state: State, action: Action): State {
       return patchSession(
         withSessions({ ...state, saving: undefined, workspaceError: null }, action.sessions),
         action.session_id,
-        { meta: share(state.loaded[action.session_id]?.meta, action.meta) }
+        {
+          meta: share(state.loaded[action.session_id]?.meta, action.meta),
+          contextLength: action.context_length,
+        }
       );
+    case "context_length":
+      // 拉取期间模型可能已被改掉
+      if (state.loaded[action.session_id]?.meta.model !== action.model) return state;
+      return withSession(state, action.session_id, { contextLength: action.context_length });
     case "session_copied":
       return { ...state, copying: undefined, sessions: share(state.sessions, action.sessions) };
     case "session_renamed":
@@ -374,6 +383,9 @@ export function reduce(state: State, action: Action): State {
       const next = addToDraft(confirm(state, [item_id]), session_id, { text: item.content });
       return queue ? patchSession(next, session_id, { queue }) : next;
     }
+    // 忽略未知事件（如服务端升级后仍开着的旧页面），避免状态变成 undefined
+    default:
+      return state;
   }
 }
 

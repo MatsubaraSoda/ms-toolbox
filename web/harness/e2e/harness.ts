@@ -1,4 +1,4 @@
-/** E2E 底座：临时 MSH_HOME + 假 LLM + 真实 `uv run msh` 子进程 */
+/** E2E 底座：临时 MSH_HOME + 假 LLM + 真实 msh 子进程（经 msh_stub.py 启动） */
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
@@ -76,7 +76,7 @@ export async function startHarness(): Promise<Harness> {
   fs.mkdirSync(workspace);
   fs.writeFileSync(path.join(workspace, "notes.txt"), "验收目标：思考块、工具块、代码与公式全部正确渲染。\n");
 
-  const fake = await launch(["run", "python", path.join(E2E_DIR, "fake_llm.py")], {}, /^(\d+)\r?$/m);
+  const fake = await launch(["run", "python", path.join(E2E_DIR, "fake_llm.py")], { MSH_HOME: home }, /^(\d+)\r?$/m);
   const llm = `http://127.0.0.1:${fake.match[1]}`;
   const port = await freePort();
 
@@ -98,7 +98,11 @@ export async function startHarness(): Promise<Harness> {
   let server: ChildProcess;
   try {
     server = (
-      await launch(["run", "msh", "--port", String(port)], { MSH_HOME: home, NO_PROXY: "127.0.0.1,localhost" }, /启动成功/)
+      await launch(
+        ["run", "python", path.join(E2E_DIR, "msh_stub.py"), "--port", String(port)],
+        { MSH_HOME: home, NO_PROXY: "127.0.0.1,localhost", E2E_MODELS_URL: `${llm}/api/v1/models` },
+        /启动成功/
+      )
     ).child;
   } catch (error) {
     killTree(fake.child);

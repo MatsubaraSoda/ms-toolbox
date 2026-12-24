@@ -7,7 +7,7 @@ const config: SessionConfig = { effort: "low", workspace_dir: "w", model: "m", p
 const meta = { ...config, id: "a", title: "A" };
 const sessions = [{ id: "a", title: "A" }];
 const loaded: ServerMessage = {
-  type: "session_loaded", session_id: "a", meta, messages: [], sessions, draft: null, draft_seq: 0, retry: null, queue: [],
+  type: "session_loaded", session_id: "a", meta, messages: [], sessions, draft: null, draft_seq: 0, retry: null, queue: [], context_length: null,
 };
 const run = (state: State, ...actions: Action[]) => actions.reduce(reduce, state);
 const inA = run(initialState, { type: "select", id: "a" }, loaded);
@@ -63,7 +63,7 @@ test("改名与保存设置同步会话列表和 meta.title", () => {
   const renamed = [{ id: "a", title: "B" }];
   const viaSidebar = run(inA, { type: "session_renamed", sessions: renamed });
   expect(viaSidebar.loaded.a.meta.title).toBe("B");
-  const viaSettings = run(inA, { type: "config_updated", session_id: "a", meta: { ...meta, title: "B" }, sessions: renamed });
+  const viaSettings = run(inA, { type: "config_updated", session_id: "a", meta: { ...meta, title: "B" }, sessions: renamed, context_length: null });
   expect(viaSettings.sessions).toEqual(renamed);
   expect(viaSettings.loaded.a.meta.title).toBe("B");
 });

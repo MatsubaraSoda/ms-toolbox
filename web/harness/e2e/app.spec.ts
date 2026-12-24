@@ -768,3 +768,134 @@ test("System Prompt 卡片与切换会话贴底", async ({ page }) => {
   await page.getByTitle("当前对话内容").click();
   await atBottom();
 });
+
+const footers = (page: Page) => main(page).locator("[data-assistant-footer]");
+const ring = (page: Page) => page.locator("[data-context-ring]");
+const ringButton = (page: Page) => page.getByRole("button", { name: "上下文用量" });
+const popover = (page: Page) => page.locator("[data-context-popover]");
+
+/** 悬浮展开浮层后截图（通用 shot 会把鼠标移走） */
+async function shotContext(page: Page, name: string): Promise<void> {
+  await ringButton(page).hover();
+  await expect(popover(page)).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+  await page.screenshot({ path: path.join(SCREENSHOT_DIR, `${name}.png`), animations: "disabled" });
+  // 浮层须完整落在视口内
+  const box = (await popover(page).boundingBox())!;
+  const { width, height } = page.viewportSize()!;
+  expect(box.x).toBeGreaterThanOrEqual(0);
+  expect(box.y).toBeGreaterThanOrEqual(0);
+  expect(box.x + box.width).toBeLessThanOrEqual(width);
+  expect(box.y + box.height).toBeLessThanOrEqual(height);
+}
+
+async function rewindLast(page: Page): Promise<void> {
+  await expect(stopButton(page)).toBeHidden();
+  await userBubbles(page).last().hover();
+  await main(page).getByTitle("回溯到此处").last().click();
+  await page.getByRole("button", { name: "确认回溯" }).filter({ visible: true }).click();
+}
+
+test("用量：底栏多步累加、圆环阶梯着色与浮层、回溯回退", async ({ page }) => {
+  await openDraft(page);
+  await expect(ring(page)).toBeHidden();
+  await send(page, "[showcase] 读取 notes.txt，并用代码和公式总结");
+  await expect(main(page).getByRole("cell", { name: "前端" })).toBeVisible();
+  await expect(stopButton(page)).toBeHidden();
+
+  // 两步：总量与花费累加
+  const stats = footers(page).locator("[data-usage]");
+  await expect(stats).toHaveText("test/mock-model (FakeProvider) · 25.8k tokens · $0.0064");
+  await expect(stats).toHaveAttribute("title", "输入 13,000 / 输出 800 / 缓存 8,000 / 思考 200 / 2 步");
+  // 复制图标与正文左缘对齐、与统计文本垂直居中
+  const icon = (await footers(page).locator("[data-copy-reply] svg").boundingBox())!;
+  const label = (await stats.boundingBox())!;
+  const heading = (await main(page).getByRole("heading", { name: "读取结果" }).boundingBox())!;
+  expect(Math.abs(icon.x - heading.x)).toBeLessThan(1);
+  expect(Math.abs(icon.y + icon.height / 2 - (label.y + label.height / 2))).toBeLessThan(2);
+
+  // 上下文只取末步：13000 + 400
+  await expect(ring(page)).toHaveAttribute("data-level", "normal");
+  await expect(popover(page)).toBeHidden();
+  await ringButton(page).hover();
+  for (const text of ["6.7%", "13.4k / 200.0k", "输入上下文13.0k", "缓存命中8.0k", "最近输出400", "本会话累计花费$0.0064"]) {
+    await expect(popover(page)).toContainText(text);
+  }
+  await shotContext(page, "22-context-normal");
+  await page.mouse.move(0, 0);
+  await expect(popover(page)).toBeHidden();
+  // 键盘聚焦同样展开
+  await ringButton(page).focus();
+  await expect(popover(page)).toBeVisible();
+  await ringButton(page).blur();
+
+  await send(page, "[ctx:82] 接近上限");
+  await expect(ring(page)).toHaveAttribute("data-level", "warning");
+  await expect(stopButton(page)).toBeHidden();
+  await expect(ring(page).locator("circle").nth(1)).toHaveClass("stroke-amber-500");
+  await expect(footers(page)).toHaveCount(2);
+  await ringButton(page).hover();
+  await expect(popover(page)).toContainText("82.0%");
+  await expect(popover(page)).toContainText("164.0k / 200.0k");
+  await shotContext(page, "23-context-warning");
+
+  await send(page, "[ctx:95] 即将耗尽");
+  await expect(ring(page)).toHaveAttribute("data-level", "danger");
+  await expect(ring(page).locator("circle").nth(1)).toHaveClass("stroke-red-500");
+  await ringButton(page).hover();
+  await expect(popover(page)).toContainText("95.0%");
+  await expect(popover(page)).toContainText("本会话累计花费$0.0128");
+  await shotContext(page, "24-context-danger");
+
+  // 窄屏下浮层与三个按钮不溢出
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expectNoOverflow(page);
+  await shotContext(page, "25-context-narrow");
+  // 长模型名在窄屏下于复制按钮右侧内部换行，不整段掉到下一行
+  await page.mouse.move(0, 0);
+  const narrow = footers(page).last();
+  await narrow.locator("[data-usage]").evaluate(
+    (e) => (e.textContent = "anthropic/claude-sonnet-5.6 (Amazon Bedrock) · 190.0k\u00a0tokens · $0.0032")
+  );
+  const copy = (await narrow.locator("[data-copy-reply]").boundingBox())!;
+  const text = (await narrow.locator("[data-usage]").boundingBox())!;
+  expect(text.x).toBeGreaterThan(copy.x + copy.width);
+  await expectNoOverflow(page);
+  await shot(page, "28-usage-narrow-long");
+  await page.setViewportSize({ width: 1280, height: 900 });
+
+  await rewindLast(page);
+  await expect(ring(page)).toHaveAttribute("data-level", "warning");
+  await rewindLast(page);
+  await expect(ring(page)).toHaveAttribute("data-level", "normal");
+  await ringButton(page).hover();
+  await expect(popover(page)).toContainText("13.4k / 200.0k");
+  await expect(popover(page)).toContainText("本会话累计花费$0.0064");
+
+  // 刷新后从存档恢复
+  await page.reload();
+  await expect(stats).toHaveText("test/mock-model (FakeProvider) · 25.8k tokens · $0.0064");
+  await expect(ring(page)).toHaveAttribute("data-level", "normal");
+  await page.getByRole("button", { name: "新建对话" }).click();
+  await expect(ring(page)).toBeHidden();
+});
+
+test("用量：生成中不挂底栏，中断后保留已完成步骤的消耗", async ({ page }) => {
+  await newChat(page, "[tool] 跑一条命令后停掉");
+  await expect(main(page).getByText("正在运行命令")).toBeVisible();
+  await expect(footers(page)).toHaveCount(0);
+  // 第一步的用量已经到达，运行中即可查看圆环
+  await ringButton(page).hover();
+  await expect(popover(page)).toContainText("12.4k / 200.0k");
+  await expect(stopButton(page)).toBeVisible();
+  await shotContext(page, "26-context-running");
+
+  await stopButton(page).click();
+  await expect(main(page).getByText("已停止")).toBeVisible();
+  await expect(footers(page).locator("[data-usage]")).toHaveText(
+    "test/mock-model (FakeProvider) · 12.4k tokens · $0.0032"
+  );
+  await expect(footers(page).locator("[data-copy-reply]")).toHaveCount(0);
+  await page.mouse.move(0, 0);
+  await shot(page, "27-usage-interrupted");
+});

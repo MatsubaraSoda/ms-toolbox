@@ -1,3 +1,5 @@
+import type { TurnUsage } from "../protocol";
+
 export type BuiltinToolName =
   | "read"
   | "write"
@@ -57,6 +59,9 @@ export interface AssistantMessage {
   role: "assistant";
   blocks: Block[];
   complete: boolean;
+  /** 本条仍在生成中（运行中的末条），此时不挂底栏 */
+  streaming?: boolean;
+  usage?: TurnUsage;
 }
 
 export type NotificationStatus = "completed" | "max_steps" | "stopped" | "error";

@@ -12,6 +12,10 @@
                recover3（自动重试的请求首字前）
   [exhaust]    始终返回 502，自动重试耗尽
   [dollar]     pwsh 命令含 $ 且非零退出（工具块 failed）
+  [ctx:NN]     可叠加：本次请求的上下文占用为窗口的 NN%
+
+每个完整响应都带 provider 与 usage（含 cost、cached_tokens、reasoning_tokens）：默认输入 12000
+（工具返回后 13000）、输出 400、花费 $0.0032；模型目录给出的窗口为 200000。
 """
 
 import json
@@ -24,6 +28,25 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 FIXTURES = Path(__file__).parent / "fixtures"
+CONTEXT_LENGTH = 200_000
+PROVIDER = "FakeProvider"
+
+
+def usage_of(prompt: str, after_tool: bool) -> dict:
+    completion = 400
+    level = re.search(r"\[ctx:(\d+)\]", prompt)
+    if level:
+        prompt_tokens = CONTEXT_LENGTH * int(level[1]) // 100 - completion
+    else:
+        prompt_tokens = 13_000 if after_tool else 12_000
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion,
+        "total_tokens": prompt_tokens + completion,
+        "cost": 0.0032,
+        "prompt_tokens_details": {"cached_tokens": 8000},
+        "completion_tokens_details": {"reasoning_tokens": 100},
+    }
 
 GATES: defaultdict[str, threading.Event] = defaultdict(threading.Event)
 REQUESTS: list[dict] = []
@@ -93,7 +116,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(REQUESTS)
         if self.path == "/api/v1/models":
             return self._json({"data": [
-                {"id": mid, "architecture": {"input_modalities": ["text", "image"]}}
+                {
+                    "id": mid,
+                    "architecture": {"input_modalities": ["text", "image"]},
+                    # 标称上限大于实际上游窗口：应以 top_provider 为准
+                    "context_length": 1_000_000,
+                    "top_provider": {"context_length": CONTEXT_LENGTH},
+                }
                 for mid in ("test/mock-model", "test/sub-model")
             ]})
         self._json({"error": "not found"}, 404)
@@ -113,8 +142,10 @@ class Handler(BaseHTTPRequestHandler):
     # ---- SSE ----
 
     def _send(self, delta: dict, finish: str | None = None):
-        chunk = {"id": "fake", "model": "test/mock-model",
-                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        self._chunk({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+
+    def _chunk(self, data: dict):
+        chunk = {"id": "fake", "model": "test/mock-model", "provider": PROVIDER, **data}
         self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
         self.wfile.flush()
 
@@ -220,6 +251,8 @@ class Handler(BaseHTTPRequestHandler):
             self._stream("content", "已处理：" + "；".join(batch))
 
         self._send({}, finish)
+        # 与 OpenRouter 一致：用量在末帧单独下发
+        self._chunk({"choices": [], "usage": usage_of(prompt, after_tool)})
         self.wfile.write(b"data: [DONE]\n\n")
 
 

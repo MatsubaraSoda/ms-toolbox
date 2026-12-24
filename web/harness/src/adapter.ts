@@ -62,6 +62,12 @@ export function toViewMessages(
     const blocks = message.blocks.map((block) => toBlock(block, running && isLast));
     if (isLast && draft) blocks.push(...draftBlocks(draft));
     const complete = !(running && isLast) && blocks.at(-1)?.type !== "interrupt";
-    return { role: "assistant", blocks, complete };
+    return {
+      role: "assistant",
+      blocks,
+      complete,
+      ...(running && isLast && { streaming: true }),
+      ...(message.usage && { usage: message.usage }),
+    };
   });
 }

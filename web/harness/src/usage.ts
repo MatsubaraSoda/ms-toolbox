@@ -1,0 +1,82 @@
+/** 用量数据的格式化与派生（纯函数，不碰 DOM） */
+import type { StoredMessage, TurnUsage } from "./protocol";
+
+export function formatTokens(count: number): string {
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(2)}M`;
+  if (count >= 1000) return `${(count / 1000).toFixed(1)}k`;
+  return String(count);
+}
+
+export function formatCost(cost: number): string {
+  if (cost > 0 && cost < 0.0001) return "<$0.0001";
+  return `$${cost.toFixed(cost < 1 ? 4 : 2)}`;
+}
+
+/** 消息底栏主文本：`{model} ({provider}) · {tokens} · ${cost}`，无值项省略 */
+export function usageSummary({ model, provider, total_tokens, cost }: TurnUsage): string {
+  return [
+    model && (provider ? `${model} (${provider})` : model),
+    `${formatTokens(total_tokens)} tokens`,
+    cost != null && formatCost(cost),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+export function usageDetail(usage: TurnUsage): string {
+  const count = (value = 0) => value.toLocaleString("en-US");
+  return [
+    `输入 ${count(usage.prompt_tokens)}`,
+    `输出 ${count(usage.completion_tokens)}`,
+    `缓存 ${count(usage.cached_tokens)}`,
+    `思考 ${count(usage.reasoning_tokens)}`,
+    `${usage.steps ?? 1} 步`,
+  ].join(" / ");
+}
+
+export interface ContextUsage {
+  used: number;
+  limit: number;
+  /** 0–100 */
+  percent: number;
+  /** 以下三项取最新一步 */
+  input: number;
+  cached: number;
+  output: number;
+  /** 本会话现存消息的累计花费 */
+  sessionCost: number;
+}
+
+/**
+ * 上下文圆环数据：取最新一条带用量的回复（回溯后自然回退到剩余的最新回合）。
+ * 窗口未知时返回 null；有回复内容却完全没有用量记录（旧存档）时同样返回 null，避免误报 0%。
+ */
+export function contextUsage(messages: StoredMessage[], limit: number | null): ContextUsage | null {
+  if (!limit) return null;
+  let last: TurnUsage | undefined;
+  let sessionCost = 0;
+  let unrecorded = false;
+  for (const message of messages) {
+    if (message.role !== "assistant") continue;
+    if (message.usage) {
+      sessionCost += message.usage.cost ?? 0;
+      if (message.usage.context_tokens != null) last = message.usage;
+    } else if (message.blocks.some((block) => block.type !== "interrupt")) {
+      unrecorded = true;
+    }
+  }
+  if (!last && unrecorded) return null;
+
+  const used = last?.context_tokens ?? 0;
+  const input = last?.prompt_tokens ?? 0;
+  return {
+    used,
+    limit,
+    percent: Math.min((used / limit) * 100, 100),
+    input,
+    cached: last?.cached_tokens ?? 0,
+    // completion_tokens 是回合累计值，末步输出须由上下文占用反推
+    output: used - input,
+    sessionCost,
+  };
+}
