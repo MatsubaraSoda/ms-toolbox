@@ -141,7 +141,7 @@ async def pwsh(command: str, timeout: int = 30) -> str:
    | 调用 | 目标状态 | 行为 |
    | --- | --- | --- |
    | 任意带 `session_id` 的执行调用 | 自身，或沿同步等待链 / 后台归属链的祖先 | 拒绝（防环路与死锁） |
-   | `status_only=True` | 任意（须已存在） | 只读：运行中返回 `running` + 草稿 / 当前工具 / 最近正文摘要；空闲返回真实状态与结论。忽略其他参数，不启动、不弹中断、不改归属 |
+   | `status_only=True` | 任意（须已存在） | 只读：运行中返回 `running` + 正在生成参数的工具名 / 草稿 / 当前工具 / 最近正文摘要；空闲返回真实状态与结论。忽略其他参数，不启动、不弹中断、不改归属 |
    | 空 `prompt` | 空闲且无中断 | 直接返回最终结果 |
    | `run_in_background=True` | 空闲（新建 / 追问 / 续跑） | 先用 `build_request` 校验（失败则不落盘、不启动），再启动并返回 `async_launched` |
    | `run_in_background=True` + `prompt` | 忙碌 | `prompt` 以 `kind="user"` 入子会话队列，归属改挂当前会话，返回 `queued`；`tools` / `system_prompt` / `title` 不生效 |
@@ -160,4 +160,4 @@ async def pwsh(command: str, timeout: int = 30) -> str:
 1. **工具实现模块（`src/ms_toolbox/harness/tools/<module>.py`）**：编写带规范 Google Docstring 的函数及闭包工厂函数。
 2. **工具注册表与组装闸门（`src/ms_toolbox/harness/tools/__init__.py`）**：同步更新 `BUILTIN_TOOLS`（若属终端工具则同步更新 `SHELL_TOOLS`）、`format_tools_doc()` 与 `build_tools()`（`subagent` 空参手册的工具清单会自动随之更新）。
 3. **前端工具清单**：设置栏勾选项由后端 `init_state.tools`（即 `BUILTIN_TOOLS`）动态下发，无需改 HTML；同步 `web/harness/src/agent-preset.ts` 的回退清单 `DEFAULT_TOOLS`（终端工具另需核对 `exclusiveShell()`）。
-4. **前端消息流工具展示（`web/harness/src/messages/tool-block.ts`）**：对齐图标与动作文案字典（缺省回退为通用扳手图标），并按需更新同目录 `types.ts` 的工具名类型。
+4. **前端消息流工具展示（`web/harness/src/messages/tool-block.ts`）**：对齐图标、动作文案与参数生成期文案（`drafting`）字典及摘要字段 `TARGET_KEYS`（缺省回退为通用扳手图标），并按需更新同目录 `types.ts` 的工具名类型。

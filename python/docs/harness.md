@@ -114,7 +114,7 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web_se
 - **`usage.py`（回合用量汇总）**
   纯函数 `accumulate_usage()`，把单步 LLM 响应累加进 assistant 消息的 `usage`（口径见 [会话存档与双轨消息契约](./harness/session.md) §3.3）。
 - **`llm.py`（大模型 HTTP 通信、SSE 流式组装与模型目录缓存）**
-  向上游屏蔽流式与非流式接口差异，对外统一提供 `fetch_llm(request_body, on_delta)`（连接超时 15s、读取超时 180s；流式响应提前断开且无结束标志时抛 `ConnectionError`）；同时维护 OpenRouter `/api/v1/models` 进程级输入模态缓存 `get_model_modalities()`（未命中刷新后仍无此模型则直接报错拦截）与历史图片内存降级函数 `strip_unsupported_images()`。
+  向上游屏蔽流式与非流式接口差异，对外统一提供 `fetch_llm(request_body, on_delta)`（流式时回调思考、正文与工具调用增量，后者经 `tool_stream.py` 节流；连接超时 15s、读取超时 180s；流式响应提前断开且无结束标志时抛 `ConnectionError`）；同时维护 OpenRouter `/api/v1/models` 进程级输入模态缓存 `get_model_modalities()`（未命中刷新后仍无此模型则直接报错拦截）与历史图片内存降级函数 `strip_unsupported_images()`。
 - **`session.py`（纯同步会话存档管理）**
   不依赖异步事件循环与网络通信，纯粹负责本地 `sessions/{session_id}/` 下三件套存档与双轨状态维护（见 [会话存档与双轨消息契约](./harness/session.md)）：包括会话增删改查、配置同步、附件落盘、`pwsh_outputs/` 与 `bash_outputs/` 路径管理、原始流水与错误留痕、安全中断块读写及 `rewind_to` 双轨回溯截断。
 - **`tools/`（自动 Schema 解析与 8 大内置工具实现）**

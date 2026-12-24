@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import inspect
 import json
 import time
@@ -12,6 +13,7 @@ from ms_toolbox.harness.llm import (
     strip_unsupported_images,
 )
 from ms_toolbox.harness.session import Session, make_default_title
+from ms_toolbox.harness.tool_stream import ToolCallThrottle
 from ms_toolbox.harness.tools.utils import ToolError, ToolResult
 from ms_toolbox.harness.usage import accumulate_usage
 
@@ -19,7 +21,8 @@ from ms_toolbox.harness.usage import accumulate_usage
 running_tasks: dict[str, asyncio.Task] = {}
 
 # 活跃会话流式内存草稿与单调递增序号（session_id -> draft dict / int）
-_session_drafts: dict[str, dict[str, str]] = {}
+# 草稿形如 {"thought", "text"}，生成工具调用时另有按 index 排序的 "tool_calls"
+_session_drafts: dict[str, dict] = {}
 _session_seqs: dict[str, int] = {}
 # 正在自动重试 LLM 请求的会话（session_id -> {"attempt", "max_attempts"}）
 _session_retries: dict[str, dict[str, int]] = {}
@@ -60,11 +63,47 @@ def _clear_draft(session_id: str):
     _session_drafts.pop(session_id, None)
 
 
-def get_draft(session_id: str) -> tuple[dict[str, str] | None, int]:
+def _merge_tool_call(draft: dict, payload: dict):
+    calls = draft.setdefault("tool_calls", [])
+    call = next((c for c in calls if c["index"] == payload["index"]), None)
+    if call is None:
+        call = {"index": payload["index"], "call_id": "", "name": "", "args_text": ""}
+        calls.append(call)
+        calls.sort(key=lambda c: c["index"])
+    call["call_id"] = payload["call_id"] or call["call_id"]
+    call["name"] = payload["name"] or call["name"]
+    call["args_text"] += payload["delta"]
+
+
+def _keep_draft_tool_calls(session_id: str, calls: list[dict]):
+    """草稿只保留尚未转正的工具调用；一个不剩则整个清除"""
+    if calls:
+        _session_drafts[session_id] = {"thought": "", "text": "", "tool_calls": calls}
+    else:
+        _clear_draft(session_id)
+
+
+def _promote_draft_tool(session_id: str, tool_call: dict):
+    """工具块写入 ui_messages 时同步移出草稿，两边合起来每个调用始终恰好出现一次"""
+    calls = (_session_drafts.get(session_id) or {}).get("tool_calls")
+    if not calls:
+        return
+    done = next((c for c in calls if c["call_id"] == tool_call["id"]), None) or next(
+        (c for c in calls if c["index"] == tool_call.get("index")), None
+    )
+    _keep_draft_tool_calls(session_id, [c for c in calls if c is not done])
+
+
+def get_draft(session_id: str) -> tuple[dict | None, int]:
     """返回指定会话当前未落盘的流式草稿副本与最新序号"""
     draft = _session_drafts.get(session_id)
     seq = _session_seqs.get(session_id, 0)
-    return (dict(draft) if draft is not None else None), seq
+    if draft is None:
+        return None, seq
+    copied = dict(draft)
+    if "tool_calls" in copied:
+        copied["tool_calls"] = [dict(c) for c in copied["tool_calls"]]
+    return copied, seq
 
 
 def get_retry(session_id: str) -> dict[str, int] | None:
@@ -128,7 +167,7 @@ async def _notify_update(session: Session):
             await listener["on_update"](session)
 
 
-async def _notify_delta(session_id: str, block_type: str, delta: str, seq: int):
+async def _notify_delta(session_id: str, block_type: str, delta: str | dict, seq: int):
     for listener in _listeners:
         if listener["on_delta"]:
             if listener["delta_takes_seq"]:
@@ -375,21 +414,14 @@ async def _request_step(
     while True:
         thought_start: float | None = None
         thought_end: float | None = None
+        stream_lock = asyncio.Lock()
 
-        async def wrapped_on_delta(block_type: str, delta: str):
-            nonlocal thought_start, thought_end
-            if not delta:
-                return
-            if llm.STREAM:
-                if block_type == "thought" and thought_start is None:
-                    thought_start = time.monotonic()
-                elif block_type == "text" and thought_start is not None and thought_end is None:
-                    thought_end = time.monotonic()
-
-            # 重试后重新收到有效流：撤掉重试提示
-            await _set_retry(session.id, None)
+        # 草稿与序号只在下发时推进：快照里的 draft 恰好对应 draft_seq，节流缓冲中的内容不会重复
+        async def publish(block_type: str, delta: str | dict):
             draft = _session_drafts.setdefault(session.id, {"thought": "", "text": ""})
-            if block_type in draft:
+            if block_type == "tool_call":
+                _merge_tool_call(draft, delta)
+            elif block_type in draft:
                 draft[block_type] += delta
             seq = _next_seq(session.id)
 
@@ -399,8 +431,29 @@ async def _request_step(
                 else:
                     await on_delta(block_type, delta)
 
+        tool_throttle = ToolCallThrottle(functools.partial(publish, "tool_call"), stream_lock)
+
+        async def wrapped_on_delta(block_type: str, delta: str | dict):
+            nonlocal thought_start, thought_end
+            if not delta:
+                return
+            if llm.STREAM:
+                if block_type == "thought" and thought_start is None:
+                    thought_start = time.monotonic()
+                elif block_type != "thought" and thought_start is not None and thought_end is None:
+                    thought_end = time.monotonic()
+
+            # 重试后重新收到有效流：撤掉重试提示
+            await _set_retry(session.id, None)
+            if block_type == "tool_call":
+                await tool_throttle.feed(delta)
+            else:
+                async with stream_lock:
+                    await publish(block_type, delta)
+
         try:
             response_body = await fetch_llm(request_body, on_delta=wrapped_on_delta)
+            await tool_throttle.flush()
             stream_thought_seconds = response_body.pop("_thought_seconds", None)
             if thought_start is not None and thought_end is None:
                 thought_end = time.monotonic()
@@ -427,6 +480,7 @@ async def _request_step(
                 for tc in msg.get("tool_calls") or []
             ]
         except Exception as e:
+            await tool_throttle.flush()
             # 半截流草稿作废（前端收到重试状态时同步丢弃）
             _clear_draft(session.id)
             err = traceback.format_exc()
@@ -439,6 +493,8 @@ async def _request_step(
             await _set_retry(session.id, {"attempt": attempt, "max_attempts": retry.MAX_RETRIES})
             await retry.sleep(retry.retry_delay(attempt, e))
             continue
+        finally:
+            tool_throttle.close()
 
         await _set_retry(session.id, None)
         seconds = stream_thought_seconds
@@ -572,7 +628,9 @@ async def run_agent_loop(
                     "content": msg["content"],
                 })
 
-            _clear_draft(session.id)
+            # 思考与正文已进消息块；待执行的工具调用留在草稿里，逐个转正时再移除
+            draft_calls = (_session_drafts.get(session.id) or {}).get("tool_calls", [])
+            _keep_draft_tool_calls(session.id, draft_calls if "tool_calls" in assistant_message else [])
 
             if "tool_calls" not in assistant_message:
                 # 边界 (c)：本应结束时队列非空则续跑；仅剩通知且步数用尽时交给收尾唤醒
@@ -598,6 +656,7 @@ async def run_agent_loop(
                 }
                 ui_assistant["blocks"].append(tool_block)
                 active_tool_block = tool_block
+                _promote_draft_tool(session.id, tool_call)
                 await save_and_update()
 
                 tool_func = tool_map.get(func_name)
@@ -724,7 +783,7 @@ def start(session: Session) -> asyncio.Task:
     if session.id in running_tasks:
         return running_tasks[session.id]
 
-    async def handle_delta(block_type: str, delta: str, seq: int):
+    async def handle_delta(block_type: str, delta: str | dict, seq: int):
         await _notify_delta(session.id, block_type, delta, seq)
 
     async def handle_update():

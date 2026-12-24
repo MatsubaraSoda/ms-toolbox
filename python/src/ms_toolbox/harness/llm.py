@@ -355,6 +355,18 @@ async def _fetch_stream(url: str, headers: dict, request_body: dict, on_delta=No
                         thought_end = time.monotonic()
                 if delta.get("content") and on_delta:
                     await on_delta("text", delta["content"])
+                if on_delta:
+                    for tc in delta.get("tool_calls") or []:
+                        # 带错误的帧不会进入拼装器
+                        call = assembler.tool_calls.get(tc["index"])
+                        if call:
+                            # id / name 取累计值，arguments 只给本帧增量
+                            await on_delta("tool_call", {
+                                "index": tc["index"],
+                                "call_id": call["id"],
+                                "name": call["function"]["name"],
+                                "delta": (tc.get("function") or {}).get("arguments") or "",
+                            })
     finally:
         stop_event.set()
 

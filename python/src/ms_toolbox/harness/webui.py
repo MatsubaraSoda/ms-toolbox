@@ -201,12 +201,13 @@ async def _on_running_change():
     })
 
 
-async def _on_delta(session_id: str, block_type: str, delta: str, seq: int):
+async def _on_delta(session_id: str, block_type: str, delta: str | dict, seq: int):
+    # tool_call 的 delta 是 {"index", "call_id", "name", "delta"}，字段平铺进事件
     await broadcast_to_frontend({
         "type": "stream_delta",
         "session_id": session_id,
         "block_type": block_type,
-        "delta": delta,
+        **(delta if isinstance(delta, dict) else {"delta": delta}),
         "seq": seq,
     })
 
@@ -233,6 +234,8 @@ async def _on_update(session: Session):
         "type": "messages",
         "session_id": session.id,
         "data": session.ui_messages,
+        # 尚未转正的工具调用（思考与正文在落盘前已清出草稿）
+        "draft": kernel.get_draft(session.id)[0],
         "sessions": list_sessions(),
     })
 

@@ -50,7 +50,8 @@
    - **`async def` 异步协程工具**（如 `subagent`、`pwsh`、`bash`）：直接在事件循环中 `await tool_func(**func_args)`；
    - **普通 `def` 同步阻塞工具**（如文件读写、HTTP 请求）：通过 `await asyncio.to_thread(tool_func, **func_args)` 放入工作线程执行，不阻塞主事件循环。
    - 工具正常返回时原地更新 `result`（统一存为纯 `str`）：返回值（或 `ToolResult.result`）是 `ToolError` 时记 `status="failed"`，否则记 `"completed"`；若工具内部抛出未捕获异常（非 `CancelledError`），内核捕获完整 Traceback 并原地更新 `status="failed"` 回传模型，引导模型区分传参错误（自行修正重试）与工具代码 Bug（立即停止汇报）。
-4. **流式思考计时与草稿序号（`seconds` / `draft` / `seq`）**：流式模式（`llm.STREAM=True`）下，从收到本轮第一个非空 `reasoning` 增量起计时（`time.monotonic()`），至收到第一个正文/工具调用增量或本轮 `fetch_llm` 返回时截止，记录 `max(1, round(elapsed))` 至 `thought.seconds`（非流式模式省略该字段）。同时为每个会话维护未落盘流式内存草稿 `draft`（`{"thought": "...", "text": "..."}`，无未落盘内容时为 `None`）与单调递增序号 `seq`；每条流式增量推进 `seq` 并更新 `draft`，在写入正式消息块落盘前清空 `draft`。
+4. **流式思考计时与草稿序号（`seconds` / `draft` / `seq`）**：流式模式（`llm.STREAM=True`）下，从收到本轮第一个非空 `reasoning` 增量起计时（`time.monotonic()`），至收到第一个正文/工具调用增量或本轮 `fetch_llm` 返回时截止，记录 `max(1, round(elapsed))` 至 `thought.seconds`（非流式模式省略该字段）。同时为每个会话维护未落盘流式内存草稿 `draft`（`{"thought": "...", "text": "..."}`，生成工具调用时另含 `"tool_calls": [{"index", "call_id", "name", "args_text"}]`；无未落盘内容时为 `None`）与单调递增序号 `seq`；每次**下发**增量时推进 `seq` 并更新 `draft`（节流缓冲中的内容两者都不计，快照与增量因此不会重复）。思考与正文写入消息块前清出草稿；工具调用则逐个在其工具块写入 `ui_messages` 时移出，执行前面的工具期间，后面的调用仍留在草稿中。
+   - **工具调用参数节流（`tool_stream.py`）**：`llm.py` 对每帧 `tool_calls` 回调 `on_delta("tool_call", {"index", "call_id", "name", "delta"})`（`call_id` / `name` 为累计值，`delta` 为本帧 `arguments` 片段）。每个 `index` 首次出现或 `call_id` / `name` 变化时立即下发，纯参数增量按 60ms 窗口合并；流结束或抛错前送出尾包，停止时直接取消定时器。同一请求的所有下发共用一把锁，保证按 `seq` 顺序发出。首个工具增量与思考、正文一样立即清除重试状态。
 5. **步数上限中断**：本轮全部工具闭合落盘后，若 `max_steps > 0 and step >= max_steps`，追加 `{"type": "interrupt", "reason": "max_steps"}` 并退出循环。
 
 ### 2.3 瞬态故障自动重试（`retry.py`）
@@ -157,7 +158,7 @@
 | `on_update(session)` | 任务启动首帧（落盘用户提问后），以及每次 `save_messages()` 后 | 左侧边栏**立即浮现新创建的 Subagent 子会话**，并增量同步消息块 |
 | `on_queue_change(session_id, queue)` | 入队、撤回、吸纳后 | 广播排队列表全量 |
 | `on_retry_change(session_id, state, seq)` | 自动重试状态变化时（§2.3） | 丢弃半截流、提示正在重试 |
-| `on_delta(session_id, block_type, delta, seq)` | `fetch_llm` 流式吐出 `thought` 或 `text` 增量时 | 人类在左侧边栏点开任意运行中的主/子会话，即可实时观看流式打字输出，并通过 `seq` 与 `get_draft()` 去重对齐 |
+| `on_delta(session_id, block_type, delta, seq)` | `fetch_llm` 流式吐出增量时：`block_type` 为 `thought` / `text` 时 `delta` 是字符串，为 `tool_call` 时是 `{"index", "call_id", "name", "delta"}`（已节流） | 人类在左侧边栏点开任意运行中的主/子会话，即可实时观看流式打字输出，并通过 `seq` 与 `get_draft()` 去重对齐 |
 
 ### 4.2 三端 `interrupt` 中断状态对称消费矩阵
 

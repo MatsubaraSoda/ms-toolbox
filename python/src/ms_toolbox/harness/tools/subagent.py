@@ -115,12 +115,15 @@ def _tail(text: str, limit: int = 500) -> str:
 def _describe_progress(session: Session) -> str:
     """运行中会话的只读进度摘要：流式草稿 > 正在执行的工具 > 最近正文"""
     draft, _ = kernel.get_draft(session.id)
+    last = session.ui_messages[-1] if session.ui_messages else {}
+    executing = any(b["type"] == "tool" and b.get("status") == "running" for b in last.get("blocks", []))
+    if draft and draft.get("tool_calls") and not executing:
+        return f"[正在生成工具参数] {draft['tool_calls'][-1]['name']}"
     if draft and draft["text"]:
         return f"[正在输出正文] {_tail(draft['text'])}"
     if draft and draft["thought"]:
         return f"[正在思考] {_tail(draft['thought'])}"
 
-    last = session.ui_messages[-1] if session.ui_messages else {}
     for block in reversed(last.get("blocks", [])):
         if block["type"] == "tool" and block.get("status") == "running":
             return f"[正在执行工具] {block['name']}"
