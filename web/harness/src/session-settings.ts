@@ -158,7 +158,8 @@ export function createSessionSettings({
     toolInput.name = "tools";
     toolInput.value = tool;
     toolInput.checked = selectedTools.includes(tool);
-    toolInput.addEventListener("change", () => {
+    // 必须用 input：change 晚于外层表单的 input 冒泡，草稿回写会先把勾选抹掉
+    toolInput.addEventListener("input", () => {
       const next = selectedTools.filter((name) => name !== tool);
       if (toolInput.checked) next.push(tool);
       setSelectedTools(exclusiveShell(next, tool));

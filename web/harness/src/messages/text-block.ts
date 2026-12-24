@@ -6,9 +6,12 @@ const PROSE_CLASS =
   "mathjax-ignore prose prose-neutral prose-sm max-w-none wrap-anywhere";
 
 /** 创建纯 Markdown 富文本节点（供正文块与思考块共用） */
-export function createMarkdownView(content: string, streaming = false): HTMLDivElement {
+export function createMarkdownView(
+  content: string,
+  { streaming = false, breaks = false } = {}
+): HTMLDivElement {
   const box = el("div", PROSE_CLASS);
-  box.innerHTML = renderMarkdown(content);
+  box.innerHTML = renderMarkdown(content, { breaks });
 
   if (streaming) {
     box.classList.add("streaming");
@@ -21,7 +24,7 @@ export function createMarkdownView(content: string, streaming = false): HTMLDivE
 
 /** 渲染助手正文块 */
 export function renderTextBlock(block: TextBlock): HTMLDivElement {
-  return createMarkdownView(block.content, block.streaming);
+  return createMarkdownView(block.content, { streaming: block.streaming });
 }
 
 /** 原地更新流式正文，不替换外层节点 */

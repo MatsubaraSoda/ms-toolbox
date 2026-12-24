@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { stripNotification, toViewMessages } from "../../src/adapter";
-import { getToolTarget } from "../../src/messages/tool-block";
+import { getSubagentSessionId, getToolTarget, getToolVerb } from "../../src/messages/tool-block";
+import type { ToolBlock } from "../../src/messages/types";
 import type { ServerMessage } from "../../src/protocol";
 import { initialState, reduce, type Action, type State } from "../../src/store";
 
@@ -63,4 +64,38 @@ test("8 个内置工具的摘要键", () => {
   for (const [name, args, target] of cases) {
     expect(getToolTarget({ type: "tool", name, args, status: "completed" })).toBe(target);
   }
+});
+const subagent = (args: Record<string, unknown>, result?: string): ToolBlock => ({
+  type: "tool", name: "subagent", args, result, status: "completed",
+});
+
+test("subagent 动词按参数与返回细分", () => {
+  const cases: [ToolBlock, string][] = [
+    [subagent({ status_only: true, session_id: "s" }), "查询子任务状态"],
+    [subagent({}), "查阅 Subagent 手册"],
+    [subagent({ prompt: "", session_id: "", run_in_background: false }), "查阅 Subagent 手册"],
+    [subagent({ system_prompt: "x" }), "委派子任务"],
+    [subagent({ session_id: "s", prompt: "p" }, "session_id: s\nstatus: queued\n\n已排队"), "追加子任务指令"],
+    [subagent({ session_id: "s" }), "续跑子任务"],
+    [subagent({ session_id: "s", prompt: "p" }, "session_id: s\nstatus: completed\n\nx\nstatus: queued"), "追问子任务"],
+    [subagent({ prompt: "p", run_in_background: true }), "启动后台子任务"],
+    [subagent({ prompt: "p" }), "委派子任务"],
+  ];
+  for (const [block, verb] of cases) expect(getToolVerb(block)).toBe(verb);
+});
+
+test("subagent 子会话 ID 与标题摘要", () => {
+  const id = "20261225_021542_c30170c6-0000";
+  const block = subagent({ prompt: "p", title: "t" }, `session_id: ${id}\nstatus: completed\n\nok`);
+  expect(getSubagentSessionId(block)).toBe(id);
+  expect(getSubagentSessionId(subagent({ session_id: "arg" }, `session_id: ${id}`))).toBe("arg");
+  expect(getToolTarget(block, () => "实时标题")).toBe("实时标题");
+  expect(getToolTarget(block, () => undefined)).toBe("t");
+  expect(getToolTarget(subagent({ session_id: id }))).toBe("c30170c6");
+  expect(getToolTarget(subagent({}), () => "x")).toBe("");
+});
+
+test("通知携带 child_title", () => {
+  const [message] = toViewMessages("a", [{ role: "user", content: "x", kind: "subagent_notification", child_session_id: "c", child_title: "侦察" }], null, false);
+  expect(message).toMatchObject({ childTitle: "侦察" });
 });

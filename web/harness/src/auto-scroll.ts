@@ -6,10 +6,14 @@
 export function createAutoScroll(view: HTMLElement, content: HTMLElement) {
   let pinned = true;
   let lastTop = 0;
+  /** pin() 到下一帧之间内容整体替换，期间的 scroll 事件不代表用户意图 */
+  let settling = false;
 
   const follow = () => {
     // 设置页与消息页共用滚动容器
-    if (pinned && content.isConnected) view.scrollTop = view.scrollHeight;
+    if (!pinned || !content.isConnected) return;
+    view.scrollTop = view.scrollHeight;
+    lastTop = view.scrollTop;
   };
 
   view.addEventListener("scroll", () => {
@@ -17,14 +21,16 @@ export function createAutoScroll(view: HTMLElement, content: HTMLElement) {
     const top = view.scrollTop;
     if (view.scrollHeight - top - view.clientHeight < 48) pinned = true;
     // 只有向上滚动才算离开底部：补滚与事件派发之间内容可能又长高了
-    else if (top < lastTop) pinned = false;
+    else if (!settling && top < lastTop) pinned = false;
     lastTop = top;
   });
   // 展开折叠块是为了阅读它，不应随即被滚走
   content.addEventListener(
     "click",
     (event) => {
-      if ((event.target as Element).closest("summary")) pinned = false;
+      const target = event.target as Element;
+      // 标题栏内的按钮不展开折叠块
+      if (target.closest("summary") && !target.closest("button")) pinned = false;
     },
     true
   );
@@ -36,7 +42,14 @@ export function createAutoScroll(view: HTMLElement, content: HTMLElement) {
   /** 切换会话或发送消息：重新贴底 */
   function pin(): void {
     pinned = true;
+    settling = true;
     follow();
+    // 丢弃上一个会话 / 视图遗留的滚动位置，否则异步 scroll 事件会误判为上滚
+    lastTop = view.scrollTop;
+    requestAnimationFrame(() => {
+      follow();
+      settling = false;
+    });
   }
 
   return { pin };

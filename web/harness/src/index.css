@@ -52,6 +52,28 @@
   overflow-wrap: break-word;
 }
 
+/* 用户气泡：收紧段落边距；底色为浅灰，代码改白底以保持层次 */
+.user-bubble .prose {
+  color: inherit;
+}
+.user-bubble .prose :is(p, ul, ol, pre, blockquote, .table-scroll) {
+  margin-block: 0.5em;
+}
+.user-bubble .prose :is(h1, h2, h3, h4) {
+  font-size: 1em;
+  margin-block: 0.75em 0.25em;
+}
+.user-bubble .prose > :first-child {
+  margin-top: 0;
+}
+.user-bubble .prose > :last-child {
+  margin-bottom: 0;
+}
+.user-bubble .prose pre,
+.user-bubble .prose :not(pre) > code {
+  background-color: var(--color-background);
+}
+
 /* 防止超长块级公式撑破对话容器，允许公式局部横向滚动 */
 .math-block {
   overflow-x: auto;

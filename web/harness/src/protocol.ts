@@ -53,6 +53,8 @@ export type StoredMessage =
       client_id?: string;
       kind?: "subagent_notification";
       child_session_id?: string;
+      /** 通知时刻的子会话标题；旧存档没有 */
+      child_title?: string;
       status?: string;
     }
   | { role: "assistant"; blocks: StoredBlock[] };
@@ -68,6 +70,7 @@ export interface QueueItem {
   content: string;
   assets?: StoredAsset[];
   child_session_id?: string;
+  child_title?: string;
   status?: string;
   created_at?: number | string;
 }

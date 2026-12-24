@@ -1,6 +1,7 @@
 import { el } from "../dom";
 import { copyButton } from "../ui";
 import { createRewindControl } from "./rewind-control";
+import { createMarkdownView } from "./text-block";
 import type { UserMessage } from "./types";
 
 export function renderUserBubble(message: UserMessage, onRewind: () => void): HTMLDivElement {
@@ -18,8 +19,8 @@ export function renderUserBubble(message: UserMessage, onRewind: () => void): HT
   if (message.content) {
     const bubble = el(
       "div",
-      "max-w-[85%] rounded-2xl bg-sidebar px-4 py-2.5 text-sm leading-6 whitespace-pre-wrap wrap-anywhere",
-      message.content
+      "user-bubble min-w-0 max-w-[85%] rounded-2xl bg-sidebar px-4 py-2.5",
+      createMarkdownView(message.content, { breaks: true })
     );
     row.append(bubble);
   }

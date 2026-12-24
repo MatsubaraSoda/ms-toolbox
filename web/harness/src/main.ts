@@ -111,6 +111,8 @@ function showView(view: SessionView): void {
   // 新建对话草稿态只展示设置页
   const nextView: SessionView = store.getState().activeId === null ? "settings" : view;
 
+  const returning = currentView === "settings" && nextView === "messages";
+
   // 离开设置页时，未保存的编辑自动取消并还原
   if (currentView === "settings" && nextView !== "settings") sessionSettings.cancelEditing();
 
@@ -119,6 +121,7 @@ function showView(view: SessionView): void {
     currentView === "messages" ? sessionMessages.root : sessionSettings.root
   );
   sessions.setActiveView(currentView);
+  if (returning) autoScroll.pin();
 }
 
 // ---- State → 视图（按引用比较，只刷新变化的部分） ----
@@ -135,6 +138,7 @@ function render(state: State): void {
   if (switched || prev.sessions !== state.sessions || prev.running !== state.running) {
     sessions.render(state.sessions, state.activeId, state.running);
   }
+  if (!prev || prev.sessions !== state.sessions) sessionMessages.setSessions(state.sessions);
   if (!prev || prev.tools !== state.tools) sessionSettings.setTools(state.tools);
   if (!prev || prev.agents !== state.agents) sessionSettings.setAgents(state.agents);
 
@@ -149,16 +153,18 @@ function render(state: State): void {
     }
   } else if (session && (switched || before?.meta !== session.meta)) {
     sessionSettings.setupSaved(session.meta);
+    sessionMessages.setSystemPrompt(session.meta.system_prompt);
   }
   if (switched) {
     showView("messages");
     shell.mainContent.scrollTop = 0;
-    autoScroll.pin();
   }
 
   if (session && (switched || before?.messages !== session.messages)) {
     sessionMessages.render(session.messages);
   }
+  // 切换会话或首次载入：内容上屏后贴底
+  if (switched || (session && !before)) autoScroll.pin();
 
   const running = state.activeId !== null && state.running.includes(state.activeId);
   sessionMessages.setRunning(running);

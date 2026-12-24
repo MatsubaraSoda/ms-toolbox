@@ -2,6 +2,7 @@ import { Bot, ChevronRight } from "lucide";
 import { el } from "../dom";
 import { icon } from "../ui";
 import { createRewindControl } from "./rewind-control";
+import { sessionLabel, shortSessionId, type TitleLookup } from "./session-title";
 import { createMarkdownView } from "./text-block";
 import type { NotificationMessage, NotificationStatus } from "./types";
 
@@ -15,7 +16,8 @@ const STATUS: Record<NotificationStatus, { label: string; tone: string }> = {
 export function renderNotificationCard(
   message: NotificationMessage,
   onOpen: () => void,
-  onRewind: () => void
+  onRewind: () => void,
+  titleOf: TitleLookup
 ): HTMLDivElement {
   const status = STATUS[message.status] ?? STATUS.error;
   const open = el(
@@ -33,7 +35,12 @@ export function renderNotificationCard(
     icon(Bot, "size-4 shrink-0 text-muted-foreground"),
     el("span", "font-medium", "后台任务通知"),
     el("span", `rounded-full px-2 py-0.5 text-xs ${status.tone}`, status.label),
-    el("span", "min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground", message.childSessionId.slice(16, 24) || message.childSessionId),
+    sessionLabel(
+      message.childSessionId,
+      message.childTitle || shortSessionId(message.childSessionId),
+      titleOf,
+      "min-w-0 flex-1 truncate text-xs text-muted-foreground"
+    ),
     createRewindControl(onRewind),
     open
   );

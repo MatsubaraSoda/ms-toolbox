@@ -37,6 +37,7 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 | `main.ts` | 路由、动作发送、一次性回执、State → 视图 |
 | `shell.ts` / `sessions.ts` / `session-settings.ts` / `composer.ts` | 视图；不碰 WebSocket 与 store，互不 import |
 | `auto-scroll.ts` | 消息区贴底跟随 |
+| `messages/system-prompt-card.ts` / `session-title.ts` | 置顶 System Prompt 卡片；跨会话标题引用 |
 | `messages/*`、`markdown.ts` | 消息渲染 |
 
 ## 状态约定
@@ -44,7 +45,7 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 - **结构共享**：`message-list.ts` 按引用复用 DOM。`share()` 让内容未变的消息与块沿用旧引用，从而保留折叠展开状态。不要原地修改 State。
 - **流式去重**：`session_loaded` 给出 `draft` + `draft_seq`；`stream_delta.seq <= seq` 丢弃。`messages` 快照清空草稿但保留 `seq`。未加载会话的增量忽略。
 - **重连**：`init_state` 将各会话的草稿与序号归零（服务端可能已重启），`main.ts` 随即对当前会话发 `load_session`。
-- **路由**：仅 `#draft` 与 `#session/<id>`；加载不存在的会话回到 `#draft`。切换、刷新或发送后滚到底并跟随；用户上滚或点开折叠块后暂停，滚回底部恢复。内容与视口高度变化由 `ResizeObserver` 补滚。
+- **路由**：仅 `#draft` 与 `#session/<id>`；加载不存在的会话回到 `#draft`。切换、首次载入、从设置页返回或发送后 `pin()` 贴底并跟随（同时重置记录的滚动位置，避免异步 `scroll` 事件被误判为上滚）；用户上滚或点开折叠块后暂停，滚回底部恢复。内容与视口高度变化由 `ResizeObserver` 补滚。
 
 ## 视图约定
 
@@ -52,6 +53,11 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 - `ThoughtBlock.streaming` 仅实时生成时为 `true`；没有 `seconds` 的已完成思考显示「已思考」。
 - 旧存档工具块缺 `status` 按 `completed`（结果为手动停止文案时按 `cancelled`）；会话未运行而块仍为 `running` 按 `cancelled`。
 - 草稿合成为末条助手消息尾部的临时 `thought` / `text` 块。
+- 用户气泡用 Markdown 渲染并保留单换行（`breaks`），复制与回溯仍取原始源码。
+- 工具块仅 `running` 默认展开；`failed` 折叠显示红色标题。
+- `subagent` 工具块按参数与返回报文头细分动词；已知子会话 ID 时显示其标题与「查看子会话」按钮。标题由 `session-title.ts` 标记，会话改名后原地刷新，通知卡片同此（回退 `child_title`、短 ID）。
+- `meta.system_prompt` 非空时在消息流顶部显示折叠卡片，独立于消息行容器，不影响 `ui_index`；首次展开才渲染正文。
+- 公式只在 `typesetMath()` 指定的 Markdown 容器内排版；`index.html` 设 `startup.typeset: false` 禁止 MathJax 扫描整页。
 - 表格包在 `.table-scroll` 中：单元格不从词中折断，放不下时局部横向滚动。
 - 流式正文只做 Markdown 渲染，定稿后经 `typesetMath()` 排版；移除节点前调用 `clearMath()`。
 - 排版回归样例在 `e2e/fixtures/*.md`。
@@ -59,6 +65,7 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 ## 对话运行链路
 
 - **草稿**（`drafts.ts` + store）：按 `#draft` / `sessionId` 在内存中隔离文本与图片；服务端快照、增量从不改写。输入框永不 `disabled`，运行中发送即入队，并可 `stop_chat`。
+- **发送键**：`Enter` 发送，`Shift+Enter` 换行；输入法组字中的回车忽略。
 - **附件**：选择或粘贴图片，以 `files: [{name, data_url}]` 提交。
 - **待确认发送**：`pending` 保留至 `client_id` 出现在队列或 `messages`。`error{request_type:"submit_chat"}` 退回草稿；断线后以重连快照对账，未见到则退回。`#draft` 在新建回执（`session_loaded`）后才清空。
 - **排队托盘**（`queue-tray.ts`）：`withdraw_queued{session_id,item_id}`，撤回内容与附件追加回草稿。

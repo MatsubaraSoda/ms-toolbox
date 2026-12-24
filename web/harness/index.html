@@ -6,6 +6,8 @@
     <title>MatsubaraSoda Harness</title>
     <script>
       window.MathJax = {
+        // 禁止启动时扫描整页：只有 markdown.ts 的 typesetMath() 显式排版正文容器
+        startup: { typeset: false },
         loader: {
           paths: {
             fonts: "[mathjax]",

@@ -27,7 +27,7 @@ export function renderThoughtBlock(block: ThoughtBlock): HTMLDetailsElement {
   summary.append(icon(Lightbulb, "size-4 shrink-0"), label, chevron);
 
   // 折叠正文区：左边框 + Markdown 内容
-  const markdownNode = createMarkdownView(block.content, isRunning);
+  const markdownNode = createMarkdownView(block.content, { streaming: isRunning });
   markdownNode.setAttribute("data-thought-body", "");
 
   const body = el(

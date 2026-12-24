@@ -283,8 +283,25 @@ test("后台 Subagent：指示灯、通知唤醒与跳转", async ({ page }) => 
   await expect(queued(page)).toHaveCount(0);
   await expect(stopButton(page)).toBeHidden();
 
-  await main(page).getByRole("button", { name: "查看子会话" }).click();
-  await expect(activeItem(page)).toContainText("后台调研员");
+  // 子会话改名后，工具块与通知卡片原地显示新标题
+  const toolSummary = main(page).locator("summary", { hasText: "已启动后台子任务" });
+  await expect(toolSummary).toContainText("后台调研员");
+  await child.getByTitle("更多操作").click();
+  page.once("dialog", (dialog) => void dialog.accept("调研员改名"));
+  await page.getByRole("button", { name: "重命名" }).click();
+  await expect(toolSummary).toContainText("调研员改名");
+  const card = main(page).locator("div.rounded-xl", { hasText: "后台任务通知" });
+  await expect(card).toContainText("调研员改名");
+
+  // 工具块按钮只跳转，不切换折叠
+  await toolSummary.getByRole("button", { name: "查看子会话" }).click();
+  await expect(activeItem(page)).toContainText("调研员改名");
+  await page.goBack();
+  await expect(activeItem(page)).toContainText("后台委派演示");
+  await expect(toolSummary.locator("xpath=..")).not.toHaveAttribute("open");
+
+  await card.getByRole("button", { name: "查看子会话" }).click();
+  await expect(activeItem(page)).toContainText("调研员改名");
   await expect(main(page).getByText("调研结论：缓存命中率提升到 93%。")).toBeVisible();
 });
 
@@ -376,4 +393,102 @@ test("窄屏布局不溢出", async ({ page }) => {
   await expect(main(page).locator("mjx-container")).toHaveCount(3);
   await expectNoOverflow(page);
   await shot(page, "07-narrow");
+});
+
+test("新建对话：工具勾选、取消与终端互斥随首条消息提交", async ({ page }) => {
+  await openDraft(page);
+  const tool = (name: string) => page.getByRole("checkbox", { name, exact: true });
+  await tool("web_search").check();
+  await expect(tool("web_search")).toBeChecked();
+  await tool("read").uncheck();
+  await expect(tool("read")).not.toBeChecked();
+  await tool("bash").check();
+  await expect(tool("pwsh")).not.toBeChecked();
+  await tool("pwsh").check();
+  await expect(tool("bash")).not.toBeChecked();
+
+  await send(page, "勾选工具");
+  await expect(main(page).getByText("已处理：勾选工具")).toBeVisible();
+  const id = decodeURIComponent(page.url().split("#session/")[1]);
+  const meta = fs.readFileSync(path.join(harness.home, "sessions", id, "meta.json"), "utf-8");
+  expect([...JSON.parse(meta).tools].sort()).toEqual(["pwsh", "subagent", "web_search"]);
+});
+
+test("Enter 发送、Shift+Enter 换行、输入法组字不发送；用户气泡渲染 Markdown", async ({ page }) => {
+  await openDraft(page);
+  await composer(page).fill("**加粗**");
+  await composer(page).press("Shift+Enter");
+  await composer(page).pressSequentially("第二行");
+  await composer(page).dispatchEvent("keydown", { key: "Enter", isComposing: true });
+  await composer(page).dispatchEvent("keydown", { key: "Enter", keyCode: 229 });
+  await expect(composer(page)).toHaveValue("**加粗**\n第二行");
+  await expect(userBubbles(page)).toHaveCount(0);
+
+  await composer(page).press("Enter");
+  await expect(composer(page)).toHaveValue("");
+  const bubble = userBubbles(page).first();
+  await expect(bubble.locator("strong")).toHaveText("加粗");
+  await expect(bubble.locator("br")).toHaveCount(1);
+  expect(await bubble.locator("p").evaluate((e) => getComputedStyle(e).marginBlock)).toBe("0px");
+});
+
+test("失败工具块默认折叠，MathJax 晚到也不排版标题里的 $", async ({ page }) => {
+  await newChat(page, "[dollar] 跑一条会失败的命令");
+  await expect(main(page).getByText("命令失败了。")).toBeVisible();
+  // 扣住 MathJax 启动所需的扩展，让它在消息上屏之后才就绪
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  await page.route("**/mathjax/**/mhchem.js", async (route) => {
+    await gate;
+    await route.continue();
+  });
+  await page.reload({ waitUntil: "commit" });
+  const summary = main(page).locator("summary", { hasText: "运行命令失败" });
+  await expect(summary).toBeVisible();
+  await expect(summary.locator("xpath=..")).not.toHaveAttribute("open");
+  release();
+  await page.waitForFunction(() => Boolean((window as any).MathJax?.startup?.promise));
+  await page.evaluate(() => (window as any).MathJax.startup.promise);
+  await page.waitForTimeout(500);
+  await expect(summary).toContainText('$env:E2E_HOME = "$PWD/tmp"');
+  await expect(main(page).locator("mjx-container")).toHaveCount(0);
+  await shot(page, "09-failed-tool");
+});
+
+test("System Prompt 卡片与切换会话贴底", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 600 });
+  const long = await newChat(page, "[math] 长会话");
+  await expect(stopButton(page)).toBeHidden();
+  await expect(main(page).getByRole("heading", { name: "沉淀与气体符号" })).toBeVisible();
+  const card = page.locator("[data-system-prompt]");
+  await expect(card.locator("summary")).toContainText("你是端到端验收助手。");
+  await expect(card).not.toHaveAttribute("open");
+  await card.locator("summary").click();
+  await expect(card.locator(".prose")).toHaveText("你是端到端验收助手。");
+  await shot(page, "10-system-prompt");
+
+  // 流式期间保持展开
+  await send(page, "[slow:card] 继续");
+  await expect(main(page).getByText("半截回复开头（card）")).toBeVisible();
+  await expect(card).toHaveAttribute("open");
+  await release("card");
+  await expect(stopButton(page)).toBeHidden();
+
+  const view = page.locator("main > div").first();
+  const gap = () => view.evaluate((e) => e.scrollHeight - e.scrollTop - e.clientHeight);
+  const atBottom = () => expect.poll(gap).toBeLessThan(2);
+  const other = await newChat(page, "短会话");
+  await expect(main(page).getByText("已处理：短会话")).toBeVisible();
+  for (const id of [long, other, long]) {
+    await page.evaluate((hash) => (location.hash = hash), `#session/${encodeURIComponent(id)}`);
+    await atBottom();
+  }
+  // 冷加载（异步 session_loaded）与从设置页返回
+  await page.reload();
+  await atBottom();
+  await expect(card).not.toHaveAttribute("open");
+  await page.getByTitle("当前对话设置").click();
+  await view.evaluate((e) => (e.scrollTop = 0));
+  await page.getByTitle("当前对话内容").click();
+  await atBottom();
 });

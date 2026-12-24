@@ -65,6 +65,7 @@ export type NotificationStatus = "completed" | "max_steps" | "stopped" | "error"
 export interface NotificationMessage {
   role: "notification";
   childSessionId: string;
+  childTitle?: string;
   status: NotificationStatus;
   /** 剥离外壳后的结论正文 */
   content: string;

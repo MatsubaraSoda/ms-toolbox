@@ -1,6 +1,7 @@
 import {
   Bot,
   ChevronRight,
+  CircleAlert,
   FilePenLine,
   FilePlus2,
   FileText,
@@ -14,6 +15,7 @@ import {
 } from "lucide";
 import { el } from "../dom";
 import { icon } from "../ui";
+import { sessionLabel, shortSessionId, type TitleLookup } from "./session-title";
 import type { BuiltinToolName, ToolBlock, ToolStatus } from "./types";
 
 interface ToolMeta {
@@ -58,6 +60,48 @@ function getStatusLabel(status: ToolStatus, verb: string): string {
   }
 }
 
+export interface ToolBlockContext {
+  titleOf: TitleLookup;
+  onOpenSession: (id: string) => void;
+}
+
+const stringArg = (block: ToolBlock, key: string): string => {
+  const value = block.args[key];
+  return typeof value === "string" ? value : "";
+};
+
+/** 空参调用只返回手册（与后端 subagent 的判断一致） */
+function isManualLookup({ args }: ToolBlock): boolean {
+  const { prompt, session_id, title, model, system_prompt, tools, run_in_background } = args;
+  return (
+    !prompt && !session_id && !title && !model && !run_in_background &&
+    system_prompt == null && !(Array.isArray(tools) && tools.length)
+  );
+}
+
+/** subagent 关联的子会话：入参优先，否则取返回报文头 */
+export function getSubagentSessionId(block: ToolBlock): string {
+  if (block.name !== "subagent") return "";
+  return stringArg(block, "session_id") || (block.result?.match(/^session_id:\s*(\S+)/m)?.[1] ?? "");
+}
+
+/** 折叠标题的动词；subagent 按实际动作细分 */
+export function getToolVerb(block: ToolBlock): string {
+  if (block.name !== "subagent") return getToolMeta(block.name).verb;
+  if (block.args.status_only) return "查询子任务状态";
+  if (isManualLookup(block)) return "查阅 Subagent 手册";
+  // 只认报文头，避免子会话结论里的同名文本
+  if (/^session_id:[^\n]*\nstatus: queued/.test(block.result ?? "")) return "追加子任务指令";
+  if (block.args.session_id) return stringArg(block, "prompt") ? "追问子任务" : "续跑子任务";
+  return block.args.run_in_background ? "启动后台子任务" : "委派子任务";
+}
+
+/** 子会话标题查不到时的兜底文本 */
+function subagentFallback(block: ToolBlock): string {
+  const id = getSubagentSessionId(block);
+  return stringArg(block, "title") || stringArg(block, "prompt") || (id && shortSessionId(id));
+}
+
 /** 与后端 tools/ 的真实参数名一致，按优先级排列 */
 const TARGET_KEYS: Record<BuiltinToolName, string[]> = {
   read: ["path"],
@@ -67,11 +111,16 @@ const TARGET_KEYS: Record<BuiltinToolName, string[]> = {
   bash: ["command"],
   web_search: ["query"],
   web_fetch: ["url"],
-  subagent: ["title", "prompt", "session_id"],
+  subagent: [],
 };
 
 /** 提取折叠行右侧的简短目标摘要（路径、命令、查询词等） */
-export function getToolTarget(block: ToolBlock): string {
+export function getToolTarget(block: ToolBlock, titleOf?: TitleLookup): string {
+  if (block.name === "subagent") {
+    if (!block.args.status_only && isManualLookup(block)) return "";
+    const id = getSubagentSessionId(block);
+    return (id && titleOf?.(id)) || subagentFallback(block);
+  }
   const keys =
     block.name in TARGET_KEYS
       ? TARGET_KEYS[block.name as BuiltinToolName]
@@ -126,33 +175,54 @@ function renderToolCard(block: ToolBlock, meta: ToolMeta): HTMLDivElement {
   );
 }
 
-export function renderToolBlock(block: ToolBlock): HTMLDetailsElement {
-  const meta = getToolMeta(block.name);
-  const statusLabel = getStatusLabel(block.status, meta.verb);
-  const target = getToolTarget(block);
+/** 标题栏内的跳转按钮；点击不得触发折叠切换 */
+function openSessionButton(id: string, onOpenSession: (id: string) => void): HTMLButtonElement {
+  const button = el(
+    "button",
+    "shrink-0 rounded-lg border border-foreground/10 bg-background px-2.5 py-0.5 text-xs text-foreground cursor-pointer hover:bg-sidebar transition-colors",
+    "查看子会话"
+  );
+  button.type = "button";
+  button.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    onOpenSession(id);
+  });
+  return button;
+}
 
-  // 折叠标题栏：工具图标 + 状态动词 + 目标摘要 + 折叠箭头
+export function renderToolBlock(block: ToolBlock, context: ToolBlockContext): HTMLDetailsElement {
+  const meta = getToolMeta(block.name);
+  const failed = block.status === "failed";
+  const statusLabel = getStatusLabel(block.status, getToolVerb(block));
+  const childId = getSubagentSessionId(block);
+  const targetClass = "min-w-0 truncate font-mono text-xs";
+  const target = getToolTarget(block, context.titleOf);
+
+  // 折叠标题栏：工具图标 + 状态动词 + 目标摘要 + （子会话跳转）+ 折叠箭头
   const summary = el(
     "summary",
-    "flex items-center gap-2 text-sm cursor-pointer text-muted-foreground hover:text-foreground"
+    `flex items-center gap-2 text-sm cursor-pointer ${
+      failed ? "text-red-600 hover:text-red-700" : "text-muted-foreground hover:text-foreground"
+    }`
   );
-  if (block.status === "failed") {
-    summary.classList.add("text-red-700");
-  }
 
   const chevron = icon(ChevronRight, "size-3.5 shrink-0 transition-transform");
   chevron.setAttribute("data-chevron", "");
 
   summary.append(
-    icon(meta.icon, "size-4 shrink-0"),
+    icon(failed ? CircleAlert : meta.icon, "size-4 shrink-0"),
     el("span", "shrink-0", statusLabel),
-    el("span", "truncate font-mono text-xs", target),
+    childId
+      ? sessionLabel(childId, subagentFallback(block), context.titleOf, targetClass)
+      : el("span", targetClass, target),
+    ...(childId ? [openSessionButton(childId, context.onOpenSession)] : []),
     chevron
   );
 
-  // 外层折叠容器（运行中或失败默认展开）
+  // 仅运行中默认展开；失败靠红色标题提示，避免非零退出码刷屏
   const details = el("details", "message-detail", summary, renderToolCard(block, meta));
-  details.open = block.status === "running" || block.status === "failed";
+  details.open = block.status === "running";
 
   // 用户手动展开/收起后打标记，状态变化时不再强行改写展开态
   summary.addEventListener("click", () => {

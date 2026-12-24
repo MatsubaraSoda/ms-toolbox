@@ -45,6 +45,7 @@ export function toViewMessages(
       return {
         role: "notification",
         childSessionId: message.child_session_id ?? "",
+        ...(message.child_title && { childTitle: message.child_title }),
         status: (message.status ?? "completed") as NotificationStatus,
         content: stripNotification(message.content),
       };

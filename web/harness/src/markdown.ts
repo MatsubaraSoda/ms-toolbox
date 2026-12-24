@@ -37,6 +37,9 @@ md.set({
   },
 });
 
+// 默认软换行合并为空格；用户手写文本（气泡、System Prompt）需保留换行
+md.renderer.rules.softbreak = (_tokens, _idx, _options, env) => (env?.breaks ? "<br>\n" : "\n");
+
 md.renderer.rules.table_open = () => '<div class="table-scroll"><table>\n';
 md.renderer.rules.table_close = () => "</table></div>\n";
 
@@ -79,8 +82,8 @@ function waitForMathJaxStartup(): Promise<MathJaxGlobal | undefined> {
 let typesetting = false;
 const pendingTargets = new Set<HTMLElement>();
 
-export function renderMarkdown(source: string): string {
-  return md.render(source);
+export function renderMarkdown(source: string, { breaks = false } = {}): string {
+  return md.render(source, { breaks });
 }
 
 export function clearMath(container: HTMLElement): void {

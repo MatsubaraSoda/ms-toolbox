@@ -1,9 +1,12 @@
 import { el } from "../dom";
+import type { SessionSummary } from "../protocol";
 import { clearMath } from "../markdown";
 import { copyButton } from "../ui";
 import { renderInterruptBlock } from "./interrupt-block";
 import { renderNotificationCard } from "./notification-card";
 import { REWIND_TITLE } from "./rewind-control";
+import { refreshSessionLabels, type TitleLookup } from "./session-title";
+import { createSystemPromptCard } from "./system-prompt-card";
 import {
   renderTextBlock,
   updateStreamingTextBlock,
@@ -12,7 +15,7 @@ import {
   renderThoughtBlock,
   updateStreamingThoughtBlock,
 } from "./thought-block";
-import { renderToolBlock } from "./tool-block";
+import { renderToolBlock, type ToolBlockContext } from "./tool-block";
 import type { AssistantMessage, Block, Message } from "./types";
 import { renderUserBubble } from "./user-bubble";
 
@@ -22,14 +25,14 @@ export interface MessageCallbacks {
   onOpenSession: (id: string) => void;
 }
 
-function renderBlock(block: Block, onResume: () => void): HTMLElement {
+function renderBlock(block: Block, onResume: () => void, context: ToolBlockContext): HTMLElement {
   switch (block.type) {
     case "text":
       return renderTextBlock(block);
     case "thought":
       return renderThoughtBlock(block);
     case "tool":
-      return renderToolBlock(block);
+      return renderToolBlock(block, context);
     case "interrupt":
       return renderInterruptBlock(block, onResume);
   }
@@ -52,6 +55,19 @@ function createReplyCopyButton(message: AssistantMessage): HTMLButtonElement | n
 
 export function createSessionMessages({ onResume, onRewind, onOpenSession }: MessageCallbacks) {
   const root = el("section", "w-full max-w-180 min-w-0 h-fit py-6 px-4 flex flex-col gap-5");
+  // System Prompt 卡片独立于消息行：list 的子元素下标必须与 ui_index 一一对应
+  const systemPrompt = createSystemPromptCard();
+  const list = el("div", "flex min-w-0 flex-col gap-5");
+  root.append(systemPrompt.root, list);
+  let titles = new Map<string, string>();
+  const titleOf: TitleLookup = (id) => titles.get(id);
+  const toolContext: ToolBlockContext = { titleOf, onOpenSession };
+
+  /** 子会话改名只原地刷新标题文本，不重建节点 */
+  function setSessions(sessions: SessionSummary[]): void {
+    titles = new Map(sessions.map((s) => [s.id, s.title]));
+    refreshSessionLabels(root, titleOf);
+  }
   let previous: Message[] = [];
   let running = false;
 
@@ -68,8 +84,9 @@ export function createSessionMessages({ onResume, onRewind, onOpenSession }: Mes
   }
 
   function reset(): void {
-    clearMath(root);
-    root.replaceChildren();
+    clearMath(list);
+    list.replaceChildren();
+    systemPrompt.reset();
     previous = [];
   }
 
@@ -90,7 +107,7 @@ export function createSessionMessages({ onResume, onRewind, onOpenSession }: Mes
       const old = previous[i];
       if (old === message) return;
 
-      let row = root.children[i] as HTMLElement | undefined;
+      let row = list.children[i] as HTMLElement | undefined;
       if (!row || message.role !== "assistant" || old?.role !== "assistant") {
         const next =
           message.role === "user"
@@ -99,14 +116,15 @@ export function createSessionMessages({ onResume, onRewind, onOpenSession }: Mes
               ? renderNotificationCard(
                   message,
                   () => onOpenSession(message.childSessionId),
-                  () => onRewind(i)
+                  () => onRewind(i),
+                  titleOf
                 )
               : el("div", "flex flex-col gap-4 pb-4");
         if (row) {
           clearMath(row);
           row.replaceWith(next);
         } else {
-          root.append(next);
+          list.append(next);
         }
         row = next;
       }
@@ -151,7 +169,7 @@ export function createSessionMessages({ onResume, onRewind, onOpenSession }: Mes
           return;
         }
 
-        const nextNode = renderBlock(block, onResume);
+        const nextNode = renderBlock(block, onResume, toolContext);
         if (!existing) {
           assistantRow.append(nextNode);
           return;
@@ -180,10 +198,10 @@ export function createSessionMessages({ onResume, onRewind, onOpenSession }: Mes
       }
     });
 
-    trim(root, messages.length);
+    trim(list, messages.length);
     previous = messages;
     setRunning(running);
   }
 
-  return { root, render, reset, setRunning };
+  return { root, render, reset, setRunning, setSessions, setSystemPrompt: systemPrompt.set };
 }

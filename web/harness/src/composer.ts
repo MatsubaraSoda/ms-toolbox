@@ -73,10 +73,12 @@ export function createComposer(callbacks: ComposerCallbacks) {
   textarea.addEventListener("input", () => callbacks.onInput(textarea.value));
   sendButton.addEventListener("click", () => callbacks.onSend());
   textarea.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
-      event.preventDefault();
-      callbacks.onSend();
-    }
+    // Shift+Enter 换行走浏览器默认行为
+    if (event.key !== "Enter" || event.shiftKey) return;
+    // 输入法选词回车不发送；keyCode 229 兼容 Safari
+    if (event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    callbacks.onSend();
   });
 
   let stopTimer: number | undefined;
@@ -95,7 +97,7 @@ export function createComposer(callbacks: ComposerCallbacks) {
       stopButton.disabled = false;
       stopButton.hidden = !running;
     }
-    sendButton.title = running ? "加入队列 (Ctrl+Enter)" : "发送 (Ctrl+Enter)";
+    sendButton.title = running ? "加入队列 (Enter)" : "发送 (Enter)";
     if (files === draft.files) return;
     files = draft.files;
     previews.replaceChildren(

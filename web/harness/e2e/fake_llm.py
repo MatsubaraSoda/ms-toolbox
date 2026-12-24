@@ -7,6 +7,7 @@
   [slow:NAME]  吐出半截正文后阻塞，直到 POST /control/release?name=NAME
   [bg]         后台派生 subagent；子会话 [child] 阻塞在闸门 child
   [fail]       首次请求返回上游错误，重试成功
+  [dollar]     pwsh 命令含 $ 且非零退出（工具块 failed）
 """
 
 import json
@@ -167,6 +168,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._stream("reasoning", "用户想要一次综合展示。我先读取工作区里的 `notes.txt`，再给出**代码与公式**总结。")
                 time.sleep(0.6)
                 self._tool_call("call_read", "read", {"path": "notes.txt"})
+                finish = "tool_calls"
+        elif "[dollar]" in prompt:
+            if after_tool:
+                self._stream("content", "命令失败了。")
+            else:
+                self._tool_call("call_dollar", "pwsh", {"command": '$env:E2E_HOME = "$PWD/tmp"; exit 3'})
                 finish = "tool_calls"
         elif "[tool]" in prompt:
             if after_tool:
