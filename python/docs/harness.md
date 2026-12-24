@@ -16,7 +16,7 @@ msh --port 8080
 
 ## 配置说明
 
-首次运行时，程序会在用户配置目录的 `harness/` 子目录（Windows 下为 `%LOCALAPPDATA%\ms-toolbox\harness\`）自动生成配置文件与会话目录：
+首次运行时，程序会在用户配置目录的 `harness/` 子目录（Windows 下为 `%LOCALAPPDATA%\ms-toolbox\harness\`，可通过环境变量 `MSH_HOME` 覆盖该根目录）自动生成配置文件与会话目录：
 
 - **`config.yaml`**：全局服务与环境配置（可点击网页左侧边栏底部的 `⚙ 设置` 按钮打开）。
 - **`agents.yaml`**：自定义多套 Agent 预设与局部覆盖配置块（可点击右侧边栏 `agent` 栏的 `⚙` 按钮打开，切回浏览器窗口自动刷新下拉选项；新建对话时自动填入列表第 1 项）。

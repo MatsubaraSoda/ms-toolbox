@@ -124,24 +124,24 @@ async def run_agent_loop(
         if on_update:
             await on_update()
 
-    # 进入主循环与发送网络请求前先校验模型与工具表（如 OpenRouter 模型名存在性、pwsh 与 bash 互斥）；
-    # 校验不通过则直接记录 error 中断并提前返回，不浪费 API 请求
-    try:
-        request_base, tool_map, supports_image = await asyncio.to_thread(build_request, session)
-    except Exception as e:
-        err = traceback.format_exc()
-        print(err)
-        session.save_error(err)
-        ui_assistant["blocks"].append({
-            "type": "interrupt",
-            "reason": "error",
-            "detail": str(e),
-        })
-        await save_and_update()
-        return
-
     step = 0
     try:
+        # 进入主循环与发送网络请求前先校验模型与工具表（如 OpenRouter 模型名存在性、pwsh 与 bash 互斥）；
+        # 校验不通过则直接记录 error 中断并提前返回，不浪费 API 请求
+        try:
+            request_base, tool_map, supports_image = await asyncio.to_thread(build_request, session)
+        except Exception as e:
+            err = traceback.format_exc()
+            print(err)
+            session.save_error(err)
+            ui_assistant["blocks"].append({
+                "type": "interrupt",
+                "reason": "error",
+                "detail": str(e),
+            })
+            await save_and_update()
+            return
+
         while True:
             step += 1
             api_messages = strip_unsupported_images(session.api_messages, supports_image)
@@ -232,21 +232,28 @@ async def run_agent_loop(
                 call_id = tool_call["id"]
                 func_name = tool_call["function"]["name"]
 
-                tool_func = tool_map[func_name]
-                try:
-                    if inspect.iscoroutinefunction(tool_func):
-                        tool_result = await tool_func(**func_args)
-                    else:
-                        tool_result = await asyncio.to_thread(tool_func, **func_args)
-                except Exception:
-                    error_detail = traceback.format_exc()
-                    tool_result = (
-                        f"工具执行报错了！详细堆栈如下：\n{error_detail}\n"
-                        "请分析原因：\n"
-                        "1. 如果是你的参数传错了，请修正参数后重试。\n"
-                        "2. 如果看起来是工具本身的 Python 代码写错了（即 Harness 存在 Bug），"
-                        "请不要重试，直接停止并向我汇报这个 Bug！"
+                tool_func = tool_map.get(func_name)
+                if tool_func is None:
+                    available = ", ".join(tool_map.keys()) or "（当前未启用任何工具）"
+                    tool_result = ToolResult(
+                        f"工具 '{func_name}' 不存在或未在当前会话中启用。"
+                        f"当前可用工具：{available}。请核对工具列表后使用合法工具或直接作答。"
                     )
+                else:
+                    try:
+                        if inspect.iscoroutinefunction(tool_func):
+                            tool_result = await tool_func(**func_args)
+                        else:
+                            tool_result = await asyncio.to_thread(tool_func, **func_args)
+                    except Exception:
+                        error_detail = traceback.format_exc()
+                        tool_result = (
+                            f"工具执行报错了！详细堆栈如下：\n{error_detail}\n"
+                            "请分析原因：\n"
+                            "1. 如果是你的参数传错了，请修正参数后重试。\n"
+                            "2. 如果看起来是工具本身的 Python 代码写错了（即 Harness 存在 Bug），"
+                            "请不要重试，直接停止并向我汇报这个 Bug！"
+                        )
 
                 if not isinstance(tool_result, ToolResult):
                     tool_result = ToolResult(str(tool_result))
@@ -338,7 +345,10 @@ def start(session: Session) -> asyncio.Task:
     async def handle_update():
         await _notify_update(session)
 
+    cleaned = False
+
     async def runner():
+        nonlocal cleaned
         try:
             await _notify_running_change()
             await handle_update()
@@ -348,11 +358,44 @@ def start(session: Session) -> asyncio.Task:
                 on_update=handle_update,
             )
         finally:
-            running_tasks.pop(session.id, None)
+            if running_tasks.get(session.id) is task:
+                running_tasks.pop(session.id, None)
+            cleaned = True
             await _notify_running_change()
 
     task = asyncio.create_task(runner())
     running_tasks[session.id] = task
+
+    def _on_done(done_task: asyncio.Task):
+        if running_tasks.get(session.id) is done_task:
+            running_tasks.pop(session.id, None)
+        if not cleaned:
+            if (
+                done_task.cancelled()
+                and session.ui_messages
+                and session.ui_messages[-1].get("role") == "assistant"
+                and session.get_interrupt() is None
+            ):
+                session.ui_messages[-1]["blocks"].append({
+                    "type": "interrupt",
+                    "reason": "stopped",
+                })
+                session.save_messages()
+
+            async def _flush_callbacks():
+                try:
+                    if done_task.cancelled():
+                        await handle_update()
+                    await _notify_running_change()
+                except asyncio.CancelledError:
+                    pass
+
+            try:
+                asyncio.get_running_loop().create_task(_flush_callbacks())
+            except RuntimeError:
+                pass
+
+    task.add_done_callback(_on_done)
     return task
 
 

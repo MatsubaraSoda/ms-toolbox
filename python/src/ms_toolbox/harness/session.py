@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from ms_toolbox.harness.config import SESSIONS_DIR
+from ms_toolbox.harness.config import get_sessions_dir
 from ms_toolbox.harness.tools.utils import to_image_url
 
 
@@ -17,7 +17,7 @@ def make_default_title(session_id: str) -> str:
 
 def list_sessions() -> list[dict]:
     """扫描本地 sessions/ 文件夹，按最后编辑时间从新到旧排序，返回会话 id 与标题列表"""
-    dirs = [d for d in SESSIONS_DIR.iterdir() if (d / "meta.json").exists()]
+    dirs = [d for d in get_sessions_dir().iterdir() if (d / "meta.json").exists()]
     dirs.sort(
         key=lambda d: max(
             (d / "meta.json").stat().st_mtime,
@@ -38,7 +38,7 @@ class Session:
     def __init__(self, meta: dict, ui_messages: list, api_messages: list):
         self.meta = meta
         self.id = meta["id"]
-        self.session_dir = SESSIONS_DIR / self.id
+        self.session_dir = get_sessions_dir() / self.id
         self.ui_messages = ui_messages
         self.api_messages = api_messages
 
@@ -91,7 +91,8 @@ class Session:
     @classmethod
     def copy(cls, source_id: str) -> str:
         """复制指定对话到新的 {时间戳}_{uuid4} 目录，重置 id 并按最大序号自增标题后缀"""
-        source_dir = SESSIONS_DIR / source_id
+        sessions_dir = get_sessions_dir()
+        source_dir = sessions_dir / source_id
         meta = json.loads((source_dir / "meta.json").read_text(encoding="utf-8"))
         source_title = meta.get("title") or make_default_title(source_id)
 
@@ -104,7 +105,7 @@ class Session:
 
         time_str = datetime.now().strftime("%Y%m%d_%H%M%S")
         new_id = f"{time_str}_{uuid.uuid4()}"
-        new_dir = SESSIONS_DIR / new_id
+        new_dir = sessions_dir / new_id
 
         shutil.copytree(source_dir, new_dir)
 
@@ -119,7 +120,7 @@ class Session:
     @classmethod
     def delete(cls, session_id: str):
         """删除指定对话的本地目录"""
-        shutil.rmtree(SESSIONS_DIR / session_id)
+        shutil.rmtree(get_sessions_dir() / session_id)
 
     def rename(self, title: str):
         """修改当前对话标题并落盘保存 meta.json"""
@@ -129,7 +130,7 @@ class Session:
     @classmethod
     def load(cls, session_id: str):
         """按需读档：从指定会话目录还原对话实例"""
-        session_dir = SESSIONS_DIR / session_id
+        session_dir = get_sessions_dir() / session_id
         meta = json.loads((session_dir / "meta.json").read_text(encoding="utf-8"))
         ui_messages = json.loads((session_dir / "ui_messages.json").read_text(encoding="utf-8"))
         api_messages = json.loads((session_dir / "api_messages.json").read_text(encoding="utf-8"))

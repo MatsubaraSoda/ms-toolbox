@@ -39,11 +39,11 @@
 
 ### 2.2 核心执行循环（`run_agent_loop`）
 
-单次循环受全局 `config.yaml` 中的 `max_steps` 控制（留空默认 `5`，设为 `0` 则无限循环）。进入主循环发送网络请求前，先在工作线程中执行 `build_request(session)`；若模型名无效或终端工具互斥校验未通过，直接写入 `error.txt` 并在 UI 轨追加 `{"type": "interrupt", "reason": "error", "detail": str(e)}` 提前返回（不浪费任何 API 请求）。通过前置校验后，每步严格遵循以下顺序：
+单次循环受全局 `config.yaml` 中的 `max_steps` 控制（留空默认 `5`，设为 `0` 则无限循环）。进入主循环发送网络请求前，先在工作线程中执行 `build_request(session)`（已纳入主 `CancelledError` 保护范围：若在拉取模态列表等前置校验阶段被手动停止，同样会对称写入 `{"type": "interrupt", "reason": "stopped"}` 并落盘广播）；若模型名无效或终端工具互斥校验未通过，直接写入 `error.txt` 并在 UI 轨追加 `{"type": "interrupt", "reason": "error", "detail": str(e)}` 提前返回（不浪费任何 API 请求）。通过前置校验后，每步严格遵循以下顺序：
 
 1. **原始流水先行落盘**：调用 `fetch_llm()` 拿到响应后，第一时间执行 `session.save_http(request_body, response_body)` 写入 `http_logs/00001.json`，避免后续字段解析报错导致丢失上游现场。
 2. **三级响应验货**：依次拦截顶层 `error`（如 429 限流、401 鉴权失败）、`choices[0]` 中途断流错误（如上游 502），并提前对所有 `tool_calls` 执行 `json.loads` 校验参数合法性。任一环节异常均写入 `error.txt`，并在 UI 轨末尾追加 `{"type": "interrupt", "reason": "error", "detail": ...}` 暂停循环。
-3. **同步 / 异步工具双模分发**：遍历 `pending_tool_calls` 时通过 `inspect.iscoroutinefunction(tool_func)` 自动分流：
+3. **同步 / 异步工具双模分发与未知工具保护**：遍历 `pending_tool_calls` 时先校验 `func_name` 是否存在于 `tool_map`——若模型幻觉调用了不存在或未启用的工具名，不会触发 `KeyError` 崩溃，而是生成明确错误提示写入 `ui_messages` 与 `api_messages`（`role: "tool"`）使协议轨合法闭合让模型自纠；存在则通过 `inspect.iscoroutinefunction(tool_func)` 自动分流：
    - **`async def` 异步协程工具**（如 `subagent`）：直接在事件循环中 `await tool_func(**func_args)`；
    - **普通 `def` 同步阻塞工具**（如文件读写、Docker 命令、HTTP 请求）：通过 `await asyncio.to_thread(tool_func, **func_args)` 放入工作线程执行，不阻塞主事件循环。
    - 若工具内部抛出未捕获异常（非 `CancelledError`），内核捕获完整 Traceback 作为工具结果回传模型，引导模型区分传参错误（自行修正重试）与工具代码 Bug（立即停止汇报）。
@@ -64,15 +64,16 @@
 
 | 函数 | 调用方式 | 适用外壳 | 行为说明 |
 | --- | --- | --- | --- |
-| `kernel.start(session)` | 同步调用（返回 `Task`） | `webui.py` | 创建后台协程任务立即登记入 `running_tasks`，非阻塞返回 |
+| `kernel.start(session)` | 同步调用（返回 `Task`） | `webui.py` | 创建后台协程任务立即登记入 `running_tasks` 并挂载 `add_done_callback` 兜底清理，非阻塞返回 |
 | `await kernel.run(session)` | 异步 `await` | `subagent.py` / 未来 `cli.py` | 内部调用 `start(session)` 并等待该任务结束；若外层父任务被取消，自动将取消信号向下穿透给子任务 |
 | `kernel.stop(session_id)` | 同步调用 | `webui.py` | 对 `running_tasks[session_id]` 调用 `task.cancel()` 发送取消信号 |
 
 取消信号的穿透与隔离遵循以下契约：
 
-1. **安全落盘后重抛**：`run_agent_loop` 在 `except asyncio.CancelledError:` 分支中，将本轮尚未执行的剩余 `pending_tool_calls` 补齐“用户手动停止了工具执行”闭合消息，追加 `{"type": "interrupt", "reason": "stopped"}` 并执行 `await save_and_update()` 落盘广播后，**必须执行 `raise` 重新向上抛出**。
-2. **停止父会话（整链穿透关停）**：当人类对主会话 `A` 点击停止时，`Task(A)` 在 `kernel.run(session_B)` 的 `await task` 处捕获 `CancelledError`，发现子任务 `task_B` 尚未结束，主动执行 `task_B.cancel()` 并 `await task_B` 等待子会话安全落盘 `stopped`（多层嵌套时依次向下递归关停），最后向上 `raise` 使主会话 `A` 也安全落盘 `stopped`。
-3. **仅单独停止子会话（局部隔离汇报）**：当人类在 Web UI 左侧边栏点开子会话 `B` 并单独点击停止（`kernel.stop(B)`）时，主会话 `Task(A)` 自身并未被取消（Python 3.12 `asyncio.current_task().cancelling() == 0`）。`subagent` 工具据此识别出仅子会话被单独终止，不再向主会话 `raise` 冒泡，而是正常向主 Agent 返回 `status: stopped` 的文本汇报。
+1. **首拍前即刻取消兜底**：当任务在首次调度进入 `runner()` 协程体前即被 `stop()` 取消时，`runner()` 内的 `finally` 不会执行；`start()` 注册的 `task.add_done_callback` 会兜底将任务从 `running_tasks` 移出，补齐 `stopped` 中断块落盘并异步调度 `on_update` 与 `on_running_change` 广播收敛状态。
+2. **安全落盘后重抛**：`run_agent_loop` 在 `except asyncio.CancelledError:` 分支中，将本轮尚未执行的剩余 `pending_tool_calls` 补齐“用户手动停止了工具执行”闭合消息，追加 `{"type": "interrupt", "reason": "stopped"}` 并执行 `await save_and_update()` 落盘广播后，**必须执行 `raise` 重新向上抛出**。
+3. **停止父会话（整链穿透关停）**：当人类对主会话 `A` 点击停止时，`Task(A)` 在 `kernel.run(session_B)` 的 `await task` 处捕获 `CancelledError`，发现子任务 `task_B` 尚未结束，主动执行 `task_B.cancel()` 并 `await task_B` 等待子会话安全落盘 `stopped`（多层嵌套时依次向下递归关停），最后向上 `raise` 使主会话 `A` 也安全落盘 `stopped`。
+4. **仅单独停止子会话（局部隔离汇报）**：当人类在 Web UI 左侧边栏点开子会话 `B` 并单独点击停止（`kernel.stop(B)`）时，主会话 `Task(A)` 自身并未被取消（Python 3.12 `asyncio.current_task().cancelling() == 0`）。`subagent` 工具据此识别出仅子会话被单独终止，不再向主会话 `raise` 冒泡，而是正常向主 Agent 返回 `status: stopped` 的文本汇报。
 
 ---
 

@@ -15,8 +15,8 @@ from websockets.http11 import Response
 
 from ms_toolbox.harness import kernel
 from ms_toolbox.harness.config import (
-    SESSIONS_DIR,
     get_agents,
+    get_sessions_dir,
     open_agents,
     open_config,
 )
@@ -39,7 +39,7 @@ def serve_site(_, request):
     if request.headers.get("Upgrade", "").lower() != "websocket":
         if request.path.startswith("/sessions/"):
             rel_path = request.path.removeprefix("/sessions/")
-            base_dir = SESSIONS_DIR.resolve()
+            base_dir = get_sessions_dir().resolve()
         else:
             rel_path = "index.html" if request.path == "/" else request.path.lstrip("/")
             base_dir = SITE_DIR

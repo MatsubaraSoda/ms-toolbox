@@ -2,7 +2,7 @@ import asyncio
 from pathlib import Path
 
 from ms_toolbox.harness import kernel
-from ms_toolbox.harness.config import SESSIONS_DIR, get_subagents
+from ms_toolbox.harness.config import get_sessions_dir, get_subagents
 from ms_toolbox.harness.llm import get_model_modalities
 from ms_toolbox.harness.session import Session
 from ms_toolbox.harness.tools import BUILTIN_TOOLS, SHELL_TOOLS, format_tools_doc
@@ -158,7 +158,7 @@ def create_subagent_tool(workspace_dir: str):
             session = Session.create(cfg, title=title.strip())
             session.add_user_message(prompt)
         else:
-            sessions_root = SESSIONS_DIR.resolve()
+            sessions_root = get_sessions_dir().resolve()
             target_dir = (sessions_root / session_id).resolve()
             if target_dir.parent != sessions_root or not (target_dir / "meta.json").is_file():
                 return f"未找到子会话 '{session_id}'，请核对 session_id 是否正确，或停下来向我确认。"
