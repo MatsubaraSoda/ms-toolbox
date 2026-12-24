@@ -20,7 +20,7 @@ export function renderUserBubble(message: UserMessage, onRewind: () => void): HT
     const bubble = el(
       "div",
       "user-bubble min-w-0 max-w-[85%] rounded-2xl bg-sidebar px-4 py-2.5",
-      createMarkdownView(message.content, { breaks: true })
+      createMarkdownView(message.content, { breaks: true, math: false })
     );
     row.append(bubble);
   }
@@ -30,7 +30,7 @@ export function renderUserBubble(message: UserMessage, onRewind: () => void): HT
     "div",
     "flex gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 has-[[data-rewind][hidden]]:opacity-100 transition-opacity",
     createRewindControl(onRewind),
-    copyButton(message.content)
+    ...(message.content ? [copyButton(message.content)] : [])
   );
   row.append(actions);
 

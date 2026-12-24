@@ -11,8 +11,13 @@ export interface ComposerCallbacks {
   onAttach: () => (files: UploadFile[]) => void;
   onRemoveFile: (index: number) => void;
   onSend: () => void;
+  /** 粘贴或拖入了不支持的图片格式 */
+  onRejectImage: () => void;
   onStop: () => void;
 }
+
+/** 后端（Pillow）能解码的光栅格式 */
+const ALLOWED_IMAGES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"]);
 
 function readImage(file: File): Promise<UploadFile> {
   return new Promise((resolve, reject) => {
@@ -39,7 +44,7 @@ export function createComposer(callbacks: ComposerCallbacks) {
 
   const picker = el("input");
   picker.type = "file";
-  picker.accept = "image/png,image/jpeg,image/gif,image/webp,image/bmp";
+  picker.accept = [...ALLOWED_IMAGES].join(",");
   picker.multiple = true;
   picker.hidden = true;
 
@@ -54,7 +59,9 @@ export function createComposer(callbacks: ComposerCallbacks) {
   sendButton.type = "button";
 
   async function attach(list: Iterable<File>) {
-    const images = [...list].filter((file) => file.type.startsWith("image/"));
+    const all = [...list].filter((file) => file.type.startsWith("image/"));
+    const images = all.filter((file) => ALLOWED_IMAGES.has(file.type));
+    if (images.length < all.length) callbacks.onRejectImage();
     if (!images.length) return;
     const add = callbacks.onAttach();
     add(await Promise.all(images.map(readImage)));
@@ -67,7 +74,17 @@ export function createComposer(callbacks: ComposerCallbacks) {
   });
   textarea.addEventListener("paste", (event) => {
     const files = [...(event.clipboardData?.files ?? [])];
-    if (!files.some((file) => file.type.startsWith("image/"))) return;
+    // 只有不支持的格式时放行默认行为，同一剪贴板里的文本照常粘贴
+    if (files.some((file) => ALLOWED_IMAGES.has(file.type))) event.preventDefault();
+    void attach(files);
+  });
+  // 拖入文件：拦下浏览器默认的「打开该文件」（会离开页面、丢失草稿）
+  root.addEventListener("dragover", (event) => {
+    if (event.dataTransfer?.types.includes("Files")) event.preventDefault();
+  });
+  root.addEventListener("drop", (event) => {
+    const files = [...(event.dataTransfer?.files ?? [])];
+    if (!files.length) return;
     event.preventDefault();
     void attach(files);
   });

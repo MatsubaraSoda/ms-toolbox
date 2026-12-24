@@ -96,10 +96,15 @@ export function createSelect(name: string, triggerClass: string, onChange: () =>
     menu.style.inset = "auto";
     menu.style.minWidth = `${rect.width}px`;
     menu.style.maxWidth = `${innerWidth - 16}px`;
+    menu.style.maxHeight = "";
+    const below = innerHeight - rect.bottom;
+    const up = menu.offsetHeight + 12 > below && rect.top > below;
+    // 高度收敛到所在一侧的可用空间，矮窗口下也不盖住按钮
+    const room = Math.max(0, (up ? rect.top : below) - 12);
+    if (menu.offsetHeight > room) menu.style.maxHeight = `${room}px`;
     const height = menu.offsetHeight;
-    const up = rect.bottom + 4 + height > innerHeight && rect.top > innerHeight - rect.bottom;
     menu.style.left = `${Math.max(8, Math.min(rect.left, innerWidth - menu.offsetWidth - 8))}px`;
-    menu.style.top = `${up ? Math.max(8, rect.top - height - 4) : rect.bottom + 4}px`;
+    menu.style.top = `${up ? rect.top - height - 4 : rect.bottom + 4}px`;
   }
 
   // 页面滚动或缩放后锚点失效，直接收起
@@ -117,17 +122,23 @@ export function createSelect(name: string, triggerClass: string, onChange: () =>
     window.addEventListener("resize", dismiss);
   }
 
-  function close(): void {
-    if (isOpen()) menu.hidePopover();
-  }
-
-  menu.addEventListener("toggle", () => {
-    const expanded = isOpen();
-    trigger.setAttribute("aria-expanded", String(expanded));
-    if (expanded) return;
+  /** 收起后的清理，可重复调用 */
+  function release(): void {
+    trigger.setAttribute("aria-expanded", "false");
     trigger.removeAttribute("aria-activedescendant");
     window.removeEventListener("scroll", dismiss, true);
     window.removeEventListener("resize", dismiss);
+  }
+
+  /** 幂等；节点已移出文档时 toggle 不会派发，故在此直接清理 */
+  function close(): void {
+    if (isOpen()) menu.hidePopover();
+    release();
+  }
+
+  menu.addEventListener("toggle", () => {
+    if (isOpen()) trigger.setAttribute("aria-expanded", "true");
+    else release();
   });
 
   trigger.addEventListener("click", (event) => {
@@ -159,6 +170,7 @@ export function createSelect(name: string, triggerClass: string, onChange: () =>
     else if (key === "Home") move(-1, 1);
     else if (key === "End") move(options.length, -1);
     else if (options[active]) choose(options[active]);
+    else close();
   });
   // 空格的默认 click 在 keyup 触发，会把刚打开的菜单又关掉
   trigger.addEventListener("keyup", (event) => event.key === " " && event.preventDefault());
@@ -172,6 +184,7 @@ export function createSelect(name: string, triggerClass: string, onChange: () =>
 
   return {
     root,
+    close,
     get value() {
       return value;
     },

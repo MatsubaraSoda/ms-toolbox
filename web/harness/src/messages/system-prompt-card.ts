@@ -37,7 +37,7 @@ export function createSystemPromptCard() {
   /** 首次展开才渲染：此时节点必在文档中，公式能被排版 */
   function fill(): void {
     if (root.open && current && !body.firstChild) {
-      body.append(createMarkdownView(current, { breaks: true }));
+      body.append(createMarkdownView(current, { breaks: true, math: false }));
     }
   }
   root.addEventListener("toggle", fill);

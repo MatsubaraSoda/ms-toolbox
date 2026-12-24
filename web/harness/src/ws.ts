@@ -1,4 +1,4 @@
-/** WebSocket 传输层：自动重连、断线期间待发队列、连接态通知 */
+/** WebSocket 传输层：自动重连、连接态通知。不缓存未发出的消息，恢复动作由 init_state 驱动 */
 import type { ClientMessage, ServerMessage } from "./protocol";
 
 export interface SocketCallbacks {
@@ -8,7 +8,6 @@ export interface SocketCallbacks {
 
 export function createSocket({ onMessage, onStatus }: SocketCallbacks) {
   const url = `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws`;
-  const pending: string[] = [];
   let socket: WebSocket;
   let delay = 500;
 
@@ -17,7 +16,6 @@ export function createSocket({ onMessage, onStatus }: SocketCallbacks) {
     socket.addEventListener("open", () => {
       delay = 500;
       onStatus(true);
-      for (const data of pending.splice(0)) socket.send(data);
     });
     socket.addEventListener("message", (event) => onMessage(JSON.parse(event.data)));
     socket.addEventListener("close", () => {
@@ -29,11 +27,15 @@ export function createSocket({ onMessage, onStatus }: SocketCallbacks) {
 
   connect();
 
+  const isOpen = () => socket.readyState === WebSocket.OPEN;
+
   return {
-    send(message: ClientMessage): void {
-      const data = JSON.stringify(message);
-      if (socket.readyState === WebSocket.OPEN) socket.send(data);
-      else pending.push(data);
+    isOpen,
+    /** 连接未就绪时丢弃并返回 false */
+    send(message: ClientMessage): boolean {
+      if (!isOpen()) return false;
+      socket.send(JSON.stringify(message));
+      return true;
     },
   };
 }

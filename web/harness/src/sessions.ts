@@ -1,8 +1,8 @@
 import { el } from "./dom";
+import { shortSessionId } from "./messages/session-title";
 import { icon, iconButton } from "./ui";
 import { Plus, Settings2, MessageSquare, Ellipsis, Copy, Pencil, Trash2, type IconNode } from "lucide";
 import type { SessionSummary } from "./protocol";
-
 
 export type SessionView = "messages" | "settings";
 
@@ -66,6 +66,7 @@ export function createSessions(callbacks: SessionsCallbacks) {
     return button;
   }
 
+  const copyItem = menuItem(Copy, "复制", ({ id }) => callbacks.onCopy(id));
   const renameItem = menuItem(Pencil, "重命名", ({ id, title }) => {
     const next = prompt("重命名对话", title)?.trim();
     if (next && next !== title) callbacks.onRename(id, next);
@@ -73,9 +74,9 @@ export function createSessions(callbacks: SessionsCallbacks) {
   const deleteItem = menuItem(Trash2, "删除", ({ id, title }) => {
     if (confirm(`确定删除对话「${title}」吗？`)) callbacks.onDelete(id);
   });
-  const menuHint = el("p", "px-2 py-1 text-xs text-muted-foreground", "运行中不可改名或删除");
+  const menuHint = el("p", "px-2 py-1 text-xs text-muted-foreground", "运行中不可复制、改名或删除");
   menu.append(
-    menuItem(Copy, "复制", ({ id }) => callbacks.onCopy(id)),
+    copyItem,
     renameItem,
     deleteItem,
     menuHint
@@ -84,7 +85,7 @@ export function createSessions(callbacks: SessionsCallbacks) {
 
   function syncMenu() {
     const running = !!menuTarget && runningIds.includes(menuTarget.id);
-    renameItem.disabled = deleteItem.disabled = running;
+    copyItem.disabled = renameItem.disabled = deleteItem.disabled = running;
     menuHint.hidden = !running;
   }
 
@@ -139,7 +140,8 @@ export function createSessions(callbacks: SessionsCallbacks) {
 
       li.append(button);
       if (running.includes(item.id)) li.append(runningDot());
-      li.append(more);      return li;
+      li.append(more);
+      return li;
     });
 
     sessionList.replaceChildren(
@@ -151,7 +153,8 @@ export function createSessions(callbacks: SessionsCallbacks) {
       )
     );
     const active = sessions.find((item) => item.id === activeId);
-    sessionTitle.textContent = active?.title ?? "新建对话";
+    // 列表尚未合入当前会话（首帧、刚派生的子会话）时显示短 ID
+    sessionTitle.textContent = active?.title ?? (activeId ? shortSessionId(activeId) : "新建对话");
     sessionMessagesButton.hidden = activeId === null;
     sessionSettingsButton.hidden = activeId === null;
   }

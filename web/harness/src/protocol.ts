@@ -212,9 +212,14 @@ export type ServerMessage =
       type: "session_rewound";
       session_id: string;
       messages: StoredMessage[];
+      /** 被回溯消息的原文与附件；旁观标签页收到空串与空数组 */
       content: string;
+      assets: StoredAsset[];
+      /** effort 已随历史回滚 */
+      meta: SessionMeta;
       sessions: SessionSummary[];
     }
   | { type: "agents_updated"; agents: AgentPreset[] }
   | { type: "workspace_error"; message: string }
-  | { type: "error"; request_type: string; message: string };
+  /** session_id 目前仅 load_session 的失败回执携带 */
+  | { type: "error"; request_type: string; message: string; session_id?: string };

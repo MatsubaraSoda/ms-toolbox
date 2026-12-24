@@ -205,15 +205,21 @@ function rejectSubmit(state: State, message: string): State {
   return addToDraft(next, failed.sessionId, { text: failed.content, files: failed.files });
 }
 
-function reduceReceipt(state: State, action: Extract<ServerMessage, { type: "session_loaded" }>): State {
-  const id = action.session_id;
-  const base = isCreationReceipt(state, action) ? adoptNewSession(state, id) : state;
-  let next = confirm(base, [...clientIds(action.messages), ...action.queue.map((q) => q.id)]);
-  for (const lost of next.pending.filter((p) => p.orphaned && p.sessionId === id)) {
+/** 断线前发出、服务端快照里见不到的提交退回草稿 */
+function restoreOrphans(state: State, id: string): State {
+  let next = state;
+  for (const lost of state.pending.filter((p) => p.orphaned && p.sessionId === id)) {
     next = addToDraft(next, id, { text: lost.content, files: lost.files });
     next = confirm(next, [lost.clientId]);
   }
   return next;
+}
+
+function reduceReceipt(state: State, action: Extract<ServerMessage, { type: "session_loaded" }>): State {
+  const id = action.session_id;
+  const base = isCreationReceipt(state, action) ? adoptNewSession(state, id) : state;
+  const next = confirm(base, [...clientIds(action.messages), ...action.queue.map((q) => q.id)]);
+  return restoreOrphans(next, id);
 }
 
 /** session_copied 不带新 id：在新增会话中按后端的「原标题 (n)」规则认出副本 */
@@ -271,18 +277,21 @@ export function reduce(state: State, action: Action): State {
         : setDraft({ ...state, pending }, key, EMPTY_DRAFT);
     }
     case "init_state": {
-      // 服务端可能已重启：序号归零、草稿作废；保留消息引用以免重载时丢失展开态
-      const loaded = Object.fromEntries(
-        Object.entries(state.loaded).map(([id, s]) => [id, { ...s, draft: null, seq: 0, retry: null }])
-      );
-      return {
+      // 服务端可能已重启：序号归零、草稿作废，并按最新运行态重算各会话视图（share 保住展开态）
+      const exists = new Set(action.sessions.map((s) => s.id));
+      let next: State = {
         ...state,
-        loaded,
         agents: share(state.agents, action.agents),
         tools: share(state.tools, action.tools),
         sessions: share(state.sessions, action.sessions),
         running: share(state.running, action.running_sessions),
+        // 会话已不存在的孤儿待确认项永远等不到对账
+        pending: state.pending.filter((p) => !p.orphaned || exists.has(p.sessionId!)),
       };
+      for (const id of Object.keys(state.loaded)) {
+        next = withSession(next, id, { draft: null, seq: 0, retry: null });
+      }
+      return next;
     }
     case "session_loaded": {
       const base = reduceReceipt(state, action);
@@ -307,12 +316,16 @@ export function reduce(state: State, action: Action): State {
         action.session_id,
         { stored: action.data, draft: action.draft ?? null }
       );
-    case "session_rewound":
-      return patchSession(
-        { ...state, sessions: share(state.sessions, action.sessions) },
-        action.session_id,
-        { stored: action.messages, draft: null }
-      );
+    case "session_rewound": {
+      const id = action.session_id;
+      const next = patchSession(withSessions(state, action.sessions), id, {
+        meta: share(state.loaded[id]?.meta, action.meta),
+        stored: action.messages,
+        draft: null,
+      });
+      // 旁观标签页收到空串：不碰它的草稿
+      return action.content ? addToDraft(next, id, { text: action.content }) : next;
+    }
     case "stream_delta": {
       const session = state.loaded[action.session_id];
       if (!session || action.seq <= session.seq) return state;
@@ -389,6 +402,9 @@ export function reduce(state: State, action: Action): State {
       if (action.request_type === "submit_chat") return rejectSubmit(state, action.message);
       if (action.request_type === "update_config") return { ...state, saving: undefined };
       if (action.request_type === "copy_session") return { ...state, copying: undefined };
+      if (action.request_type === "load_session" && action.session_id) {
+        return restoreOrphans(state, action.session_id);
+      }
       return state;
     case "workspace_error": {
       const sessionId = state.saving ?? null;

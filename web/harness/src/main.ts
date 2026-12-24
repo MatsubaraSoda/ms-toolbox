@@ -49,7 +49,8 @@ const composer = createComposer({
     return (files) => store.dispatch({ type: "draft_add", key, files });
   },
   onRemoveFile: (index) => store.dispatch({ type: "draft_remove_file", key: activeKey(), index }),
-  onSend: handleSend,
+  onSend: () => void handleSend(),
+  onRejectImage: () => toast("仅支持 PNG / JPEG / GIF / WEBP / BMP 光栅图片"),
   onStop: () => actOnActive((session_id) => ({ type: "stop_chat", session_id })),
 });
 
@@ -235,18 +236,25 @@ function actOnActive(build: (sessionId: string) => ClientMessage): void {
 }
 
 function sendOnline(message: ClientMessage): boolean {
-  const { connected } = store.getState();
-  if (connected) socket.send(message);
-  else toast("连接已断开，请稍后重试");
-  return connected;
+  const sent = store.getState().connected && socket.send(message);
+  if (!sent) toast("连接已断开，请稍后重试");
+  return sent;
 }
 
-function handleSend(): void {
+async function handleSend(): Promise<void> {
+  const target = store.getState().activeId;
+  const restore = target ? restoring.get(target) : undefined;
+  if (restore) {
+    // 附件还在读回草稿：等齐再发；读取失败或已切走则保留草稿
+    if ((await restore) && store.getState().activeId === target) await handleSend();
+    return;
+  }
+
   const { activeId, connected, drafts, pending, newTitle } = store.getState();
   const draft = drafts[draftKey(activeId)] ?? EMPTY_DRAFT;
   const content = draft.text.trim();
   if (!content && !draft.files.length) return;
-  if (!connected) return toast("连接已断开，内容已保留在输入框");
+  if (!connected || !socket.isOpen()) return toast("连接已断开，内容已保留在输入框");
   if (activeId === null && pending.some((p) => p.sessionId === null)) {
     return toast("正在创建会话，请稍候");
   }
@@ -267,9 +275,22 @@ function handleSend(): void {
   });
 }
 
+/** 会话 ID → 正在进行的附件恢复；结果为是否全部成功 */
+const restoring = new Map<string, Promise<boolean>>();
+
 /** 撤回或回溯后，把原附件重新读回草稿 */
-async function restoreAssets(sessionId: string, assets: StoredAsset[] = []): Promise<void> {
+function restoreAssets(sessionId: string, assets: StoredAsset[] = []): void {
   if (!assets.length) return;
+  const task = Promise.all([restoring.get(sessionId) ?? true, loadAssets(sessionId, assets)]).then(
+    ([earlier, current]) => earlier && current
+  );
+  restoring.set(sessionId, task);
+  void task.then(() => {
+    if (restoring.get(sessionId) === task) restoring.delete(sessionId);
+  });
+}
+
+async function loadAssets(sessionId: string, assets: StoredAsset[]): Promise<boolean> {
   try {
     const files = await Promise.all(
       assets.map(async ({ saved_name, orig_name }): Promise<UploadFile> => {
@@ -288,8 +309,10 @@ async function restoreAssets(sessionId: string, assets: StoredAsset[] = []): Pro
       })
     );
     store.dispatch({ type: "draft_add", key: sessionId, files });
+    return true;
   } catch {
     toast("附件恢复失败，请重新添加");
+    return false;
   }
 }
 
@@ -312,14 +335,12 @@ function handleMessage(message: ServerMessage): void {
       break;
     case "queue_withdrawn":
       if (!message.ok) toast("消息已被处理，无法撤回");
-      else void restoreAssets(message.session_id, message.item?.assets);
+      else restoreAssets(message.session_id, message.item?.assets);
       break;
-    case "session_rewound": {
-      const removed = before.loaded[message.session_id]?.stored[message.messages.length];
-      store.dispatch({ type: "draft_add", key: message.session_id, text: message.content });
-      if (removed?.role === "user") void restoreAssets(message.session_id, removed.assets);
+    case "session_rewound":
+      // 只有发起方收到 assets；不能从本地缓存推断，否则旁观标签页会被塞入图片
+      restoreAssets(message.session_id, message.assets);
       break;
-    }
     case "config_updated": {
       // 即使 meta 未变化也要退出编辑态
       const { activeId } = store.getState();
@@ -338,7 +359,9 @@ function handleMessage(message: ServerMessage): void {
     case "error": {
       toast(message.message);
       const { activeId, loaded } = store.getState();
-      if (message.request_type === "load_session" && activeId && !loaded[activeId]) {
+      // 快速切换时，上一个会话的失败回执不能把当前会话踢回 #draft
+      const current = !message.session_id || message.session_id === activeId;
+      if (message.request_type === "load_session" && current && activeId && !loaded[activeId]) {
         navigate(null);
       }
       break;

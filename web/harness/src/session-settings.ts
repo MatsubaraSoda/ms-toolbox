@@ -36,6 +36,11 @@ const LABEL_TEXT_CLASS = "tracking-tight text-muted-foreground text-sm";
 
 const FIELD_CLASS = "flex min-w-0 flex-col gap-1.5";
 
+/** 值未变时不写 DOM：避免移动光标、打断输入法组字 */
+function setValue(field: HTMLInputElement | HTMLTextAreaElement, next: string): void {
+  if (field.value !== next) field.value = next;
+}
+
 export function createSessionSettings({
   onSaveConfig,
   onDraftChange,
@@ -211,16 +216,21 @@ export function createSessionSettings({
 
   function fillConfig(config: SessionConfig) {
     effortSelect.value = config.effort ?? "";
-    workspaceDirInput.value = config.workspace_dir ?? "";
-    modelInput.value = config.model ?? "";
-    providerInput.value = config.provider ?? "";
-    systemPromptTextarea.value = config.system_prompt ?? "";
+    setValue(workspaceDirInput, config.workspace_dir ?? "");
+    setValue(modelInput, config.model ?? "");
+    setValue(providerInput, config.provider ?? "");
+    setValue(systemPromptTextarea, config.system_prompt ?? "");
     setSelectedTools(config.tools ?? []);
   }
 
-  /** default 档的可选性随会话而定 */
+  let effortOptionsKey = "";
+
+  /** default 档的可选性随会话而定；模型名与可选性都没变时不重建选项 */
   function syncEffortOptions() {
     const forbid = forbidDefaultEffort();
+    const key = `${forbid}\n${modelInput.value}`;
+    if (key === effortOptionsKey) return;
+    effortOptionsKey = key;
     effortSelect.setOptions(EFFORT_OPTIONS.map((item) => ({ ...item, disabled: forbid && item.value === "" })));
   }
 
@@ -266,7 +276,7 @@ export function createSessionSettings({
     hasSession = false;
     isEditing = false;
     savedMeta = null;
-    titleInput.value = title;
+    setValue(titleInput, title);
     fillConfig(config);
     syncUI();
   }
@@ -275,7 +285,7 @@ export function createSessionSettings({
     hasSession = true;
     isEditing = false;
     savedMeta = meta;
-    titleInput.value = meta.title;
+    setValue(titleInput, meta.title);
     fillConfig(meta);
     syncUI();
   }
@@ -283,16 +293,19 @@ export function createSessionSettings({
   /** 侧栏改名：只更新标题，不打断正在进行的编辑 */
   function setTitle(title: string) {
     if (!savedMeta) return;
-    if (titleInput.value === savedMeta.title) titleInput.value = title;
+    if (titleInput.value === savedMeta.title) setValue(titleInput, title);
     savedMeta = { ...savedMeta, title };
   }
 
   function cancelEditing() {
+    // 离开视图时节点移出文档不会触发 popover 的 toggle，须主动收起
+    agentSelect.close();
+    effortSelect.close();
     if (!hasSession || !isEditing) return;
 
     isEditing = false;
     if (savedMeta) {
-      titleInput.value = savedMeta.title;
+      setValue(titleInput, savedMeta.title);
       fillConfig(savedMeta);
     }
     syncUI();

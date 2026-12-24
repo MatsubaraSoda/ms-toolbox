@@ -964,3 +964,160 @@ test("工具参数流式上屏：首帧即现、标题渐进、展开看原文�
   await expect(card("call_s_pwsh")).not.toHaveAttribute("open");
   await expect(main(page).locator("details[data-call-id]")).toHaveCount(3);
 });
+test("用户气泡与 System Prompt 中的 $ 变量原样显示，模型回复照常排版公式", async ({ page }) => {
+  await openDraft(page);
+  await field(page, "system_prompt").fill("脚本里用 cp $SRC/$DST 复制");
+  const text = '$env:A = "$PWD" 与 [showcase]';
+  await send(page, text);
+  await expect(main(page).locator("mjx-container")).toHaveCount(3);
+  await expect(userBubbles(page)).toHaveText([text]);
+  await expect(userBubbles(page).locator("mjx-container, .mathjax-process")).toHaveCount(0);
+  await main(page).locator("[data-system-prompt] summary").click();
+  const card = main(page).locator("[data-system-prompt] .prose");
+  await expect(card).toHaveText("脚本里用 cp $SRC/$DST 复制");
+  await expect(card.locator("mjx-container, .mathjax-process")).toHaveCount(0);
+});
+
+test("#draft 在文本中间插字：光标不跳、输入框不被回写", async ({ page }) => {
+  await openDraft(page);
+  for (const name of ["title", "model", "system_prompt"]) {
+    const input = field(page, name);
+    await input.fill("abcdef");
+    await input.evaluate((e: HTMLInputElement) => {
+      // 记录脚本对 value 的写入：守卫生效时键入过程中应为 0
+      const native = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e), "value")!;
+      Object.defineProperty(e, "value", {
+        configurable: true,
+        get: () => native.get!.call(e),
+        set: (next: string) => {
+          e.dataset.writes = String(Number(e.dataset.writes ?? 0) + 1);
+          native.set!.call(e, next);
+        },
+      });
+      e.focus();
+      e.setSelectionRange(3, 3);
+    });
+    await page.keyboard.type("XY");
+    await expect(input).toHaveValue("abcXYdef");
+    expect(await input.evaluate((e: HTMLInputElement) => [e.selectionStart, e.dataset.writes])).toEqual([5, undefined]);
+  }
+});
+
+test("粘贴或拖入不支持的图片格式被拒绝", async ({ page }) => {
+  await openDraft(page);
+  for (const [event, type] of [["paste", "image/svg+xml"], ["drop", "image/avif"]]) {
+    await composer(page).evaluate(
+      (e, [event, type]) => {
+        const data = new DataTransfer();
+        data.items.add(new File(["<svg/>"], "bad", { type }));
+        const init = { bubbles: true, cancelable: true };
+        e.dispatchEvent(
+          event === "paste"
+            ? new ClipboardEvent("paste", { ...init, clipboardData: data })
+            : new DragEvent("drop", { ...init, dataTransfer: data })
+        );
+      },
+      [event, type]
+    );
+    await expect(page.getByText("仅支持 PNG / JPEG / GIF / WEBP / BMP 光栅图片").last()).toBeVisible();
+    await expect(page.getByTitle("移除 bad")).toHaveCount(0);
+  }
+});
+
+test("回溯：effort 回滚、旁观标签页不被回填、秒发不漏图", async ({ page, context }) => {
+  await openDraft(page);
+  await combo(page, "effort").click();
+  await option(page, "high").click();
+  await send(page, "第一轮");
+  await expect(main(page).getByText("已处理：第一轮")).toBeVisible();
+  await expect(stopButton(page)).toBeHidden();
+
+  await page.getByTitle("当前对话设置").click();
+  await page.getByTitle("编辑").click();
+  await combo(page, "effort").click();
+  await option(page, "low").click();
+  await page.getByTitle("确认").click();
+  await expect(page.getByTitle("编辑")).toBeVisible();
+  await page.getByTitle("当前对话内容").click();
+
+  const png = await page.screenshot({ clip: { x: 0, y: 0, width: 40, height: 40 }, scale: "css" });
+  await page.locator('input[type="file"]').setInputFiles({ name: "clip.png", mimeType: "image/png", buffer: png });
+  await expect(page.getByTitle("移除 clip.png")).toBeVisible();
+  await send(page, "带图第二轮");
+  await expect(main(page).getByText("已处理：带图第二轮")).toBeVisible();
+  await expect(stopButton(page)).toBeHidden();
+
+  const other = await context.newPage();
+  await other.goto(page.url());
+  await expect(other.getByText("已处理：带图第二轮")).toBeVisible();
+  await composer(other).fill("旁观页草稿");
+
+  // 放慢附件读取，使 Enter 一定早于恢复完成
+  await page.route("**/sessions/*/assets/*", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    await route.continue();
+  });
+  await userBubbles(page).nth(1).hover();
+  await main(page).getByTitle("回溯到此处").nth(1).click();
+  await page.getByRole("button", { name: "确认回溯" }).filter({ visible: true }).click();
+  await expect(composer(page)).toHaveValue("带图第二轮");
+  await expect(page.getByTitle("移除 clip.png")).toHaveCount(0);
+
+  await expect(other.getByText("已处理：带图第二轮")).toHaveCount(0);
+  await expect(composer(other)).toHaveValue("旁观页草稿");
+  for (const tab of [page, other]) {
+    await tab.getByTitle("当前对话设置").click();
+    await expect(combo(tab, "effort")).toHaveText("high");
+    await tab.getByTitle("当前对话内容").click();
+  }
+
+  await composer(page).press("Enter");
+  await expect(main(page).getByRole("img", { name: "clip.png" })).toBeVisible();
+  await expect(main(page).getByText("已处理：带图第二轮")).toBeVisible();
+  await expect(composer(page)).toHaveValue("");
+  await expect(page.getByTitle("移除 clip.png")).toHaveCount(0);
+  await expect(other.getByTitle("移除 clip.png")).toHaveCount(0);
+  expect(JSON.stringify((await llmRequests()).at(-1))).toContain("data:image/");
+  await other.close();
+});
+
+test("运行中禁止复制；纯图片消息没有复制按钮；下拉框随视图切换收起并收敛高度", async ({ page }) => {
+  await openDraft(page);
+  const png = await page.screenshot({ clip: { x: 0, y: 0, width: 40, height: 40 }, scale: "css" });
+  await page.locator('input[type="file"]').setInputFiles({ name: "only.png", mimeType: "image/png", buffer: png });
+  await expect(page.getByTitle("移除 only.png")).toBeVisible();
+  await sendButton(page).click();
+  await expect(page).toHaveURL(/#session/);
+  await expect(main(page).getByRole("img", { name: "only.png" })).toBeVisible();
+  await expect(stopButton(page)).toBeHidden();
+  // 只剩回复底栏的复制按钮
+  await expect(main(page).getByTitle("复制", { exact: true })).toHaveCount(1);
+  await expect(main(page).locator("[data-copy-reply]")).toHaveCount(1);
+
+  await send(page, "[slow:copylock] 长任务");
+  await expect(stopButton(page)).toBeVisible();
+  await activeItem(page).getByTitle("更多操作").click();
+  for (const name of ["复制", "重命名", "删除"]) {
+    await expect(page.locator("body > [popover]").getByRole("button", { name, exact: true })).toBeDisabled();
+  }
+  await expect(page.getByText("运行中不可复制、改名或删除")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await release("copylock");
+
+  await page.setViewportSize({ width: 1280, height: 360 });
+  await page.getByRole("button", { name: "新建对话" }).click();
+  // 先滚到位再点：点击引发的页面滚动会按设计收起菜单
+  await combo(page, "effort").evaluate(async (e) => {
+    e.scrollIntoView({ block: "center" });
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  await combo(page, "effort").click();
+  const [button, menu] = await Promise.all([combo(page, "effort").boundingBox(), page.getByRole("listbox").boundingBox()]);
+  expect(menu!.y >= button!.y + button!.height || menu!.y + menu!.height <= button!.y).toBe(true);
+  expect(menu!.y).toBeGreaterThanOrEqual(0);
+  expect(menu!.y + menu!.height).toBeLessThanOrEqual(360);
+  await page.goBack();
+  await expect(page).toHaveURL(/#session/);
+  await page.getByRole("button", { name: "新建对话" }).click();
+  await expect(combo(page, "effort")).toHaveAttribute("aria-expanded", "false");
+});

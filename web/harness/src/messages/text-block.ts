@@ -8,14 +8,14 @@ const PROSE_CLASS =
 /** 创建纯 Markdown 富文本节点（供正文块与思考块共用） */
 export function createMarkdownView(
   content: string,
-  { streaming = false, breaks = false } = {}
+  { streaming = false, breaks = false, math = true } = {}
 ): HTMLDivElement {
   const box = el("div", PROSE_CLASS);
-  box.innerHTML = renderMarkdown(content, { breaks });
+  box.innerHTML = renderMarkdown(content, { breaks, math });
 
   if (streaming) {
     box.classList.add("streaming");
-  } else {
+  } else if (math) {
     typesetMath(box);
   }
 

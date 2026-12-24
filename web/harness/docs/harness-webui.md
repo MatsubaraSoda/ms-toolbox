@@ -30,7 +30,7 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 | 文件 | 职责 |
 | --- | --- |
 | `protocol.ts` | C→S / S→C 消息与存档结构类型，协议的唯一前端定义 |
-| `ws.ts` | 连接 `/ws`、指数退避重连、断线待发队列、连接态通知 |
+| `ws.ts` | 连接 `/ws`、指数退避重连、连接态通知；不缓存未发出的消息 |
 | `store.ts` | 纯 reducer、结构共享、订阅；按 `session_id` 归属状态 |
 | `agent-preset.ts` | 预设局部覆盖、终端互斥、默认工具清单 |
 | `adapter.ts` | 存档消息 + 流式草稿 → 视图 `Message[]`，含旧存档兼容 |
@@ -50,8 +50,8 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 - **结构共享**：`message-list.ts` 按引用复用 DOM。`share()` 让内容未变的消息与块沿用旧引用，从而保留折叠展开状态。不要原地修改 State。
 - **流式去重**：`session_loaded` 给出 `draft` + `draft_seq`；`stream_delta.seq <= seq` 丢弃。`messages` 快照清空草稿但保留 `seq`。未加载会话的增量忽略。
 - **自动重试**：`retry_state.retry` 非空时丢弃半截草稿并把 `seq` 推进到事件携带值；是否在重试完全以后端事件与 `session_loaded.retry` 为准。
-- **重连**：`init_state` 将各会话的草稿、序号与重试状态归零（服务端可能已重启），`main.ts` 随即对当前会话发 `load_session`。
-- **路由**：仅 `#draft` 与 `#session/<id>`；加载不存在的会话回到 `#draft`。切换、首次载入、从设置页返回或发送后 `pin()` 贴底并跟随（同时重置记录的滚动位置，避免异步 `scroll` 事件被误判为上滚）；用户上滚或点开折叠块后暂停，滚回底部恢复。内容与视口高度变化由 `ResizeObserver` 补滚。
+- **重连**：`init_state` 将各会话的草稿、序号与重试状态归零（服务端可能已重启）并重算视图消息，丢弃会话已不存在的孤儿待确认项，`main.ts` 随即对当前会话发 `load_session`。
+- **路由**：仅 `#draft` 与 `#session/<id>`；加载不存在的会话回到 `#draft`（按 `error.session_id` 匹配当前会话，迟到的旧回执不影响）。切换、首次载入、从设置页返回或发送后 `pin()` 贴底并跟随（同时重置记录的滚动位置，避免异步 `scroll` 事件被误判为上滚）；用户上滚或点开折叠块后暂停，滚回底部恢复。内容与视口高度变化由 `ResizeObserver` 补滚。
 
 ## 视图约定
 
@@ -63,7 +63,8 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 - 草稿合成为末条助手消息尾部的临时 `thought` / `text` / `tool`（`status: "streaming"`）块。
 - **工具调用流式上屏**：`stream_delta{block_type:"tool_call"}` 按 `index` 累积到 `draft.tool_calls`；`messages.draft` 带回尚未转正的调用。工具名一到即出现默认折叠的卡片，标题为扫光的生成期文案（`getDraftingLabel`），摘要由 `messages/partial-json.ts` 从未闭合的 JSON 中提取顶层字段（从不 `JSON.parse`）；展开后参数区显示原文与末尾光标，结果区显示「等待参数生成完毕…」。
 - **原地复用**：同一 `call_id` 从 `streaming` 到终态由 `updateToolBlock` 更新同一个 `<details>`。仅状态变化且用户未操作过时改写 `open`（只有 `running` 默认展开）；参数区滚动位置保留（新内容不够高时由浏览器收紧）。
-- 用户气泡用 Markdown 渲染并保留单换行（`breaks`），复制与回溯仍取原始源码。
+- 用户气泡用 Markdown 渲染并保留单换行（`breaks`），复制与回溯仍取原始源码；纯图片消息没有复制按钮。
+- 用户气泡与 System Prompt 关闭公式解析（`math: false`），裸 `$` 变量原样显示；回复与思考块支持 LaTeX。
 - 工具块仅 `running` 默认展开；`failed` 折叠显示红色标题。
 - `subagent` 工具块按参数与返回报文头细分动词；已知子会话 ID 时显示其标题与「查看子会话」按钮。标题由 `session-title.ts` 标记，会话改名后原地刷新，通知卡片同此（回退 `child_title`、短 ID）。
 - `meta.system_prompt` 非空时在消息流顶部显示折叠卡片，独立于消息行容器，不影响 `ui_index`；首次展开才渲染正文。
@@ -78,21 +79,21 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 
 - **草稿**（`drafts.ts` + store）：按 `#draft` / `sessionId` 在内存中隔离文本与图片；服务端快照、增量从不改写。输入框永不 `disabled`，运行中发送即入队，并可 `stop_chat`。
 - **发送键**：`Enter` 发送，`Shift+Enter` 换行；输入法组字中的回车忽略。
-- **附件**：选择或粘贴图片，以 `files: [{name, data_url}]` 提交。
+- **附件**：选择、粘贴或拖入图片，以 `files: [{name, data_url}]` 提交。仅 PNG / JPEG / GIF / WEBP / BMP，其他 `image/*` 拒绝并提示。
 - **待确认发送**：`pending` 保留至 `client_id` 出现在队列或 `messages`。`error{request_type:"submit_chat"}` 退回草稿；断线后以重连快照对账，未见到则退回。`#draft` 在新建回执（`session_loaded`）后才清空。
-- **排队托盘**（`queue-tray.ts`）：`withdraw_queued{session_id,item_id}`，撤回内容与附件追加回草稿。
-- **继续 / 回溯**：`continue_chat{session_id}`；`rewind_session{session_id,ui_index}`（`ui_index` 为 user 条目下标，两段式确认，运行中禁用），回执 `content` 追加回草稿。停止、回溯等操作在断线时直接拒绝，不进待发队列。
+- **排队托盘**（`queue-tray.ts`）：`withdraw_queued{session_id,item_id}`，撤回内容与附件追加回草稿。附件读回完成前按发送，会等齐后再提交；读取失败则保留草稿。
+- **继续 / 回溯**：`continue_chat{session_id}`；`rewind_session{session_id,ui_index}`（`ui_index` 为 user 条目下标，两段式确认，运行中禁用），回执携带 `content`、`assets` 与回滚后的 `meta`；只有发起标签页收到非空的 `content` / `assets` 并追加回草稿，旁观标签页仅同步历史。连接未就绪时所有操作直接拒绝，不缓存重发。
 - **后台通知**：`kind:"subagent_notification"` 由 adapter 剥离外壳，渲染为 `notification-card.ts`，可跳转子会话。
 - **错误**：`error` / `workspace_error` 以 `toast.ts` 提示。
 
 ## 会话管理与设置
 
 - **运行指示灯**：`running_sessions` 中的会话（含后台子会话）在侧栏显示脉冲圆点。
-- **更多菜单**：`copy_session` / `rename_session{title}` / `delete_session`；运行中禁用改名与删除。`session_copied` 只带列表，`findCopiedSession` 按「原标题 (n)」认出副本并切入；删除当前会话回到 `#draft`。
+- **更多菜单**：`copy_session` / `rename_session{title}` / `delete_session`；运行中禁用复制、改名与删除。`session_copied` 只带列表，`findCopiedSession` 按「原标题 (n)」认出副本并切入；删除当前会话回到 `#draft`。
 - **应用目录**：左下角按钮发 `open_app_dir`，由后端在资源管理器打开数据根目录（`config.yaml`、`agents.yaml` 均在此）。E2E 须拦截该消息，避免弹出真实窗口。
 - **设置面板布局**：分割线上方是不影响请求体与 KV 缓存的 `title` / `agent`；下方依次为 `model` · `provider` · `effort`、`workspace_dir`、`tools`、`system_prompt`。多列按面板宽度（容器查询 `@lg`）切换。
 - **标题**：`#draft` 的标题单独存于 `newTitle`，非空时作为 `submit_chat.title`，建会话后清空；已有会话保存时 `update_config.title` 恒带上（空串恢复默认标题）。`session_renamed` / `config_updated` 经 `withSessions()` 同步 `meta.title`；仅标题变化不打断正在进行的编辑。
-- **下拉框**：`popover="auto"` 菜单位于 top layer；焦点留在触发按钮（`role="combobox"`），方向键 / Home / End / Enter / Space / Escape 可用，页面滚动或缩放时收起。
+- **下拉框**：`popover="auto"` 菜单位于 top layer；焦点留在触发按钮（`role="combobox"`），方向键 / Home / End / Enter / Space / Escape 可用，页面滚动、缩放或离开设置页时收起；菜单高度收敛到视口可用空间。表单字段仅在值变化时回写，不打断光标与输入法。
 - **工具清单**：来自 `init_state.tools`（缺省用 `DEFAULT_TOOLS`），`pwsh` / `bash` 互斥。
 - **预设**（`agent-preset.ts`）：点「导入预设」才生效，仅覆盖条目中声明的键（`Object.hasOwn`），从不改 `title`，遵守 `baseline_effort` 锁定。窗口 `focus` 时发 `reload_agents`，刷新下拉不改动表单。
 - **草稿配置**：`newConfig` 为 `null` 时跟随 `agents[0]`，修改后保存在内存，随首条 `submit_chat` 提交，建会话后清空。
