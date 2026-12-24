@@ -123,6 +123,7 @@ def isolated_msh_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     kernel.sync_callers.clear()
 
     # 预先填充默认测试模型模态，避免测试期间向外网请求 OpenRouter /models
+    llm.MODEL_CONTEXT_LENGTHS.clear()
     llm.MODEL_MODALITIES.clear()
     llm.MODEL_MODALITIES["test-model"] = {"text", "image"}
     llm.MODEL_MODALITIES["test-subagent"] = {"text", "image"}
@@ -141,6 +142,7 @@ def isolated_msh_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         kernel.background_jobs.clear()
         kernel.sync_callers.clear()
         llm.MODEL_MODALITIES.clear()
+        llm.MODEL_CONTEXT_LENGTHS.clear()
 
 
 @pytest.fixture

@@ -31,7 +31,7 @@
 
 磁盘不再持久化完整的 `request_body.json`，而是每次进入循环前由 `build_request(session)` 根据 `session.meta` 在内存中完成前置校验并动态拼装请求外壳、`tool_map` 与多模态标志 `supports_image`：
 
-- **模型存在性与多模态能力校验**：调用 `llm.get_model_modalities(model_id)` 查询 OpenRouter `/api/v1/models` 进程级模态缓存（缓存未命中时自动拉取刷新一次；若刷新后仍不存在该 `model_id` 则直接抛出 `ValueError` 拦截，非 `openrouter.ai` 渠道则默认视为支持 `{"text", "image"}`），据此得出 `supports_image = "image" in modalities`。
+- **模型存在性与多模态能力校验**：调用 `llm.get_model_modalities(model_id)` 查询 OpenRouter `/api/v1/models` 进程级模态缓存（缓存未命中时自动拉取刷新一次；若刷新后仍不存在该 `model_id` 则直接抛出 `ValueError` 拦截，非 `openrouter.ai` 渠道则默认视为支持 `{"text", "image"}`），据此得出 `supports_image = "image" in modalities`。同一次目录拉取还缓存各模型的上下文窗口（正整数 `top_provider.context_length` 优先，否则 `context_length`），供 Web 外壳下发；`peek_context_length()` 只读缓存，`load_context_length()` 可能联网（阻塞）且失败返回 `None`，均不影响对话。
 - **扁平工具组装与终端互斥闸门**：调用 `build_tools()` 组装当前勾选的内置工具（静默忽略未知旧工具名；若同时包含 `pwsh` 与 `bash` 多个终端工具则直接抛出 `ValueError` 拦截；并根据是否启用 `bash` 自动为 `read`/`write`/`edit` 注入 `ContainerFS` 或 `HostFS`，同时透传 `supports_image`）。
 - **KV 缓存与单一渠道锁定**：当请求目标为 OpenRouter 时，顶层自动注入 `session_id: session.id`；若配置了非空的 `provider`，固定生成 `"provider": {"order": [meta["provider"]], "allow_fallbacks": False}` 锁定单一上游渠道，防止跨供应商漂移导致 KV 缓存失效；此外，针对默认关闭隐式缓存的 Anthropic Claude 系列模型（`anthropic/` 或 `~anthropic/`），顶层额外自动注入 `"cache_control": {"type": "ephemeral"}`（默认 5 分钟 TTL 自动推进断点，不侵入通用 `api_messages`）。
 - **顶层思考强度基线固定**：当请求目标为 OpenRouter 且 `meta["baseline_effort"]` 非空时，顶层固定注入 `"reasoning": {"effort": meta["baseline_effort"]}`（为空即 `default` 时不携带 `reasoning` 字段）。后续轮次中途调整 `effort` 均在 `api_messages` 中通过 `configuration_update` 消息完成，绝不改动请求体顶层 `reasoning`，避免请求前缀变化导致历史 KV 缓存失效。
@@ -45,6 +45,7 @@
 
 1. **原始流水先行落盘**：调用 `fetch_llm()` 拿到响应后，第一时间执行 `session.save_http(request_body, response_body)` 写入 `http_logs/00001.json`，避免后续字段解析报错导致丢失上游现场。
 2. **三级响应验货**：依次拦截顶层 `error`（如 429 限流、401 鉴权失败）、`choices[0]` 中途断流错误（如上游 502），并提前对所有 `tool_calls` 执行 `json.loads` 校验参数合法性。任一环节异常均写入 `error.txt`；不可重试或自动重试耗尽时在 UI 轨末尾追加 `{"type": "interrupt", "reason": "error", "detail": ...}` 暂停循环。
+   通过验货的响应随即经 `usage.accumulate_usage()` 更新 `ui_assistant["usage"]`（见 [session.md](./session.md) §3.3）。
 3. **同步 / 异步工具双模分发与生命周期原地更新**：遍历 `pending_tool_calls` 时先在 `ui_assistant["blocks"]` 追加 `{"type": "tool", "call_id": call_id, "name": func_name, "args": func_args, "result": "", "status": "running"}` 并立即落盘广播；随后校验 `func_name` 是否存在于 `tool_map`——若模型幻觉调用了不存在或未启用的工具名，不会触发 `KeyError` 崩溃，而是生成明确错误提示、原地更新该 `tool` 块为 `status="failed"` 并写入 `api_messages`（`role: "tool"`）使协议轨合法闭合让模型自纠；存在则通过 `inspect.iscoroutinefunction(tool_func)` 自动分流：
    - **`async def` 异步协程工具**（如 `subagent`、`pwsh`、`bash`）：直接在事件循环中 `await tool_func(**func_args)`；
    - **普通 `def` 同步阻塞工具**（如文件读写、HTTP 请求）：通过 `await asyncio.to_thread(tool_func, **func_args)` 放入工作线程执行，不阻塞主事件循环。

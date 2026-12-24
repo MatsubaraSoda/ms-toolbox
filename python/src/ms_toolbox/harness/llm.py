@@ -14,29 +14,77 @@ STREAM = True if _raw_stream is None else bool(_raw_stream)
 # 大模型请求超时（连接, 两次读到数据之间的最长间隔），单位秒
 LLM_TIMEOUT = (15, 180)
 
-# OpenRouter 进程级模型输入模态缓存（model_id -> {"text", "image", ...}）
-MODEL_MODALITIES: dict[str, set[str]] = {}
+OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+
+# OpenRouter 进程级模型目录缓存（随同一次拉取一起刷新）
+MODEL_MODALITIES: dict[str, set[str]] = {}   # model_id -> {"text", "image", ...}
+MODEL_CONTEXT_LENGTHS: dict[str, int] = {}   # model_id -> 上下文窗口；目录未给出的模型不收录
 _models_lock = threading.Lock()
 
 
+def _positive_int(value) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
 def _refresh_openrouter_models():
-    """从 OpenRouter 公开目录接口拉取模型列表并刷新进程级模态缓存"""
+    """从 OpenRouter 公开目录接口拉取模型列表并刷新进程级模态与上下文窗口缓存"""
     try:
-        response = requests.get("https://openrouter.ai/api/v1/models", timeout=15)
+        response = requests.get(OPENROUTER_MODELS_URL, timeout=15)
         response.raise_for_status()
         data = response.json().get("data") or []
     except Exception as e:
         raise RuntimeError(f"拉取 OpenRouter 模型列表失败：{e}") from e
 
     mapping: dict[str, set[str]] = {}
+    lengths: dict[str, int] = {}
     for item in data:
         mid = item.get("id")
         if mid:
             mods = item.get("architecture", {}).get("input_modalities") or ["text"]
             mapping[str(mid)] = set(mods)
+            # 实际路由上游的窗口优先（可能小于模型标称上限）
+            length = _positive_int((item.get("top_provider") or {}).get("context_length"))
+            length = length or _positive_int(item.get("context_length"))
+            if length:
+                lengths[str(mid)] = length
 
+    MODEL_CONTEXT_LENGTHS.clear()
+    MODEL_CONTEXT_LENGTHS.update(lengths)
     MODEL_MODALITIES.clear()
     MODEL_MODALITIES.update(mapping)
+
+
+def _uses_model_catalog() -> bool:
+    """只有 OpenRouter 渠道的模型 ID 能在公开目录中查到；配置损坏时视为否"""
+    try:
+        return "openrouter.ai" in get_harness_config()["url"]
+    except Exception:
+        return False
+
+
+def peek_context_length(model_id: str) -> int | None:
+    """仅读缓存查询上下文窗口（可在事件循环中直接调用）"""
+    if not _uses_model_catalog():
+        return None
+    return MODEL_CONTEXT_LENGTHS.get((model_id or "").strip())
+
+
+def context_length_pending(model_id: str) -> bool:
+    """目录尚未为该模型拉取过，值得调用 load_context_length"""
+    model_id = (model_id or "").strip()
+    return bool(model_id) and _uses_model_catalog() and model_id not in MODEL_MODALITIES
+
+
+def load_context_length(model_id: str) -> int | None:
+    """必要时联网刷新目录后查询（阻塞，须放在工作线程）；离线或未知模型返回 None，不抛异常"""
+    try:
+        with _models_lock:
+            if context_length_pending(model_id):
+                _refresh_openrouter_models()
+        return peek_context_length(model_id)
+    except Exception as e:
+        print(f"查询模型上下文窗口失败：{e}")
+        return None
 
 
 def get_model_modalities(model_id: str) -> set[str]:
@@ -47,6 +95,11 @@ def get_model_modalities(model_id: str) -> set[str]:
 
     if "openrouter.ai" not in get_harness_config()["url"]:
         return {"text", "image"}
+
+    # 命中缓存不进锁：后台目录拉取（离线时可长达超时上限）不拖慢已知模型的请求
+    cached = MODEL_MODALITIES.get(model_id)
+    if cached is not None:
+        return cached
 
     with _models_lock:
         if model_id not in MODEL_MODALITIES:
@@ -103,6 +156,7 @@ class StreamAssembler:
     def __init__(self):
         self.id = ""
         self.model = ""
+        self.provider = ""           # OpenRouter 实际路由到的上游显示名
         self.content = ""
         self.reasoning = ""
         self.reasoning_details = {}  # 按 (type, index) 槽位暂存，避免流式 index 撞车
@@ -118,6 +172,7 @@ class StreamAssembler:
 
         self.id = chunk.get("id") or self.id
         self.model = chunk.get("model") or self.model
+        self.provider = chunk.get("provider") or self.provider
         if chunk.get("usage"):
             self.usage = chunk["usage"]
 
@@ -203,6 +258,8 @@ class StreamAssembler:
                 "finish_reason": self.finish_reason,
             }],
         }
+        if self.provider:
+            result["provider"] = self.provider
         if self.usage:
             result["usage"] = self.usage
         return result

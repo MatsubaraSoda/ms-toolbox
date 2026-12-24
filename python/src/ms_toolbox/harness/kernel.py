@@ -13,6 +13,7 @@ from ms_toolbox.harness.llm import (
 )
 from ms_toolbox.harness.session import Session, make_default_title
 from ms_toolbox.harness.tools.utils import ToolError, ToolResult
+from ms_toolbox.harness.usage import accumulate_usage
 
 # 全局活跃会话进程表（session_id -> asyncio.Task）
 running_tasks: dict[str, asyncio.Task] = {}
@@ -362,10 +363,10 @@ def build_request(session: Session) -> tuple[dict, dict, bool]:
 
 async def _request_step(
     session: Session, request_body: dict, on_delta=None
-) -> tuple[dict, list[dict], int | None]:
+) -> tuple[dict, list[dict], int | None, dict]:
     """发起一步模型请求并验货，瞬态故障按指数退避自动重试。
 
-    返回 (assistant message, 已解析的工具参数, 思考秒数)；确定性错误或重试耗尽时抛出最后一次异常。
+    返回 (assistant message, 已解析的工具参数, 思考秒数, response_body)；确定性错误或重试耗尽时抛出最后一次异常。
     此阶段不写协议轨、不执行工具，重发同一请求是幂等的。
     """
     on_delta_takes_seq = _accepts_positional_args(on_delta, 3) if on_delta else False
@@ -443,7 +444,7 @@ async def _request_step(
         seconds = stream_thought_seconds
         if seconds is None and thought_start is not None and thought_end is not None:
             seconds = max(1, round(thought_end - thought_start))
-        return msg, parsed_args_list, seconds
+        return msg, parsed_args_list, seconds, response_body
 
 
 async def run_agent_loop(
@@ -519,7 +520,7 @@ async def run_agent_loop(
             }
 
             try:
-                msg, parsed_args_list, thought_seconds = await _request_step(
+                msg, parsed_args_list, thought_seconds, response_body = await _request_step(
                     session, request_body, on_delta
                 )
             except Exception as e:
@@ -548,6 +549,13 @@ async def run_agent_loop(
                 assistant_message["reasoning_details"] = msg["reasoning_details"]
 
             session.api_messages.append(assistant_message)
+
+            # 随本步的块一起落盘广播；之后被中断或报错也保留已产生的消耗
+            usage = accumulate_usage(
+                ui_assistant.get("usage"), response_body, session.meta.get("provider", "")
+            )
+            if usage:
+                ui_assistant["usage"] = usage
 
             if msg.get("reasoning"):
                 thought_block = {

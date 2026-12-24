@@ -111,7 +111,9 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web_se
   读写 `sessions/{session_id}/queue.json`，承接运行中提交的用户消息与后台通知；安全边界吸纳与 Idle-Wake 规则见 [内核调度契约](./harness/kernel.md) §3.3。
 - **`webui.py`（单端口 HTTP + WebSocket 服务与 Web 外壳）**
   利用 `websockets` 的 `process_request` 钩子在单端口上同时托管 `webdist/` 前端构建产物、`sessions/{id}/assets/` 会话附件与 WebSocket 通信（详见 [Web UI 外壳与通信协议契约](./harness/webui.md)）；在更新会话配置移除 `bash`、变更工作区或删除会话时自动触发容器回收。
-- **`llm.py`（大模型 HTTP 通信、SSE 流式组装与模态缓存）**
+- **`usage.py`（回合用量汇总）**
+  纯函数 `accumulate_usage()`，把单步 LLM 响应累加进 assistant 消息的 `usage`（口径见 [会话存档与双轨消息契约](./harness/session.md) §3.3）。
+- **`llm.py`（大模型 HTTP 通信、SSE 流式组装与模型目录缓存）**
   向上游屏蔽流式与非流式接口差异，对外统一提供 `fetch_llm(request_body, on_delta)`（连接超时 15s、读取超时 180s；流式响应提前断开且无结束标志时抛 `ConnectionError`）；同时维护 OpenRouter `/api/v1/models` 进程级输入模态缓存 `get_model_modalities()`（未命中刷新后仍无此模型则直接报错拦截）与历史图片内存降级函数 `strip_unsupported_images()`。
 - **`session.py`（纯同步会话存档管理）**
   不依赖异步事件循环与网络通信，纯粹负责本地 `sessions/{session_id}/` 下三件套存档与双轨状态维护（见 [会话存档与双轨消息契约](./harness/session.md)）：包括会话增删改查、配置同步、附件落盘、`pwsh_outputs/` 与 `bash_outputs/` 路径管理、原始流水与错误留痕、安全中断块读写及 `rewind_to` 双轨回溯截断。

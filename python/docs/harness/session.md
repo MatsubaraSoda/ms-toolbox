@@ -70,9 +70,9 @@
 | `role` | 写入时机 | 字段结构 | 说明 |
 | --- | --- | --- | --- |
 | `user` | 每轮调用 `add_user_message()` 追加一条 | `role`, `content` (`str`), `rewind_to` (`int`), `assets` (`list[dict]`, 可选) | `rewind_to` 记录追加前 `api_messages` 的长度；若有图片附件，`assets` 元素为 `{"saved_name": str, "orig_name": str}` |
-| `assistant` | 紧跟每条 `user` 消息一并初始化占位 | `role`, `blocks` (`list[dict]`) | 单轮 Agent 多步循环产生的所有思考、工具调用、正文与中断状态均按序追加进同一个 `blocks` 数组 |
+| `assistant` | 紧跟每条 `user` 消息一并初始化占位 | `role`, `blocks` (`list[dict]`), `usage` (`dict`, 可选，见 §3.3) | 单轮 Agent 多步循环产生的所有思考、工具调用、正文与中断状态均按序追加进同一个 `blocks` 数组 |
 
-排队消息经 `add_queued_messages(items)` 写入：多条连续 `user` 消息后只接**一个** `assistant` 占位（末尾无任何 block 的旧占位会先移除）。这些条目额外带 `client_id`（队列项 `id`）；通知项另带 `kind: "subagent_notification"`、`child_session_id`、`child_title`（投递时的子会话标题快照，旧存档无此字段）、`status`，协议轨中仍是普通 `role: "user"` 文本。后台子会话完工通知即此类条目（`status` 为 `completed` / `max_steps` / `error` / `stopped`，`content` 为 `<subagent_notification …>` 报文，见 kernel.md §3.4）；父子归属只存内存，不写 `meta.json`。无法读取的图片附件在协议轨降级为文字说明。
+排队消息经 `add_queued_messages(items)` 写入：多条连续 `user` 消息后只接**一个** `assistant` 占位（末尾无任何 block 且无 `usage` 的旧占位会先移除）。这些条目额外带 `client_id`（队列项 `id`）；通知项另带 `kind: "subagent_notification"`、`child_session_id`、`child_title`（投递时的子会话标题快照，旧存档无此字段）、`status`，协议轨中仍是普通 `role: "user"` 文本。后台子会话完工通知即此类条目（`status` 为 `completed` / `max_steps` / `error` / `stopped`，`content` 为 `<subagent_notification …>` 报文，见 kernel.md §3.4）；父子归属只存内存，不写 `meta.json`。无法读取的图片附件在协议轨降级为文字说明。
 
 ### 3.2 `assistant.blocks` 四类内容块与中断接口契约
 
@@ -90,6 +90,21 @@
 - **`get_interrupt() -> dict | None`**：检查末尾消息是否为 `assistant` 且最后一个 block 为 `type == "interrupt"`，是则返回该字典，否则返回 `None`。
 - **`pop_interrupt() -> dict | None`**：仅在 `get_interrupt()` 非空时弹出末尾中断块并落盘（防止无按钮约束的 Subagent 或 CLI 误删正常正文块）。
 - **放弃恢复自动清理**：`add_user_message()` 在追加新提问开头会自动调用一次 `pop_interrupt()`，收起上一轮未恢复而遗留的旧中断块。
+
+### 3.3 `assistant.usage` 回合用量
+
+每完成一步 LLM 请求且响应带 `usage` 时，内核经 `usage.accumulate_usage()` 增量更新，随本步内容块一起落盘广播。之后被停止或报错，已完成步骤的消耗保留；继续执行时在原值上累加。失败或被重试的请求不计入。旧存档与尚无任何响应的回复没有此字段。回溯随消息一起删除。
+
+| 字段 | 多步口径 |
+| --- | --- |
+| `steps` | 计入的步数 |
+| `completion_tokens` / `total_tokens` / `reasoning_tokens` | 各步累加 |
+| `cost`（美元） | 各步累加；上游从未给出时省略 |
+| `prompt_tokens` / `cached_tokens` | 最新值 |
+| `context_tokens` | 仅末步 `prompt_tokens + completion_tokens`，即当前上下文占用 |
+| `model` / `provider` | 最新有效值；响应无 `provider` 时回退 `meta.provider`，仍无则省略 |
+
+子会话的用量记在子会话自己的消息里，不并入父会话。
 
 ---
 

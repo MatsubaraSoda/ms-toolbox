@@ -227,8 +227,9 @@ class Session:
         """按序写入一批队列项，末尾仅追加一个 assistant 占位并返回它"""
         self.pop_interrupt()
         # 尚无任何输出的旧占位直接收掉，让连续的 user 消息共享下面这一个占位
+        # （带 usage 的空回复已产生花费，保留）
         last = self.ui_messages[-1] if self.ui_messages else None
-        if last and last["role"] == "assistant" and not last["blocks"]:
+        if last and last["role"] == "assistant" and not last["blocks"] and "usage" not in last:
             self.ui_messages.pop()
 
         for index, item in enumerate(items):

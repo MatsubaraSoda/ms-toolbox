@@ -10,7 +10,7 @@ from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Response
 
-from ms_toolbox.harness import kernel, queue
+from ms_toolbox.harness import kernel, llm, queue
 from ms_toolbox.harness.config import (
     get_agents,
     get_sessions_dir,
@@ -61,6 +61,9 @@ _ALLOWED_WS_ORIGINS = {"localhost", "127.0.0.1", "::1"}
 
 # 记录当前所有在线的 Web UI 客户端连接
 webui_clients: set = set()
+
+# 后台拉取模型目录的任务（持有强引用防止被回收）
+_catalog_tasks: set[asyncio.Task] = set()
 
 
 def _is_allowed_origin(origin: str) -> bool:
@@ -169,6 +172,26 @@ async def receive_from_frontend(websocket):
     """持续接收前端发来的 JSON 字符串，并解析为 Python 字典逐条产出"""
     async for raw_msg in websocket:
         yield json.loads(raw_msg)
+
+
+async def _broadcast_context_length(session_id: str, model: str):
+    length = await asyncio.to_thread(llm.load_context_length, model)
+    if length is not None:
+        await broadcast_to_frontend({
+            "type": "context_length",
+            "session_id": session_id,
+            "model": model,
+            "context_length": length,
+        })
+
+
+def _warm_context_length(session: Session):
+    """快照里的 context_length 只读缓存；缓存未热时后台拉取，拿到后另行广播，绝不阻塞会话加载"""
+    model = session.meta.get("model", "")
+    if llm.context_length_pending(model):
+        task = asyncio.create_task(_broadcast_context_length(session.id, model))
+        _catalog_tasks.add(task)
+        task.add_done_callback(_catalog_tasks.discard)
 
 
 async def _on_running_change():
@@ -283,7 +306,9 @@ async def ws_handler(websocket):
                     "draft_seq": draft_seq,
                     "retry": kernel.get_retry(session_id),
                     "queue": queue.list_items(session_id),
+                    "context_length": llm.peek_context_length(session.meta.get("model", "")),
                 })
+                _warm_context_length(session)
 
             elif msg_type == "copy_session":
                 session_id = data.get("session_id")
@@ -392,7 +417,9 @@ async def ws_handler(websocket):
                     "session_id": session_id,
                     "meta": session.meta,
                     "sessions": list_sessions(),
+                    "context_length": llm.peek_context_length(session.meta.get("model", "")),
                 })
+                _warm_context_length(session)
 
             elif msg_type == "submit_chat":
                 session_id = data.get("session_id")
@@ -427,7 +454,9 @@ async def ws_handler(websocket):
                         "draft_seq": 0,
                         "retry": None,
                         "queue": [],
+                        "context_length": llm.peek_context_length(session.meta.get("model", "")),
                     })
+                    _warm_context_length(session)
                     session_id = session.id
                 else:
                     if not _session_exists(session_id):
