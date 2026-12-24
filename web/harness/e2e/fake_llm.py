@@ -1,0 +1,196 @@
+"""E2E 用的离线假 LLM：OpenAI 兼容 SSE，按最新 user 消息中的关键词回放剧本（仅标准库）。
+
+启动后向 stdout 打印监听端口。关键词：
+  [showcase]   思考 → read 工具 → 代码块与公式总结
+  [math] [markdown] [overflow]   回放 fixtures/<name>.md
+  [tool]       调用 pwsh（耗时 2 秒，用于观察 running → completed）
+  [slow:NAME]  吐出半截正文后阻塞，直到 POST /control/release?name=NAME
+  [bg]         后台派生 subagent；子会话 [child] 阻塞在闸门 child
+  [fail]       首次请求返回上游错误，重试成功
+"""
+
+import json
+import re
+import threading
+import time
+from collections import defaultdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+GATES: defaultdict[str, threading.Event] = defaultdict(threading.Event)
+REQUESTS: list[dict] = []
+FAILED_ONCE: set[str] = set()
+
+SHOWCASE_ANSWER = r"""## 读取结果
+
+工作区的 `notes.txt` 记录了本次验收目标。归一化的高斯积分如下：
+
+$$
+\int_{-\infty}^{+\infty} e^{-x^2}\,dx = \sqrt{\pi}
+$$
+
+行内公式 $e^{i\pi} + 1 = 0$ 与化学式 $\ce{2H2 + O2 -> 2H2O}$ 也应正确排版。
+
+```python
+def normalize(values: list[float]) -> list[float]:
+    total = sum(values)  # 避免除零
+    return [v / total for v in values] if total else values
+```
+
+| 模块 | 状态 | 耗时 |
+| :--- | :---: | ---: |
+| 内核 | 通过 | 12 ms |
+| 前端 | 通过 | 8 ms |
+"""
+
+
+def text_of(message: dict) -> str:
+    content = message.get("content")
+    if isinstance(content, list):
+        return "".join(p.get("text", "") for p in content if p.get("type") == "text")
+    return content or ""
+
+
+def latest_user_batch(messages: list[dict]) -> list[str]:
+    """最后一条不带 tool_calls 的 assistant 之后的全部 user 文本（即本轮吸纳的消息）"""
+    batch: list[str] = []
+    for message in reversed(messages):
+        if message["role"] == "assistant" and not message.get("tool_calls"):
+            break
+        if message["role"] == "user":
+            batch.insert(0, text_of(message))
+    return batch
+
+
+def pieces(text: str, size: int = 24):
+    for start in range(0, len(text), size):
+        yield text[start : start + size]
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def _json(self, data, status: int = 200):
+        body = json.dumps(data, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/control/requests":
+            return self._json(REQUESTS)
+        if self.path == "/api/v1/models":
+            return self._json({"data": [
+                {"id": mid, "architecture": {"input_modalities": ["text", "image"]}}
+                for mid in ("test/mock-model", "test/sub-model")
+            ]})
+        self._json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        url = urlsplit(self.path)
+        if url.path == "/control/release":
+            GATES[parse_qs(url.query)["name"][0]].set()
+            return self._json({"ok": True})
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        REQUESTS.append(body)
+        try:
+            self._complete(body["messages"])
+        except (BrokenPipeError, ConnectionError):
+            pass  # 用户点击停止后客户端断开
+
+    # ---- SSE ----
+
+    def _send(self, delta: dict, finish: str | None = None):
+        chunk = {"id": "fake", "model": "test/mock-model",
+                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+        self.wfile.flush()
+
+    def _stream(self, field: str, text: str):
+        for piece in pieces(text):
+            self._send({field: piece})
+            time.sleep(0.004)
+
+    def _wait(self, gate: str):
+        deadline = time.monotonic() + 60
+        while not GATES[gate].wait(0.1) and time.monotonic() < deadline:
+            self.wfile.write(b": keep-alive\n\n")
+            self.wfile.flush()
+
+    def _tool_call(self, call_id: str, name: str, args: dict):
+        self._send({"tool_calls": [{
+            "index": 0, "id": call_id, "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+        }]})
+
+    def _complete(self, messages: list[dict]):
+        batch = latest_user_batch(messages)
+        prompt = "\n".join(batch)
+        after_tool = messages[-1]["role"] == "tool"
+
+        if "[fail]" in prompt and prompt not in FAILED_ONCE:
+            FAILED_ONCE.add(prompt)
+            return self._json({"error": {"code": 502, "message": "模拟的上游故障"}}, 502)
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.end_headers()
+        finish = "stop"
+        slow = re.search(r"\[slow:(\w+)\]", prompt)
+        fixture = re.search(r"\[(math|markdown|overflow)\]", prompt)
+
+        if prompt.startswith("<subagent_notification"):
+            self._stream("content", "已收到后台子会话的结论：**缓存命中率提升到 93%**，我已并入汇总。")
+        elif "[child]" in prompt:
+            self._stream("content", "子会话进行中…")
+            self._wait("child")
+            self._stream("content", "\n\n调研结论：缓存命中率提升到 93%。")
+        elif "[bg]" in prompt:
+            if after_tool:
+                self._stream("content", "后台任务已派出，完成后我会收到通知。")
+            else:
+                self._tool_call("call_bg", "subagent", {
+                    "prompt": "[child] 调研缓存命中率", "title": "后台调研员",
+                    "model": "test/sub-model", "run_in_background": True,
+                })
+                finish = "tool_calls"
+        elif "[showcase]" in prompt:
+            if after_tool:
+                self._stream("content", SHOWCASE_ANSWER)
+            else:
+                self._stream("reasoning", "用户想要一次综合展示。我先读取工作区里的 `notes.txt`，再给出**代码与公式**总结。")
+                time.sleep(0.6)
+                self._tool_call("call_read", "read", {"path": "notes.txt"})
+                finish = "tool_calls"
+        elif "[tool]" in prompt:
+            if after_tool:
+                self._stream("content", "命令执行完毕。")
+            else:
+                self._tool_call("call_pwsh", "pwsh", {"command": "Start-Sleep -Seconds 2; Write-Output e2e-tool-done"})
+                finish = "tool_calls"
+        elif slow:
+            self._stream("reasoning", "慢速任务开始分析。")
+            self._stream("content", f"半截回复开头（{slow[1]}），")
+            self._wait(slow[1])
+            self._stream("content", "收尾完成。")
+        elif fixture:
+            self._stream("reasoning", "回放固定样例。")
+            self._stream("content", (FIXTURES / f"{fixture[1]}.md").read_text(encoding="utf-8"))
+        else:
+            self._stream("content", "已处理：" + "；".join(batch))
+
+        self._send({}, finish)
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+if __name__ == "__main__":
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    print(server.server_address[1], flush=True)
+    server.serve_forever()
