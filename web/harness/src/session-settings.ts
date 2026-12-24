@@ -1,39 +1,9 @@
 import { el } from "./dom";
 import { iconButton } from "./ui";
 import { ArrowDownToLine, Check, Pencil, X } from "lucide";
-
-export interface Tool {
-  id: string;
-}
-
-export type Effort = "" | "max" | "xhigh" | "high" | "medium" | "low" | "minimal" | "none";
-
-export interface SessionConfig {
-  effort: Effort;
-  workspace_dir: string;
-  model: string;
-  provider: string;
-  tools: string[];
-  system_prompt: string;
-}
-
-export interface SessionMeta extends SessionConfig {
-  baseline_effort: Effort;
-}
-
-export interface AgentPreset {
-  name: string;
-  effort?: Effort;
-  workspace_dir?: string;
-  model?: string;
-  provider?: string;
-  tools?: string[];
-  system_prompt?: string;
-}
+import type { AgentPreset, Effort, SessionConfig, SessionMeta } from "./protocol";
 
 export interface SessionSettingsOptions {
-  tools: Tool[];
-  agents: AgentPreset[];
   onSaveConfig: (config: SessionConfig) => void;
 }
 
@@ -53,7 +23,8 @@ const CONTROL_CLASS =
 
 const LABEL_TEXT_CLASS = "tracking-tight text-muted-foreground text-sm";
 
-export function createSessionSettings({ tools, agents, onSaveConfig }: SessionSettingsOptions) {
+export function createSessionSettings({ onSaveConfig }: SessionSettingsOptions) {
+  let agents: AgentPreset[] = [];
   let hasSession = false;
   let isEditing = false;
   let savedMeta: SessionMeta | null = null;
@@ -83,12 +54,6 @@ export function createSessionSettings({ tools, agents, onSaveConfig }: SessionSe
   );
 
   const agentSelect = el("select", `${CONTROL_CLASS} flex-1`);
-  for (const agent of agents) {
-    const option = el("option", "", agent.name);
-    option.value = agent.name;
-    agentSelect.append(option);
-  }
-
   const applyAgentButton = iconButton(ArrowDownToLine, "导入预设");
   applyAgentButton.className =
     "flex size-9 shrink-0 items-center justify-center rounded-lg border border-foreground/15 bg-background text-muted-foreground cursor-pointer transition-colors hover:border-foreground/25 hover:bg-foreground/5 hover:text-foreground disabled:cursor-not-allowed disabled:border-foreground/5 disabled:bg-foreground/5 disabled:opacity-50 disabled:hover:border-foreground/5 disabled:hover:bg-foreground/5 disabled:hover:text-muted-foreground";
@@ -156,23 +121,29 @@ export function createSessionSettings({ tools, agents, onSaveConfig }: SessionSe
     el("legend", `mb-1.5 ${LABEL_TEXT_CLASS}`, "tools")
   );
   const toolsGrid = el("div", "grid grid-cols-2 sm:grid-cols-4 gap-1.5");
-  const toolCheckboxes: HTMLInputElement[] = [];
+  let toolCheckboxes: HTMLInputElement[] = [];
 
-  for (const tool of tools) {
+  function createToolOption(tool: string) {
     const toolInput = el("input", "size-4 accent-foreground");
     toolInput.type = "checkbox";
     toolInput.name = "tools";
-    toolInput.value = tool.id;
+    toolInput.value = tool;
     toolCheckboxes.push(toolInput);
 
-    const toolOption = el(
+    return el(
       "label",
       "flex min-h-9 items-center gap-2 rounded-lg border border-foreground/10 bg-background px-2.5 text-sm text-foreground cursor-pointer transition-colors hover:border-foreground/20 hover:bg-foreground/5 has-checked:border-foreground/20 has-checked:bg-foreground/10 has-disabled:cursor-not-allowed has-disabled:border-foreground/5 has-disabled:bg-foreground/5 has-disabled:text-foreground/60 has-disabled:hover:border-foreground/5 has-disabled:hover:bg-foreground/5 has-disabled:has-checked:border-foreground/15 has-disabled:has-checked:bg-foreground/10 has-disabled:has-checked:text-foreground/85",
       toolInput,
-      tool.id
+      tool
     );
+  }
 
-    toolsGrid.append(toolOption);
+  /** 后端下发的工具与预设列表；调用后须重新 setupNew / setupSaved */
+  function setOptions(tools: string[], presets: AgentPreset[]) {
+    agents = presets;
+    agentSelect.replaceChildren(...agents.map((agent) => new Option(agent.name)));
+    toolCheckboxes = [];
+    toolsGrid.replaceChildren(...tools.map(createToolOption));
   }
   toolsFieldset.append(toolsGrid);
 
@@ -210,7 +181,7 @@ export function createSessionSettings({ tools, agents, onSaveConfig }: SessionSe
   }
 
   function fillConfig(config: SessionConfig) {
-    effortSelect.value = config.effort;
+    effortSelect.value = config.effort ?? "";
     workspaceDirInput.value = config.workspace_dir;
     modelInput.value = config.model;
     providerInput.value = config.provider;
@@ -338,6 +309,7 @@ export function createSessionSettings({ tools, agents, onSaveConfig }: SessionSe
 
   return {
     root,
+    setOptions,
     setupNew,
     setupSaved,
     cancelEditing,

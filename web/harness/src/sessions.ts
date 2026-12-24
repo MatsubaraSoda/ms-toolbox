@@ -1,17 +1,13 @@
 import { el } from "./dom";
 import { icon, iconButton } from "./ui";
 import { Plus, Settings2, MessageSquare } from "lucide";
+import type { SessionSummary } from "./protocol";
 
-export interface Session {
-  id: string;
-  title: string;
-}
 
 export type SessionView = "messages" | "settings";
 
 export interface SessionsCallbacks {
   onNewSession: () => void;
-  onSelectScene: (id: string) => void;
   onSelectSession: (id: string) => void;
   onShowMessages: () => void;
   onShowSettings: () => void;
@@ -41,20 +37,13 @@ export function createSessions(callbacks: SessionsCallbacks) {
   const sessionSettingsButton = iconButton(Settings2, "当前对话设置");
   sessionSettingsButton.addEventListener("click", () => callbacks.onShowSettings());
 
-  function group(
-    title: string,
-    items: Session[],
-    active: Session | undefined,
-    select: (id: string) => void
-  ) {
-    const listItems: HTMLLIElement[] = [];
-
-    for (const item of items) {
+  function render(sessions: SessionSummary[], activeId: string | null) {
+    const listItems = sessions.map((item) => {
       const li = el(
         "li",
         "flex h-8 shrink-0 items-center rounded-lg text-muted-foreground hover:text-foreground hover:bg-foreground/5 data-active:text-foreground data-active:bg-foreground/10 transition-colors"
       );
-      li.toggleAttribute("data-active", item === active);
+      li.toggleAttribute("data-active", item.id === activeId);
 
       const button = el(
         "button",
@@ -62,35 +51,24 @@ export function createSessions(callbacks: SessionsCallbacks) {
         el("span", "truncate", item.title)
       );
       button.type = "button";
-      button.addEventListener("click", () => select(item.id));
+      button.addEventListener("click", () => callbacks.onSelectSession(item.id));
 
       li.append(button);
-      listItems.push(li);
-    }
+      return li;
+    });
 
-    return el(
-      "section",
-      "mb-6",
-      el("h2", "px-2.5 mb-2 text-xs font-medium text-muted-foreground", title),
-      el("ul", "flex flex-col gap-1", ...listItems)
-    );
-  }
-
-  function render(
-    sessions: Session[],
-    workbench: Session[],
-    playgrounds: Session[],
-    active?: Session
-  ) {
     sessionList.replaceChildren(
-      group("样式锻造台", workbench, active, callbacks.onSelectScene),
-      group("场景与排版", playgrounds, active, callbacks.onSelectScene),
-      group("对话", sessions, active, callbacks.onSelectSession)
+      el(
+        "section",
+        "mb-6",
+        el("h2", "px-2.5 mb-2 text-xs font-medium text-muted-foreground", "对话"),
+        el("ul", "flex flex-col gap-1", ...listItems)
+      )
     );
+    const active = sessions.find((item) => item.id === activeId);
     sessionTitle.textContent = active?.title ?? "新建对话";
-    const showTabs = !!active && sessions.includes(active);
-    sessionMessagesButton.hidden = !showTabs;
-    sessionSettingsButton.hidden = !showTabs;
+    sessionMessagesButton.hidden = activeId === null;
+    sessionSettingsButton.hidden = activeId === null;
   }
 
   function setActiveView(view: SessionView) {

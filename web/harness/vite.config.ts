@@ -116,4 +116,10 @@ function mathjaxOfflinePlugin(): Plugin {
 
 export default defineConfig({
   plugins: [tailwindcss(), mathjaxOfflinePlugin()],
+  server: {
+    proxy: {
+      "/ws": { target: "ws://127.0.0.1:8000", ws: true },
+      "/sessions": "http://127.0.0.1:8000",
+    },
+  },
 });

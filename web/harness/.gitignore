@@ -3,3 +3,5 @@ dist/
 .vite/
 tmp/
 docs/learning/
+test-results/
+playwright-report/

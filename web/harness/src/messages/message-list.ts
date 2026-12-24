@@ -3,7 +3,6 @@ import { clearMath } from "../markdown";
 import { copyButton } from "../ui";
 import { renderInterruptBlock } from "./interrupt-block";
 import {
-  createMarkdownView,
   renderTextBlock,
   updateStreamingTextBlock,
 } from "./text-block";
@@ -12,7 +11,7 @@ import {
   updateStreamingThoughtBlock,
 } from "./thought-block";
 import { renderToolBlock } from "./tool-block";
-import type { AssistantMessage, Block, Message, MessageGroup } from "./types";
+import type { AssistantMessage, Block, Message } from "./types";
 import { renderUserBubble } from "./user-bubble";
 
 function renderBlock(block: Block, onResume: () => void): HTMLElement {
@@ -39,22 +38,6 @@ function createReplyCopyButton(message: AssistantMessage): HTMLButtonElement | n
   const button = copyButton(text);
   button.setAttribute("data-copy-reply", "");
   return button;
-}
-
-function renderMessageStatic(message: Message, onResume: () => void): HTMLDivElement {
-  if (message.role === "user") {
-    return renderUserBubble(message);
-  }
-
-  const row = el("div", "flex flex-col gap-4 pb-4");
-  for (const block of message.blocks) {
-    row.append(renderBlock(block, onResume));
-  }
-  const replyCopy = createReplyCopyButton(message);
-  if (replyCopy) {
-    row.append(replyCopy);
-  }
-  return row;
 }
 
 export function createSessionMessages(onResume: () => void) {
@@ -116,8 +99,8 @@ export function createSessionMessages(onResume: () => void) {
           existing &&
           prior?.type === "thought" &&
           block.type === "thought" &&
-          prior.seconds === undefined &&
-          block.seconds === undefined
+          prior.streaming &&
+          block.streaming
         ) {
           if (block.content !== prior.content) {
             updateStreamingThoughtBlock(existing, block.content);
@@ -172,29 +155,5 @@ export function createSessionMessages(onResume: () => void) {
     previous = messages;
   }
 
-  /** 按分组静态展示组件样本（用于样式锻造台的「全部组件总览」及单组件子页） */
-  function renderGroups(groups: MessageGroup[]): void {
-    reset();
-
-    for (const group of groups) {
-      const heading = el(
-        "h3",
-        "text-xs font-medium text-muted-foreground border-b border-foreground/10 pb-2",
-        group.title
-      );
-      const list = el("div", "flex flex-col gap-5");
-      for (const message of group.messages) {
-        list.append(renderMessageStatic(message, onResume));
-      }
-      root.append(el("div", "flex flex-col gap-4 mb-4", heading, list));
-    }
-  }
-
-  /** 直接渲染整篇静态 Markdown 样例 */
-  function setMarkdown(text: string): void {
-    reset();
-    root.append(createMarkdownView(text));
-  }
-
-  return { root, render, renderGroups, reset, setMarkdown };
+  return { root, render, reset };
 }

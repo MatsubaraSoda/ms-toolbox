@@ -17,17 +17,15 @@ export interface ToolBlock {
   args: Record<string, unknown>;
   status: ToolStatus;
   result?: string;
-  /** 仅用于静态样本册：强制指定初始展开/收起状态 */
-  defaultOpen?: boolean;
 }
 
 export interface ThoughtBlock {
   type: "thought";
   content: string;
-  /** 未定义表示正在思考中；有数值表示已思考完成 */
+  /** 仅实时生成中为 true */
+  streaming?: boolean;
+  /** 思考耗时；非流式与旧存档没有 */
   seconds?: number;
-  /** 仅用于静态样本册：强制指定初始展开/收起状态 */
-  defaultOpen?: boolean;
 }
 
 export interface TextBlock {
@@ -62,8 +60,3 @@ export interface AssistantMessage {
 }
 
 export type Message = UserMessage | AssistantMessage;
-
-export interface MessageGroup {
-  title: string;
-  messages: Message[];
-}

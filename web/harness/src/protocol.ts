@@ -1,0 +1,146 @@
+/** 后端 WebSocket 协议与存档结构（事实来源：harness/webui.py、kernel.py、session.py） */
+
+export type Effort = "" | "max" | "xhigh" | "high" | "medium" | "low" | "minimal" | "none";
+
+export interface SessionConfig {
+  effort: Effort;
+  workspace_dir: string;
+  model: string;
+  provider: string;
+  tools: string[];
+  system_prompt: string;
+}
+
+export interface SessionMeta extends SessionConfig {
+  id: string;
+  title: string;
+  baseline_effort?: Effort;
+}
+
+export type AgentPreset = Partial<SessionConfig> & { name: string };
+
+export interface SessionSummary {
+  id: string;
+  title: string;
+}
+
+// ---- ui_messages.json ----
+
+export interface StoredAsset {
+  saved_name: string;
+  orig_name: string;
+}
+
+export type StoredBlock =
+  | { type: "thought"; content: string; seconds?: number }
+  | { type: "text"; content: string }
+  | {
+      type: "tool";
+      call_id?: string;
+      name: string;
+      args: Record<string, unknown>;
+      result?: string;
+      status?: "running" | "completed" | "failed" | "cancelled";
+    }
+  | { type: "interrupt"; reason: "stopped" | "max_steps" | "error"; detail?: string };
+
+export type StoredMessage =
+  | {
+      role: "user";
+      content: string;
+      assets?: StoredAsset[];
+      rewind_to?: number;
+      client_id?: string;
+      kind?: "subagent_notification";
+      child_session_id?: string;
+      status?: string;
+    }
+  | { role: "assistant"; blocks: StoredBlock[] };
+
+export interface Draft {
+  thought: string;
+  text: string;
+}
+
+export interface QueueItem {
+  id: string;
+  kind: "user" | "notification";
+  content: string;
+  assets?: StoredAsset[];
+  child_session_id?: string;
+  status?: string;
+  created_at?: number | string;
+}
+
+export interface UploadFile {
+  name: string;
+  data: string;
+}
+
+// ---- C → S ----
+
+export type ClientMessage =
+  | { type: "init_session" | "pick_dir" | "open_settings" | "open_agents" | "reload_agents" }
+  | {
+      type: "load_session" | "copy_session" | "delete_session" | "stop_chat" | "continue_chat";
+      session_id: string;
+    }
+  | { type: "rename_session"; session_id: string; title: string }
+  | { type: "update_config"; session_id: string; config: SessionConfig }
+  | {
+      type: "submit_chat";
+      /** null 表示新建会话，此时必须带 config */
+      session_id: string | null;
+      content: string;
+      client_id: string;
+      config?: SessionConfig;
+      files?: UploadFile[];
+    }
+  | { type: "withdraw_queued"; session_id: string; item_id: string }
+  | { type: "rewind_session"; session_id: string; ui_index: number };
+
+// ---- S → C ----
+
+export type ServerMessage =
+  | {
+      type: "init_state";
+      agents: AgentPreset[];
+      tools: string[];
+      sessions: SessionSummary[];
+      running_sessions: string[];
+    }
+  | {
+      type: "session_loaded";
+      session_id: string;
+      meta: SessionMeta;
+      messages: StoredMessage[];
+      sessions: SessionSummary[];
+      draft: Draft | null;
+      draft_seq: number;
+      queue: QueueItem[];
+    }
+  | { type: "messages"; session_id: string; data: StoredMessage[]; sessions: SessionSummary[] }
+  | {
+      type: "stream_delta";
+      session_id: string;
+      block_type: keyof Draft;
+      delta: string;
+      seq: number;
+    }
+  | { type: "running_state"; running_sessions: string[] }
+  | { type: "queue_state"; session_id: string; queue: QueueItem[] }
+  | { type: "queue_withdrawn"; session_id: string; item_id: string; ok: boolean; item?: QueueItem }
+  | { type: "session_copied" | "session_renamed"; sessions: SessionSummary[] }
+  | { type: "session_deleted"; session_id: string; sessions: SessionSummary[] }
+  | { type: "config_updated"; session_id: string; meta: SessionMeta }
+  | {
+      type: "session_rewound";
+      session_id: string;
+      messages: StoredMessage[];
+      content: string;
+      sessions: SessionSummary[];
+    }
+  | { type: "dir_picked"; path: string }
+  | { type: "agents_updated"; agents: AgentPreset[] }
+  | { type: "workspace_error"; message: string }
+  | { type: "error"; request_type: string; message: string };

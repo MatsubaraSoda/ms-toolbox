@@ -6,7 +6,7 @@ import { createMarkdownView } from "./text-block";
 import type { ThoughtBlock } from "./types";
 
 export function renderThoughtBlock(block: ThoughtBlock): HTMLDetailsElement {
-  const isRunning = block.seconds === undefined;
+  const isRunning = block.streaming === true;
 
   // 折叠标题栏：灯泡图标 + 状态文案 + 折叠箭头
   const summary = el(
@@ -16,7 +16,11 @@ export function renderThoughtBlock(block: ThoughtBlock): HTMLDetailsElement {
   const label = el(
     "span",
     isRunning ? "thinking" : "",
-    isRunning ? "正在思考…" : `已思考 ${block.seconds} 秒`
+    isRunning
+      ? "正在思考…"
+      : block.seconds === undefined
+        ? "已思考"
+        : `已思考 ${block.seconds} 秒`
   );
   const chevron = icon(ChevronRight, "size-3.5 shrink-0 transition-transform");
   chevron.setAttribute("data-chevron", "");
@@ -34,8 +38,6 @@ export function renderThoughtBlock(block: ThoughtBlock): HTMLDetailsElement {
 
   // 外层折叠容器
   const details = el("details", "message-detail", summary, body);
-  details.open = block.defaultOpen ?? false;
-
   // 用户手动展开/收起后打标记，流式结束时不再强制覆盖展开状态
   summary.addEventListener("click", () => {
     details.dataset.manual = "";

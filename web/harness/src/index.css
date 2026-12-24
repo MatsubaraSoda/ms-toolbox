@@ -47,28 +47,6 @@
 }
 
 
-/* 以整个主栏为基准，标题和折叠按钮都不参与播放器居中计算。 */
-main > header {
-  position: relative;
-  container-type: inline-size;
-}
-.playback {
-  position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
-}
-main > header:has(.playback:not([hidden])) > span {
-  flex: 0 1 max(0px, calc(50% - 156px));
-}
-@container (width < 460px) {
-  main > header:has(.playback:not([hidden])) > span { display: none; }
-}
-@container (width < 340px) {
-  .playback { left: auto; right: 8px; transform: none; }
-}
-@container (width < 232px) {
-  .playback > span { display: none; }
-}
 /* 折叠块（思考过程 / 工具调用）：隐藏浏览器原生三角，展开时旋转自定义箭头 */
 .message-detail > summary {
   list-style: none;
@@ -118,11 +96,4 @@ main > header:has(.playback:not([hidden])) > span {
   to {
     opacity: 0.25;
   }
-}
-
-/* Playground 暂停时冻结扫光、旋转与光标动画 */
-[data-frozen] :is(.thinking, .animate-spin),
-[data-frozen] .streaming *::after,
-[data-frozen] .streaming::after {
-  animation-play-state: paused;
 }

@@ -135,9 +135,9 @@ export function renderToolBlock(block: ToolBlock): HTMLDetailsElement {
     chevron
   );
 
-  // 外层折叠容器（运行中或失败默认展开；样本册可通过 defaultOpen 显式控制）
+  // 外层折叠容器（运行中或失败默认展开）
   const details = el("details", "message-detail", summary, renderToolCard(block, meta));
-  details.open = block.defaultOpen ?? (block.status === "running" || block.status === "failed");
+  details.open = block.status === "running" || block.status === "failed";
 
   // 用户手动展开/收起后打标记，状态变化时不再强行改写展开态
   summary.addEventListener("click", () => {
