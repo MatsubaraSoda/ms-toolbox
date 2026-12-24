@@ -10,13 +10,10 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
-    "docstring-parser>=0.18.0",
     "platformdirs>=4.14.0",
     "pypdf>=6.21.1",
     "ruamel.yaml>=0.18.0",
     "requests>=2.34.2",
-    "websockets>=17.4",
-    "pillow>=13.0.0",
     "gooey>=1.0.8.2",
     "pyside6>=6.12.1",
     "sounddevice>=0.5.6",
@@ -31,7 +28,6 @@ dev = [
 [project.scripts]
 batch-ask = "ms_toolbox.batch.gui_ask:main"
 batch-list = "ms_toolbox.batch.gui_list:main"
-msh = "ms_toolbox.harness.main:run"
 msvt = "ms_toolbox.voicetype.main:run"
 pdf-extract = "ms_toolbox.pdf.main:main"
 

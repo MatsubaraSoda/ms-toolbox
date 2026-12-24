@@ -1,0 +1,176 @@
+# Harness 内核调度与执行循环契约
+
+本文档记录 Harness 内核层（`harness/backend/src/ms_harness/kernel.py`）在“LLM OS”同构分层中的职责边界、单会话指令周期、全局活跃进程表与取消信号穿透机制，以及面向各外壳层（Web UI / Subagent / 未来 CLI）的事件广播与中断恢复契约。
+
+---
+
+## 1. LLM OS 同构分层与职责边界
+
+系统借鉴操作系统（Kernel & Shells）的设计隐喻，将职责划分为单向依赖的四层，所有会话（Session）在内核中均被视作 **100% 平等的独立进程**：
+
+```text
+                                      ┌─ Web UI (webui.py)    ：WebSocket 路由 ──➔ 浏览器 DOM / Markdown 实时渲染
+                                      │
+[存储层 Storage] ➔ [内核层 Kernel] ───┼─ Subagent (subagent.py)：参数分支路由   ──➔ 提纯最终结论文本汇报给主 Agent
+  (session.py)       (kernel.py)      │
+                                      └─ CLI (未来 cli.py)    ：终端输入循环   ──➔ 命令行流式打印
+                                         ▲                                         ▲
+                                         └─────────── [外壳层 Shells] ─────────────┴────── [渲染层 Rendering]
+```
+
+1. **存储层（Storage，`session.py`）**：纯粹负责本地持久化与双轨消息维护（`meta.json` / `ui_messages.json` / `api_messages.json`）、附件落盘与 `http_logs/` 留痕，不感知运行态与网络通信。
+2. **内核层（Kernel，`kernel.py`）**：系统唯一运行中枢。对内驱动单会话 ReAct 循环，集中维护全局活跃会话表 `running_tasks`；对外提供统一的启停原语与事件监听钩子，不感知 WebSocket 报文结构或具体终端 UI。
+3. **外壳层（Shells，`webui.py` / `tools/subagent.py` / 未来 `cli.py`）**：平等的外部交互入口，接收人类或主 Agent 的指令并通过 `kernel` 调度会话执行。
+4. **渲染层（Rendering）**：附着于各外壳内部，消费标准消息块与流式增量并转化为目标视图形态。
+
+---
+
+## 2. 单会话指令周期（`build_request` & `run_agent_loop`）
+
+### 2.1 运行期动态请求组装与单点前置校验（`build_request`）
+
+磁盘不再持久化完整的 `request_body.json`，而是每次进入循环前由 `build_request(session)` 根据 `session.meta` 在内存中完成前置校验并动态拼装请求外壳、`tool_map` 与多模态标志 `supports_image`：
+
+- **模型存在性与多模态能力校验**：调用 `llm.get_model_modalities(model_id)` 查询 OpenRouter `/api/v1/models` 进程级模态缓存（缓存未命中时自动拉取刷新一次；若刷新后仍不存在该 `model_id` 则直接抛出 `ValueError` 拦截，非 `openrouter.ai` 渠道则默认视为支持 `{"text", "image"}`），据此得出 `supports_image = "image" in modalities`。同一次目录拉取还缓存各模型的上下文窗口（正整数 `top_provider.context_length` 优先，否则 `context_length`），供 Web 外壳下发；`peek_context_length()` 只读缓存，`load_context_length()` 可能联网（阻塞）且失败返回 `None`，均不影响对话。
+- **扁平工具组装与终端互斥闸门**：调用 `build_tools()` 组装当前勾选的内置工具（静默忽略未知旧工具名；若同时包含 `pwsh` 与 `bash` 多个终端工具则直接抛出 `ValueError` 拦截；并根据是否启用 `bash` 自动为 `read`/`write`/`edit` 注入 `ContainerFS` 或 `HostFS`，同时透传 `supports_image`）。
+- **KV 缓存与单一渠道锁定**：当请求目标为 OpenRouter 时，顶层自动注入 `session_id: session.id`；若配置了非空的 `provider`，固定生成 `"provider": {"order": [meta["provider"]], "allow_fallbacks": False}` 锁定单一上游渠道，防止跨供应商漂移导致 KV 缓存失效；此外，针对默认关闭隐式缓存的 Anthropic Claude 系列模型（`anthropic/` 或 `~anthropic/`），顶层额外自动注入 `"cache_control": {"type": "ephemeral"}`（默认 5 分钟 TTL 自动推进断点，不侵入通用 `api_messages`）。
+- **顶层思考强度基线固定**：当请求目标为 OpenRouter 且 `meta["baseline_effort"]` 非空时，顶层固定注入 `"reasoning": {"effort": meta["baseline_effort"]}`（为空即 `default` 时不携带 `reasoning` 字段）。后续轮次中途调整 `effort` 均在 `api_messages` 中通过 `configuration_update` 消息完成，绝不改动请求体顶层 `reasoning`，避免请求前缀变化导致历史 KV 缓存失效。
+- **按需挂载 `system` 消息与纯文本模型历史图片动态降级**：`api_messages.json` 不存储顶置系统提示词；每步发请求前先通过 `strip_unsupported_images(session.api_messages, supports_image)` 在**当次内存请求副本**中按需将不支持图像输入模型的历史 `image_url` 内容块替换为占位文本 `(image omitted: model does not support images)`（绝不修改磁盘上的 `api_messages.json`，确保中途切纯文本模型不报 `400` 且随时切回视觉模型时历史图片完好），再将 `{"role": "system", "content": session.meta["system_prompt"]}` 动态拼入 `messages[0]`。
+
+### 2.2 核心执行循环（`run_agent_loop`）
+
+单次循环受全局 `config.yaml` 中的 `max_steps` 控制（留空默认 `5`，设为 `0` 则无限循环）。进入主循环发送网络请求前，先读取 `max_steps` 并在工作线程中执行 `build_request(session)`（已纳入主 `CancelledError` 保护范围：若在拉取模态列表等前置校验阶段被手动停止，同样会对称写入 `{"type": "interrupt", "reason": "stopped"}` 并落盘广播）；若 `config.yaml` 损坏、模型名无效或终端工具互斥校验未通过，直接写入 `error.txt` 并在 UI 轨追加 `{"type": "interrupt", "reason": "error", "detail": str(e)}` 提前返回（不浪费任何 API 请求）。通过前置校验后，每步严格遵循以下顺序：
+
+请求超时（连接 15s、读取 180s）或流式响应提前 EOF（未收到 `data: [DONE]`、无 `error` 且无 `finish_reason`）时 `fetch_llm()` 抛异常，半截回复不落盘，按下述异常流程按瞬态故障处理（见 §2.3），半截回复绝不落盘。
+
+1. **原始流水先行落盘**：调用 `fetch_llm()` 拿到响应后，第一时间执行 `session.save_http(request_body, response_body)` 写入 `http_logs/00001.json`，避免后续字段解析报错导致丢失上游现场。
+2. **三级响应验货**：依次拦截顶层 `error`（如 429 限流、401 鉴权失败）、`choices[0]` 中途断流错误（如上游 502），并提前对所有 `tool_calls` 执行 `json.loads` 校验参数合法性。任一环节异常均写入 `error.txt`；不可重试或自动重试耗尽时在 UI 轨末尾追加 `{"type": "interrupt", "reason": "error", "detail": ...}` 暂停循环。
+   通过验货的响应随即经 `usage.accumulate_usage()` 更新 `ui_assistant["usage"]`（见 [session.md](./session.md) §3.3）。
+3. **同步 / 异步工具双模分发与生命周期原地更新**：遍历 `pending_tool_calls` 时先在 `ui_assistant["blocks"]` 追加 `{"type": "tool", "call_id": call_id, "name": func_name, "args": func_args, "result": "", "status": "running"}` 并立即落盘广播；随后校验 `func_name` 是否存在于 `tool_map`——若模型幻觉调用了不存在或未启用的工具名，不会触发 `KeyError` 崩溃，而是生成明确错误提示、原地更新该 `tool` 块为 `status="failed"` 并写入 `api_messages`（`role: "tool"`）使协议轨合法闭合让模型自纠；存在则通过 `inspect.iscoroutinefunction(tool_func)` 自动分流：
+   - **`async def` 异步协程工具**（如 `subagent`、`pwsh`、`bash`）：直接在事件循环中 `await tool_func(**func_args)`；
+   - **普通 `def` 同步阻塞工具**（如文件读写、HTTP 请求）：通过 `await asyncio.to_thread(tool_func, **func_args)` 放入工作线程执行，不阻塞主事件循环。
+   - 工具正常返回时原地更新 `result`（统一存为纯 `str`）：返回值（或 `ToolResult.result`）是 `ToolError` 时记 `status="failed"`，否则记 `"completed"`；若工具内部抛出未捕获异常（非 `CancelledError`），内核捕获完整 Traceback 并原地更新 `status="failed"` 回传模型，引导模型区分传参错误（自行修正重试）与工具代码 Bug（立即停止汇报）。
+4. **流式思考计时与草稿序号（`seconds` / `draft` / `seq`）**：流式模式（`llm.STREAM=True`）下，从收到本轮第一个非空 `reasoning` 增量起计时（`time.monotonic()`），至收到第一个正文/工具调用增量或本轮 `fetch_llm` 返回时截止，记录 `max(1, round(elapsed))` 至 `thought.seconds`（非流式模式省略该字段）。同时为每个会话维护未落盘流式内存草稿 `draft`（`{"thought": "...", "text": "..."}`，生成工具调用时另含 `"tool_calls": [{"index", "call_id", "name", "args_text"}]`；无未落盘内容时为 `None`）与单调递增序号 `seq`；每次**下发**增量时推进 `seq` 并更新 `draft`（节流缓冲中的内容两者都不计，快照与增量因此不会重复）。思考与正文写入消息块前清出草稿；工具调用则逐个在其工具块写入 `ui_messages` 时移出，执行前面的工具期间，后面的调用仍留在草稿中。
+   - **工具调用参数节流（`tool_stream.py`）**：`llm.py` 对每帧 `tool_calls` 回调 `on_delta("tool_call", {"index", "call_id", "name", "delta"})`（`call_id` / `name` 为累计值，`delta` 为本帧 `arguments` 片段）。每个 `index` 首次出现或 `call_id` / `name` 变化时立即下发，纯参数增量按 60ms 窗口合并；流结束或抛错前送出尾包，停止时直接取消定时器。同一请求的所有下发共用一把锁，保证按 `seq` 顺序发出。首个工具增量与思考、正文一样立即清除重试状态。
+5. **步数上限中断**：本轮全部工具闭合落盘后，若 `max_steps > 0 and step >= max_steps`，追加 `{"type": "interrupt", "reason": "max_steps"}` 并退出循环。
+
+### 2.3 瞬态故障自动重试（`retry.py`）
+
+上述“请求 → 落盘流水 → 验货”由 `_request_step()` 完成。此阶段不写 `api_messages`、不执行工具，因此原样重发是幂等的。
+
+| 分类 | 判定 |
+| --- | --- |
+| 自动重试 | 连接重置 / 拒绝、`ChunkedEncodingError`、超时、流式提前断开（含半帧 JSON）；HTTP `408 / 429 / 500 / 502 / 503 / 504`；流内或 `choices[0]` 的 `error` 带上述数字码，无数字码时按错误类型与文案识别（overloaded、rate limit、timeout 等）；`finish_reason=error` 且无任何错误信息 |
+| 立即失败 | 其他 HTTP 状态（如 `400 / 401 / 402 / 403 / 404`，状态码优先于报文内 `code`）、证书校验失败、配置异常、工具参数 JSON 非法、无法识别的错误 |
+
+- 首次请求之外最多重试 `MAX_RETRIES = 3` 次，等待 `RETRY_DELAYS = (2, 5, 10)` 秒加至多 0.5s 抖动；带 `Retry-After` 秒数时按其值（上限 30s），`429` 未带时放大 1.5 倍。
+- 每次失败先清空流式草稿并覆盖写 `error.txt`；拿到了响应报文的失败也照常写入 `http_logs/`。
+- 退避用可取消的 `retry.sleep`（即 `asyncio.sleep`），Stop 立即生效并按常规记 `stopped`。
+- 重试状态 `{"attempt", "max_attempts"}` 仅存内存（`kernel.get_retry()`），经 `on_retry_change(session_id, state, seq)` 广播；收到新一次请求的首个增量、请求成功、最终失败或停止时清为 `None`。只产出工具调用的响应没有增量，状态到响应结束才清除。
+
+---
+
+## 3. 全局进程托管与取消信号穿透
+
+### 3.1 统一活跃进程表（`running_tasks`）
+
+内核集中维护全局字典 `running_tasks: dict[str, asyncio.Task]`，对外提供 `is_running(session_id)` 与 `get_running_sessions()`。外壳层的锁定判定一律用**忙碌**口径：`is_busy(session_id)` / `get_busy_sessions()`（运行中，或在 `sync_callers` 中被同步等待）。无论是人类在 Web UI 发起的对话，还是 `subagent` 工具唤醒的对话，运行期间均登记在册：
+
+- **天然防跨端并发踩踏**：阻止 Web UI 与 Subagent 同时向同一运行中会话发消息、改配置、重命名、回溯或删除。
+- **零索引防环形死锁**：在 `A ➔ B ➔ A` 调用链中，`subagent` 通过 `kernel.is_ancestor()` 沿内存中的 `sync_callers` 与 `background_jobs` 两条链回溯，目标是自身或祖先即拒绝，杜绝自调用、循环死锁与归属成环（不向 `meta.json` 写父子字段）。
+
+### 3.2 调度原语与 `CancelledError` 穿透 / 单独停止区分
+
+| 函数 | 调用方式 | 适用外壳 | 行为说明 |
+| --- | --- | --- | --- |
+| `kernel.start(session)` | 同步调用（返回 `Task`） | `webui.py` | 创建后台协程任务立即登记入 `running_tasks` 并挂载 `add_done_callback` 兜底清理，非阻塞返回 |
+| `await kernel.run(session)` | 异步 `await` | `subagent.py` / 未来 `cli.py` | 内部调用 `start(session)` 并等待会话彻底静默（含续跑与后台子任务汇总，见 §3.4）；若外层父任务被取消，自动将取消信号向下穿透给子任务 |
+| `kernel.stop(session_id)` | 同步调用 | `webui.py` | 对 `running_tasks[session_id]` 调用 `task.cancel()` 发送取消信号；目标空闲但正被同步等待时，补记 `stopped` 中断并结束该等待（不取消其后台后代） |
+
+取消信号的穿透与隔离遵循以下契约：
+
+穿透仅沿**同步 `await`** 链传播；后台子会话（§3.4）是独立任务，停止父会话绝不取消它。
+
+1. **首拍前即刻取消兜底**：当任务在首次调度进入 `runner()` 协程体前即被 `stop()` 取消时，`runner()` 内的 `finally` 不会执行；`start()` 注册的 `task.add_done_callback` 会兜底将任务从 `running_tasks` 移出，补齐 `stopped` 中断块落盘并异步调度 `on_update` 与 `on_running_change` 广播收敛状态。
+2. **安全落盘后重抛**：`run_agent_loop` 在 `except asyncio.CancelledError:` 分支中，清空 `draft`，将本轮尚未执行的剩余 `pending_tool_calls` 补齐“用户手动停止了工具执行”闭合消息（其中正在运行的工具块原地更新为 `status="cancelled"`，未启动的按需补记一次 `cancelled` 块，避免重复），追加 `{"type": "interrupt", "reason": "stopped"}` 并执行 `await save_and_update()` 落盘广播后，**必须执行 `raise` 重新向上抛出**。
+3. **停止父会话（整链穿透关停）**：当人类对主会话 `A` 点击停止时，`Task(A)` 在 `kernel.run(session_B)` 的 `await task` 处捕获 `CancelledError`，发现子任务 `task_B` 尚未结束，主动执行 `task_B.cancel()` 并 `await task_B` 等待子会话安全落盘 `stopped`（多层嵌套时依次向下递归关停），最后向上 `raise` 使主会话 `A` 也安全落盘 `stopped`。
+4. **仅单独停止子会话（局部隔离汇报）**：当人类在 Web UI 左侧边栏点开子会话 `B` 并单独点击停止（`kernel.stop(B)`）时，主会话 `Task(A)` 自身并未被取消（Python 3.12 `asyncio.current_task().cancelling() == 0`）。`subagent` 工具据此识别出仅子会话被单独终止，不再向主会话 `raise` 冒泡，而是正常向主 Agent 返回 `status: stopped` 的文本汇报。
+
+---
+
+### 3.3 会话统一队列与 Idle-Wake（`queue.py` + `kernel.py`）
+
+**队列项**：`{id, kind: "user"|"notification", content, assets?, child_session_id?, child_title?, status?, created_at}`，持久化于 `sessions/<id>/queue.json`（空队列即删除文件），与运行中的 `Session` 实例互不争写。`id` 取前端 `client_id`，缺省生成 uuid；同 `id` 仍在排队时重复提交幂等。base64 附件 `files` 在入队时落盘到 `assets/`，队列只存 `{saved_name, orig_name}`。队列函数全部同步，仅在事件循环线程调用。
+
+**入口**：`kernel.submit(session_id, item)`（同步入队 → 调度广播 → 按规则唤醒）、`kernel.withdraw(session_id, item_id)`（已消费返回 `None`）、`kernel.continue_session(session)`。
+
+**安全边界**：只在以下三处吸纳，绝不插在 `assistant(tool_calls)` 与 `tool` 之间：
+
+- (a) 任务启动、首次请求前（早于 `build_request`）；若没吸纳到任何项且会话无可续跑内容（例如排队项已被撤回），直接结束不发请求。
+- (b) 本轮全部 `tool` 消息及借道 `user` 消息落盘后、下次请求前。
+- (c) 模型无 `tool_calls` 本应结束时，队列非空则续跑。
+
+每次全量取出（`user` 在前、`notification` 在后，同类保序），经 `Session.add_queued_messages()` 落盘后才清空队列。含 `user` 项时步数与自动唤醒计数清零；纯 `notification` 不清零步数：步数用尽时，(b) 记 `max_steps` 中断并保留队列，(c) 正常结束并交给收尾唤醒。
+
+**唤醒规则**：
+
+| 触发 | 行为 |
+| --- | --- |
+| `user` 入队且空闲 | 重置计数并启动（吸纳时清掉旧中断） |
+| `notification` 入队且空闲 | 无中断且连续自动唤醒 `< MAX_AUTO_WAKES`（8）才启动，否则只排队 |
+| 任务正常收尾且队列非空 | `runner` 的 `finally` 在无 `await` 的同步段内 pop 并复查：有 `user` 项直接启动，否则按 `notification` 规则 |
+| 被 Stop / `error` / `max_steps` / 任务异常 | 队列原样保留，不自动唤醒 |
+| `continue_session` | 弹出中断块，或无中断但队列非空时启动，并重置计数 |
+
+自动唤醒计数仅存内存。任务被取消时（含吸纳前被停止），末尾 assistant 一律补记 `stopped`。`kernel.start` 对运行中会话返回现有任务；`kernel.run` 会一直等到该会话彻底静默（含收尾续跑的新任务），续跑任务使用磁盘新实例，调用方须重新 `Session.load` 取结果。
+
+### 3.4 后台子会话、归属与静默通知
+
+**内存状态**（重启即丢失，可接受）：`background_jobs: {child_id: parent_id}`（待通知归属）、`sync_callers: {child_id: caller_id}`（同步等待链）。
+
+| 原语 | 行为 |
+| --- | --- |
+| `launch_background(session, parent_id)` | 重置子会话唤醒计数、登记归属并 `start`，不 await |
+| `register_background_job` / `release_background_job` | 登记、转移或撤销归属；原归属方若因此不再有未完子任务，一并结算 |
+| `is_busy` / `is_ancestor` / `has_pending_jobs` | 供 `subagent` 做并发与防环校验（`is_busy` 同时用于外壳锁定） |
+| `add_sync_caller` / `remove_sync_caller` | 维护同步等待链并广播 `on_running_change` |
+| `rewind_session(session, ui_index)` | 回溯存档，清空队列并广播，移除父会话为本会话、但保留历史中已无 `async_launched` / `queued` 回执的后台归属（不结算） |
+
+**静默结算**（`_settle_background_job`，全程无 `await`）。触发点：`runner` 收尾同步段（在队列续跑判定之后）、首拍前取消兜底、`notification` 入队但未能唤醒目标、归属被撤销或转移。
+
+- 仍在运行（含刚被自身队列续跑）：不结算。
+- 停在 `stopped` / `error` / `max_steps` 或任务异常退出（记 `error`）：立即结算。
+- 正常完成但仍有未结算的后台子任务：暂不结算；后代完工通知唤醒它汇总后再结算。若通知因中断态或唤醒上限无法唤醒它，则按现状结算，避免悬空。
+
+- 正常完成但队列非空（通常因达到 `MAX_AUTO_WAKES` 未消费）：`status` 降级为 `max_steps` 并附说明；`subagent` 空 `prompt` 续跑即可消费。
+- 子会话被删除：不为它投递通知；父会话若因此结束且本应记 `completed`，改记 `stopped` 并说明结论未经汇总。
+
+结算即移除归属，并 `submit(parent_id, {kind: "notification", child_session_id, child_title, status, content})`（`child_title` 为结算时子会话的标题，仅供界面展示，不进入协议轨），`content` 为 `<subagent_notification session_id="…" status="…">` 包裹的结论（注明非用户发言）。投递复用 §3.3：忙时安全边界吸纳、闲时 Idle-Wake、中断态只排队、连续自动唤醒上限 8。父会话已删除则丢弃；`clear_session_state` 同时清理相关归属。
+
+**`kernel.run` 的静默语义**：任务结束后若会话无中断且仍有后台后代，旁观等待后代任务（不取消它们），直到它被唤醒汇总完毕。等待期间会话不在 `running_tasks` 中，但因处于 `sync_callers` 而对 `subagent` 视为忙碌。
+
+---
+
+## 4. 外壳事件广播与三端中断对称契约
+
+### 4.1 监听器钩子（`kernel.add_listener`）
+
+外壳层通过 `kernel.add_listener(on_running_change=..., on_update=..., on_delta=..., on_queue_change=...)` 挂载异步回调，内核在各生命周期节点自动向所有外壳广播：
+
+| 回调钩子 | 触发时机 | Web UI 消费效果示例 |
+| --- | --- | --- |
+| `on_running_change()` | 任务登记入 `running_tasks` 首拍，以及任务结束移出 `finally` 时 | 实时刷新左侧边栏运行指示灯与输入框/配置栏禁用态 |
+| `on_update(session)` | 任务启动首帧（落盘用户提问后），以及每次 `save_messages()` 后 | 左侧边栏**立即浮现新创建的 Subagent 子会话**，并增量同步消息块 |
+| `on_queue_change(session_id, queue)` | 入队、撤回、吸纳后 | 广播排队列表全量 |
+| `on_retry_change(session_id, state, seq)` | 自动重试状态变化时（§2.3） | 丢弃半截流、提示正在重试 |
+| `on_delta(session_id, block_type, delta, seq)` | `fetch_llm` 流式吐出增量时：`block_type` 为 `thought` / `text` 时 `delta` 是字符串，为 `tool_call` 时是 `{"index", "call_id", "name", "delta"}`（已节流） | 人类在左侧边栏点开任意运行中的主/子会话，即可实时观看流式打字输出，并通过 `seq` 与 `get_draft()` 去重对齐 |
+
+### 4.2 三端 `interrupt` 中断状态对称消费矩阵
+
+依托 `Session.get_interrupt()`、`Session.pop_interrupt()`（仅当末尾确为 `interrupt` 块时才安全弹出）以及 `Session.add_user_message()`（追加新消息前自动调用 `pop_interrupt()` 清理遗留中断块），所有外壳共享完全一致的状态转换逻辑：
+
+| 场景 | Web UI（图形交互） | Subagent 工具（参数驱动） | 未来 CLI（命令交互） |
+| --- | --- | --- | --- |
+| **循环结束检查** | 末尾为 `interrupt` 时渲染提示框与「继续执行 / 点击重试」按钮 | `get_interrupt()` 为 `None` 提取末尾 `text` 汇报；非空则返回对应 `status` 与续跑指引 | `get_interrupt()` 非空时打印中断原因，提示输入 `/continue` |
+| **原地恢复继续** | 点击按钮 ➔ `kernel.continue_session(session)` | `session_id` 非空且 `prompt=""` ➔ 有中断则 `pop_interrupt()` 后前台 `run` 或后台启动；无中断直接返回结果 | 输入 `/continue` ➔ 校验 `get_interrupt()` 后 `pop_interrupt()` ➔ `await kernel.run(session)` |
+| **放弃恢复直接提问** | 输入框发新消息 ➔ `kernel.submit`（吸纳时自动清旧中断） | `session_id` 与 `prompt` 均非空 ➔ `add_user_message`（自动清旧中断）➔ `await kernel.run(session)` | 直接输入新文本 ➔ `add_user_message`（自动清旧中断）➔ `await kernel.run(session)` |

@@ -15,16 +15,6 @@ jobs:
 
       - uses: astral-sh/setup-uv@v5
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Build Web UI (into python/src/ms_toolbox/harness/webdist)
-        working-directory: web/harness
-        run: |
-          npm ci
-          npm run build
-
       - name: Build Python package
         working-directory: python
         run: uv build

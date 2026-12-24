@@ -17,4 +17,4 @@ wheels/
 !.vscode/settings.json
 
 # Harness 前端构建产物
-python/src/ms_toolbox/harness/webdist/
+harness/backend/src/ms_harness/webdist/

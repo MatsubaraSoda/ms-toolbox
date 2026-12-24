@@ -1,0 +1,325 @@
+import base64
+import json
+import re
+import shutil
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+from ms_harness.config import _atomic_write, get_sessions_dir
+from ms_harness.tools.utils import to_image_url
+
+# 会话待处理队列文件名（读写逻辑见 queue.py）
+QUEUE_FILENAME = "queue.json"
+
+
+def save_asset_files(assets_dir: Path, files: list[dict]) -> list[dict]:
+    """将前端传来的 Base64 文件落盘到指定 assets/ 目录，返回文件元数据"""
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    saved = []
+    for f in files:
+        suffix = Path(f["name"]).suffix or ".png"
+        saved_name = f"{uuid.uuid4()}{suffix}"
+        _, b64_data = f["data_url"].split(",", 1)
+        (assets_dir / saved_name).write_bytes(base64.b64decode(b64_data))
+        saved.append({
+            "saved_name": saved_name,
+            "orig_name": f["name"],
+        })
+    return saved
+
+
+def _atomic_write_json(path: Path, data):
+    """同目录临时文件 + os.replace，进程中途被杀也不会留下半截存档"""
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    _atomic_write(path, lambda f: f.write(text))
+
+
+def make_default_title(session_id: str) -> str:
+    """将 '20261117_205125_07f55bc3-...' 格式化为默认标题 '11-17 20:51 · 07f55bc3'"""
+    return f"{session_id[4:6]}-{session_id[6:8]} {session_id[9:11]}:{session_id[11:13]} · {session_id[16:24]}"
+
+
+def list_sessions() -> list[dict]:
+    """扫描本地 sessions/ 文件夹，按最后编辑时间从新到旧排序，返回会话 id 与标题列表"""
+    found = []
+    for d in get_sessions_dir().iterdir():
+        if not (d / "meta.json").exists():
+            continue
+        try:
+            mtime = max(
+                (d / "meta.json").stat().st_mtime,
+                (d / "ui_messages.json").stat().st_mtime,
+            )
+            meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+            if not isinstance(meta, dict):
+                raise ValueError("meta.json 顶层不是对象")
+        except (OSError, json.JSONDecodeError, KeyError, ValueError) as e:
+            print(f"[Session] 跳过损坏的会话目录 {d.name}: {e}")
+            continue
+        title = meta.get("title") or make_default_title(d.name)
+        found.append((mtime, {"id": d.name, "title": title}))
+
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [session for _, session in found]
+
+
+class Session:
+    def __init__(self, meta: dict, ui_messages: list, api_messages: list):
+        self.meta = meta
+        self.id = meta["id"]
+        self.session_dir = get_sessions_dir() / self.id
+        self.ui_messages = ui_messages
+        self.api_messages = api_messages
+
+        self.assets_dir = self.session_dir / "assets"
+        self.pwsh_outputs_dir = self.session_dir / "pwsh_outputs"
+        self.bash_outputs_dir = self.session_dir / "bash_outputs"
+        self.http_dir = self.session_dir / "http_logs"
+        self.http_dir.mkdir(parents=True, exist_ok=True)
+        self.http_count = len(list(self.http_dir.glob("*.json")))
+
+    def update_config(self, cfg: dict):
+        """更新当前对话设置并落盘保存 meta.json"""
+        baseline = self.meta.get("baseline_effort", "")
+        updates = {k: v for k, v in cfg.items() if k not in ("effort", "baseline_effort")}
+        self.meta.update(updates)
+
+        if "effort" in cfg:
+            raw_effort = cfg["effort"]
+            effort = "" if raw_effort in (None, "default") else str(raw_effort)
+            if baseline == "":
+                self.meta["effort"] = ""
+            elif effort:
+                self.meta["effort"] = effort
+
+        self.save_meta()
+
+    @classmethod
+    def create(cls, cfg: dict, title: str = ""):
+        """新建对话：初始化目录并写入 meta.json、ui_messages.json、api_messages.json"""
+        time_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+        session_id = f"{time_str}_{uuid.uuid4()}"
+        title = title or make_default_title(session_id)
+
+        raw_effort = cfg.get("effort")
+        effort = "" if raw_effort in (None, "default") else str(raw_effort)
+        rest_cfg = {k: v for k, v in cfg.items() if k not in ("effort", "baseline_effort")}
+
+        meta = {
+            "id": session_id,
+            "title": title,
+            "effort": effort,
+            "baseline_effort": effort,
+            **rest_cfg,
+        }
+        session = cls(meta, ui_messages=[], api_messages=[])
+        session.save_meta()
+        session.save_messages()
+        return session
+
+    @classmethod
+    def copy(cls, source_id: str) -> str:
+        """复制指定对话到新的 {时间戳}_{uuid4} 目录，重置 id 并按最大序号自增标题后缀"""
+        sessions_dir = get_sessions_dir()
+        source_dir = sessions_dir / source_id
+        meta = json.loads((source_dir / "meta.json").read_text(encoding="utf-8"))
+        source_title = meta.get("title") or make_default_title(source_id)
+
+        base = re.sub(r" \(\d+\)$", "", source_title)
+        max_num = 0
+        for s in list_sessions():
+            m = re.fullmatch(rf"{re.escape(base)} \((\d+)\)", s["title"])
+            if m:
+                max_num = max(max_num, int(m.group(1)))
+
+        time_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+        new_id = f"{time_str}_{uuid.uuid4()}"
+        new_dir = sessions_dir / new_id
+
+        shutil.copytree(source_dir, new_dir)
+        # 待处理队列属于原会话，副本不继承
+        (new_dir / QUEUE_FILENAME).unlink(missing_ok=True)
+
+        meta["id"] = new_id
+        meta["title"] = f"{base} ({max_num + 1})"
+        _atomic_write_json(new_dir / "meta.json", meta)
+        return new_id
+
+    @classmethod
+    def delete(cls, session_id: str):
+        """删除指定对话的本地目录"""
+        shutil.rmtree(get_sessions_dir() / session_id)
+
+    def rename(self, title: str):
+        """修改当前对话标题并落盘保存 meta.json"""
+        self.meta["title"] = title
+        self.save_meta()
+
+    @classmethod
+    def load(cls, session_id: str):
+        """按需读档：从指定会话目录还原对话实例"""
+        session_dir = get_sessions_dir() / session_id
+        meta = json.loads((session_dir / "meta.json").read_text(encoding="utf-8"))
+        ui_messages = json.loads((session_dir / "ui_messages.json").read_text(encoding="utf-8"))
+        api_messages = json.loads((session_dir / "api_messages.json").read_text(encoding="utf-8"))
+        return cls(meta, ui_messages, api_messages)
+
+    def save_meta(self):
+        """覆盖保存会话元数据与配置 meta.json"""
+        _atomic_write_json(self.session_dir / "meta.json", self.meta)
+
+    def save_messages(self):
+        """覆盖保存最新的 ui_messages.json 与 api_messages.json"""
+        _atomic_write_json(self.session_dir / "ui_messages.json", self.ui_messages)
+        _atomic_write_json(self.session_dir / "api_messages.json", self.api_messages)
+
+    def save_http(self, request_body: dict, response_body: dict):
+        """按五位序号保存单次 HTTP 请求与响应流水（00001.json）"""
+        self.http_count += 1
+        filename = f"{self.http_count:05d}.json"
+        data = {
+            "request": request_body,
+            "response": response_body,
+        }
+        _atomic_write_json(self.http_dir / filename, data)
+
+    def save_error(self, err_text: str):
+        """保存最近一次异常堆栈到 error.txt"""
+        (self.session_dir / "error.txt").write_text(err_text, encoding="utf-8")
+
+    def save_assets(self, files: list[dict]) -> list[dict]:
+        """将前端传来的 Base64 文件落盘到 assets/ 目录，返回文件元数据"""
+        return save_asset_files(self.assets_dir, files)
+
+    def get_interrupt(self) -> dict | None:
+        """若末尾 assistant 消息处于中断状态则返回该 interrupt 块，否则返回 None"""
+        if not self.ui_messages or self.ui_messages[-1]["role"] != "assistant":
+            return None
+        blocks = self.ui_messages[-1]["blocks"]
+        if blocks and blocks[-1]["type"] == "interrupt":
+            return blocks[-1]
+        return None
+
+    def pop_interrupt(self) -> dict | None:
+        """若末尾存在 interrupt 块则移除并落盘，否则不做任何操作"""
+        if self.get_interrupt() is None:
+            return None
+        block = self.ui_messages[-1]["blocks"].pop()
+        self.save_messages()
+        return block
+
+    def add_user_message(self, prompt: str, files: list[dict] = None):
+        """清理可能残留的旧中断块，保存附件并向双轨消息列表追加用户提问与空 assistant 占位"""
+        self.pop_interrupt()
+        rewind_to = len(self.api_messages)
+        self._apply_effort_update()
+        assets = self.save_assets(files) if files else []
+        self._append_user(prompt, assets, rewind_to)
+        self.ui_messages.append({"role": "assistant", "blocks": []})
+        self.save_messages()
+
+    def add_queued_messages(self, items: list[dict]) -> dict:
+        """按序写入一批队列项，末尾仅追加一个 assistant 占位并返回它"""
+        self.pop_interrupt()
+        # 尚无任何输出的旧占位直接收掉，让连续的 user 消息共享下面这一个占位
+        # （带 usage 的空回复已产生花费，保留）
+        last = self.ui_messages[-1] if self.ui_messages else None
+        if last and last["role"] == "assistant" and not last["blocks"] and "usage" not in last:
+            self.ui_messages.pop()
+
+        for index, item in enumerate(items):
+            rewind_to = len(self.api_messages)
+            if index == 0:
+                self._apply_effort_update()
+            extra = {"client_id": item["id"]}
+            if item["kind"] == "notification":
+                extra["kind"] = "subagent_notification"
+                extra["child_session_id"] = item.get("child_session_id")
+                extra["status"] = item.get("status")
+                if item.get("child_title"):
+                    extra["child_title"] = item["child_title"]
+            self._append_user(item["content"], item.get("assets") or [], rewind_to, extra)
+
+        assistant = {"role": "assistant", "blocks": []}
+        self.ui_messages.append(assistant)
+        self.save_messages()
+        return assistant
+
+    def _active_effort(self) -> str:
+        """协议轨当前实际生效的思考强度"""
+        for msg in reversed(self.api_messages):
+            if "configuration_update" in msg:
+                return msg["configuration_update"]["reasoning"]["effort"]
+        return self.meta.get("baseline_effort", "")
+
+    def _apply_effort_update(self):
+        """发送新提问前，按需延迟注入思考强度变更"""
+        baseline = self.meta.get("baseline_effort", "")
+        target_effort = self.meta.get("effort", "")
+
+        if baseline and target_effort and target_effort != self._active_effort():
+            if len(self.api_messages) == 0:
+                self.meta["baseline_effort"] = target_effort
+                self.save_meta()
+            else:
+                self.api_messages.append({
+                    "role": "system",
+                    "content": "",
+                    "configuration_update": {
+                        "reasoning": {"effort": target_effort},
+                    },
+                })
+
+    def _append_user(
+        self,
+        prompt: str,
+        assets: list[dict],
+        rewind_to: int,
+        extra: dict | None = None,
+    ):
+        """向双轨追加一条 user 消息（不含 assistant 占位、不落盘）"""
+        user_content = []
+        if prompt:
+            user_content.append({"type": "text", "text": prompt})
+
+        user_ui_msg = {
+            "role": "user",
+            "content": prompt,
+            "rewind_to": rewind_to,
+            **(extra or {}),
+        }
+
+        if assets:
+            user_ui_msg["assets"] = assets
+            for asset in assets:
+                img_path = (self.assets_dir / asset["saved_name"]).as_posix()
+                try:
+                    url = to_image_url(img_path)
+                except Exception:
+                    # 损坏附件降级为文字说明，避免整批排队消息永远无法被吸纳
+                    user_content.append({
+                        "type": "text",
+                        "text": f"(附件读取失败: {asset['orig_name']})",
+                    })
+                    continue
+                user_content.append({
+                    "type": "image_url",
+                    "image_url": {"url": url, "detail": "auto"},
+                })
+
+        self.api_messages.append({"role": "user", "content": user_content})
+        self.ui_messages.append(user_ui_msg)
+
+    def rewind(self, ui_index: int) -> tuple[str, list[dict]]:
+        """撤回到指定 user 消息之前，并返回该条 user 消息的 (文本, assets)"""
+        target_msg = self.ui_messages[ui_index]
+        rewind_to = target_msg["rewind_to"]
+        content = target_msg["content"]
+
+        self.ui_messages = self.ui_messages[:ui_index]
+        self.api_messages = self.api_messages[:rewind_to]
+        self.meta["effort"] = self._active_effort()
+        self.save_messages()
+        self.save_meta()
+        return content, target_msg.get("assets") or []

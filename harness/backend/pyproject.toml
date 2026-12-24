@@ -1,0 +1,37 @@
+[project]
+name = "ms-harness"
+version = "0.1.0"
+description = "MatsubaraSoda 个人 AI Agent Harness"
+readme = "README.md"
+license = "MIT"
+authors = [
+    { name = "MatsubaraSoda", email = "matsubarasoda@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "docstring-parser>=0.18.0",
+    "platformdirs>=4.14.0",
+    "ruamel.yaml>=0.18.0",
+    "requests>=2.34.2",
+    "websockets>=17.4",
+    "pillow>=13.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]
+
+[project.scripts]
+msh = "ms_harness.main:run"
+
+[project.urls]
+Homepage = "https://github.com/MatsubaraSoda/ms-toolbox"
+Issues = "https://github.com/MatsubaraSoda/ms-toolbox/issues"
+
+[build-system]
+requires = ["uv_build>=0.12.6,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

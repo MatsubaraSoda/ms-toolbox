@@ -1,6 +1,6 @@
 {
   "files.associations": {
-    "**/web/harness/**/*.css": "tailwindcss"
+    "**/harness/frontend/**/*.css": "tailwindcss"
   },
   "[typescript]": {
     "editor.quickSuggestions": {
@@ -8,7 +8,7 @@
     }
   },
   "tailwindCSS.experimental.configFile": {
-    "web/harness/src/index.css": "web/harness/**"
+    "harness/frontend/src/index.css": "harness/frontend/**"
   },
   "tailwindCSS.experimental.classRegex": [
     "\\.className\\s*=\\s*[\"'`]([^\"'`]*)[\"'`]",

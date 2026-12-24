@@ -1,0 +1,164 @@
+# Harness 工具开发与接入契约
+
+本文档记录 Harness 内置工具的扁平化架构边界、同步/异步双模函数签名、Google Docstring 自动 Schema 解析规则、`ToolResult` 双字段返回契约，以及文件系统三原语（`read` / `write` / `edit`）、双轨互斥终端（`pwsh` / `bash`）、联网检索（`web_search` / `web_fetch`）与子会话编排（`subagent`）的实现规范。
+
+---
+
+## 1. 极简 8 原语架构边界与函数签名约定
+
+### 1.1 全面扁平化与扩展边界铁律
+
+受 **Pi Agent** 与 **FreeHand** 启发，Harness 彻底取消“工具组（Tool Group）”概念，内置工具固定封顶为 **8 个独立一等原语**（`BUILTIN_TOOLS`）：
+
+1. **环境自适应的文件系统三原语**：`read`、`write`、`edit`
+2. **互斥的双轨终端原语**：`pwsh`（Windows 宿主机）、`bash`（Linux Docker 容器）
+3. **环境无关的网络与编排原语**：`web_search`、`web_fetch`、`subagent`
+
+- **独立挂载与无包袱忽略**：每个工具在 `agents.yaml`、Web UI 右侧边栏及 `subagent(..., tools=[...])` 中逐一独立开关；`build_tools()` 遇到不在 `BUILTIN_TOOLS` 中的未知或旧配置名称（如历史上的 `base`、`image`、`powershell`）直接静默忽略并保持去重顺序。
+- **扩展边界**：内置工具表不再扩充垂直领域工具；未来任何新增垂直能力一律通过 **Skills** 或 **MCP** 接入。
+
+### 1.2 同步 / 异步双模与上下文闭包注入
+
+工具函数不继承任何基类，由 `kernel.py` 通过 `inspect.iscoroutinefunction` 自动分流：
+
+- **普通同步函数（`def`）**：适用于文件 I/O、子进程执行或同步 HTTP 请求，内核统一通过 `asyncio.to_thread()` 放入工作线程执行，不阻塞事件循环。
+- **异步协程函数（`async def`）**：适用于直接调度内核协程的工具（`subagent`）以及必须响应停止的长耗时命令（`pwsh`、`bash`），内核直接在当前事件循环中 `await` 调用。同步工具被停止时只能放弃等待，线程本身仍会跑完，因此会启动子进程的工具应写成协程，并在 `CancelledError` 时自行清理。
+- **上下文闭包注入**：大模型无需感知的会话级环境参数（如文件系统后端实例 `fs`、`container_id`、`workspace_dir`、`pwsh_outputs_dir`、`bash_outputs_dir`、`model_id`、`supports_image`），统一通过外层工厂函数（如 `create_fs_tools(...)`、`create_pwsh_tool(...)`）以闭包形式绑定，**不出现在工具函数的形参列表中**，保证暴露给模型的 Schema 最简正交。
+
+### 1.3 Google 风格 Docstring 契约
+
+`tools/utils.py` 中的 `function_to_tool(func)` 使用 `docstring_parser` 直接解析函数的 `__doc__` 生成 OpenAI Function Calling JSON Schema：
+
+```python
+async def pwsh(command: str, timeout: int = 30) -> str:
+    """在当前工作区所在的 Windows 宿主机上执行 PowerShell 7 (pwsh) 命令。
+
+    Args:
+        command (str): 要执行的 PowerShell 7 命令。
+        timeout (int, optional): 超时时间（秒），默认为 30。
+    """
+```
+
+解析映射规则如下：
+
+| Python / Docstring 元素 | 生成的 Schema 字段 | 约束说明 |
+| --- | --- | --- |
+| `func.__name__` | `function.name` | 工具唯一标识，同时作为 `tool_map` 的路由键 |
+| Docstring 顶部描述段落 | `function.description` | 自动合并 `short_description` 与可选的 `long_description`（注意首句 `short_description` 同时会被 `format_tools_doc()` 提取用于生成 `subagent` 动态手册中的工具清单） |
+| `Args:` 中的参数名与描述 | `parameters.properties[name]` | 每个形参均需在 `Args:` 中声明括号类型与说明 |
+| 括号内的类型名 | `properties[name]` 类型定义 | 支持 `str` ➔ `string`、`int` ➔ `integer`、`float` ➔ `number`、`bool` ➔ `boolean`、`list` ➔ `array`、`list[str]` ➔ `{"type": "array", "items": {"type": "string"}}`、`dict` ➔ `object` |
+| 类型后是否带 `, optional` | `parameters.required` | 未标注 `optional` 的参数自动列入 `required` 必填数组 |
+
+---
+
+## 2. 返回值与错误处理契约
+
+工具函数支持返回普通字符串 `str` 或结构化的 `ToolResult` 实例（定义于 `tools/utils.py`）。
+
+### 2.1 错误反馈原则（个人自用 Harness 沟通风格）
+
+- **预期内的业务错误（返回 `ToolError`）**：`ToolError` 是 `str` 子类（定义于 `tools/utils.py`），模型收到的文本不变，内核据此把 UI 工具块标为 `failed`。不按文本前缀猜测，失败分支须显式返回：
+  - `read` / `write` / `edit`：所有 `错误：…` 分支（`read` 对不支持图像模型的 `提示：…` 不算失败）；
+  - `pwsh` / `bash`：启动失败、超时、前台命令 `exit_code != 0`（文本格式不变）、`bash` 后台启动失败；
+  - `web_search` / `web_fetch`：配置缺失、不支持的 provider、HTTP / 网络错误、抓取失败；
+  - `subagent`：所有前置校验拒绝，以及回执 `status: error`（查阅手册、`completed`、`async_launched`、`queued`、`running`、`stopped`、`max_steps` 不算失败）。
+- **配置缺失或编排边界不确定（第一人称沟通引导）**：针对个人项目唯一开发者兼使用者的定位，当遇到用户配置缺失（如 `subagents.yaml` 为空、`skills_dir` 目录不存在）或编排决策模糊（如 `subagent` 模型未配置、环境冲突）时，提示语采用第一人称（“我”指代用户本人），明确引导主 Agent 先查手册或**直接停止硬凑、停下来与“我”讨论汇报**。
+- **非预期的代码异常（`kernel.py` 兜底捕获）**：若工具函数内部抛出未捕获异常，`kernel.py` 捕获完整 Traceback 回传给模型，指示其区分传参错误（修正重试）与 Harness 自身 Python 代码 Bug（立即停止并向“我”汇报）。
+
+### 2.2 `ToolResult` 双字段契约
+
+当工具除基础文本外还需要**向大模型回传多模态附件（如光栅图片）**时，返回 `ToolResult(result, pending_user_content)`：
+
+| 字段 | 类型 | 作用范围 | 契约说明 |
+| --- | --- | --- | --- |
+| `result` | `str` | 模型轨 + 前端轨 | 基础文本结果：在 `api_messages` 中包裹为 `{"result": ...}` 发给模型，在 `ui_messages` 中写入 `tool` 块的 `result` 字段展示于 `<pre>` 内 |
+| `pending_user_content` | `list[dict]`（默认 `[]`） | 仅模型轨 | 存放 `chat/completions` 格式的多模态内容块（如 `image_url`）。待当前轮次所有 `tool_calls` 闭合后，由 `kernel.py` 统一借道追加一条 `role: "user"` 消息传给模型查看（如 `read` 读取光栅图片） |
+
+---
+
+## 3. 核心原语实现契约
+
+### 3.1 可插拔文件系统后端与文件三原语（`tools/fs.py`）
+
+文件系统工具不设人为路径越界栅栏（允许自由访问工作区、`~`、超长输出落盘目录或容器内 `/tmp`、`/etc/Dockerfile` 等任意路径），而是**由会话当前启用的终端工具唯一决定底层文件系统作用域**：
+
+1. **`HostFS` 与 `ContainerFS` 自动路由**：
+   - 在 `build_tools()` 中：若会话启用了 `"bash"`，自动注入 **`ContainerFS(container_id, workspace_dir)`**（通过 `docker exec -e MSH_PATH` 在隔离容器 `msh-{session_id}` 内以 `/workspace` 为基准目录执行原始字节读写；容器未启动时自动拉起）；
+   - 若未启用 `"bash"`（启用了 `"pwsh"` 或纯文件会话），自动注入 **`HostFS(workspace_dir)`**（以宿主机 `workspace_dir` 为相对路径锚点读写宿主机文件）。
+   - 两个后端统一暴露极简双原语接口：`read_bytes(path) -> bytes` 与 `write_bytes(path, data)`。
+   - `read_bytes` 拒绝非普通文件；超过 `READ_MAX_BYTES`（20MB）且文件头不是光栅图的文件直接报错（`read` 与 `edit` 共用）。`ContainerFS` 的每次读写 `docker exec` 超时 30 秒。
+2. **`read(path, offset=1, limit=2000)` 多模态与分页契约**：
+   - **只认二进制魔数，不信文件后缀**：嗅探文件头字节精确识别 5 种光栅图（`PNG`、`JPEG`、`GIF`、`WEBP` 以及带 DIB 头部合法性校验的 `BMP`），防止伪装成 `.png` 的 HTML 错误页混入多模态块触发上游 `400` 错误。
+   - **纯内存图片压缩与第一层模态降级**：命中光栅图时在内存中经 Pillow 统一色彩/调色板模式并等比缩放至 `1568x1568` 编码为 `WEBP` Base64 Data URL（`HostFS` 与 `ContainerFS` 共用同一纯内存管线）；若当前模型不支持 `"image"` 输入，不产出 `pending_user_content`，仅读取图片宽高并返回温和省略提示。
+   - **未知二进制拦截与纯文本分页**：未命中光栅图但前 8KB 含 `NUL (\x00)` 字节或 UTF-8 解码失败时直接拦截报错；其余合法 UTF-8 文件（包括 `.svg` 源码）按 1-indexed 行号分页返回，受 `READ_MAX_LINES = 2000` 与 `READ_MAX_CHARS = 50000` 双重上限保护，未读完时在末尾附带明确的分页续读调用指引。
+3. **`write(path, content)` 与 `edit(path, old_str, new_str)` 纯文本契约**：
+   - `write` 自动创建缺失父目录，统一将换行符规整为 `\n`（LF）并以 UTF-8 写入。
+   - `edit` 强制要求 `old_str` 在文件中**唯一命中 1 次**（`0` 次或多次均报错提示补充上下文）；修改前自动嗅探原文件字节流中的 `\r\n` / `\n`，归一化替换后按**原文件换行符风格**还原写回，避免污染既有 CRLF 文件。
+
+### 3.2 双轨互斥终端命令执行契约（`tools/pwsh.py` & `tools/bash.py`）
+
+同一会话最多只能启用一种终端工具（`SHELL_TOOLS = ("pwsh", "bash")`），由 `build_tools()` 单点闸门统一校验：若同时勾选两者，直接在发送 LLM 请求前抛出 `ValueError` 并由 `kernel.py` 转为 `reason="error"` 中断回显。
+
+| 工具名 | 执行环境 | 参数签名 | 传参机制与输出落盘目录 |
+| --- | --- | --- | --- |
+| `pwsh` | Windows 宿主机（PowerShell 7 `pwsh`） | `pwsh(command, timeout=30)` | `MSH_CMD` 进程环境变量 + `stdin=DEVNULL`；超长落盘至宿主机 `sessions/<id>/pwsh_outputs/` |
+| `bash` | 按会话隔离的 `--rm` Linux Docker 容器（`msh-{id}`） | `bash(command, timeout=30, background=False)` | `docker exec -e MSH_CMD` + `stdin=DEVNULL`；超长双侧同步落盘至宿主机 `bash_outputs/` 与容器 `/tmp/bash_outputs/` |
+
+两套终端共享以下工程规范：
+
+1. **环境变量传参（Env Transport）+ `stdin=subprocess.DEVNULL`**：
+   脚本内容不拼接进命令行 `argv`（彻底突破 Windows `CreateProcessW` 32KB 长度死限制，同时实现零引号二次转义），也不占用 `stdin` 管道（保持 `DEVNULL`，任何尝试读取交互输入的子命令立即收到 `EOF` 退出，绝不挂起或误吞下半截脚本）。Runner 启动后立即清理自身环境中的 `MSH_CMD` 变量。
+2. **输出流合并与配置化截断（`shell_max_output_chars`）**：
+   两者前台执行均采用 `stderr=subprocess.STDOUT` 将标准输出与标准错误按真实时间穿插顺序合并为单一 `output:`；单次返回上限由 `config.yaml` 的 `shell_max_output_chars` 控制（默认 `50000` 字符），超出时头尾各保留一半并在中间注明省略字数与完整输出落盘路径。
+3. **`pwsh` 专属细节**：
+   - 尾部自动追加 `if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }` 确保外部程序非零退出码与 Cmdlet 错误可靠透传；
+   - 注入无 BOM UTF-8 控制台编码与 `NO_COLOR=1`，Python 侧 `decode_bytes()` 支持按行从 UTF-8 降级至 GBK 解码；
+   - 超时捕获后通过 `taskkill /F /T /PID` 连根强杀整棵子进程树并抢救已输出内容；手动停止（`CancelledError`）时同样强杀整棵进程树后继续向上抛出。
+4. **`bash` 专属细节**：
+   - 容器挂载当前工作区至 `/workspace`（及可选全局 `skills_dir` 至 `/skills`），在取消勾选 `bash`、工作区变更、删除会话或 `msh` 退出时自动 `docker rm -f` 销毁（前三者不依赖内存中的 `active_containers`，服务重启后遗留的容器同样清理）；
+   - 前台命令被停止时，除终止 `docker exec` 客户端外，还会在容器内按该次命令注入的环境变量 `MSH_EXEC_ID` 扫描 `/proc` 并 `kill -9` 全部后代进程（含 `setsid` / `nohup` 派生者，不落 PID 文件，要求镜像提供 `tr` 与 `grep`）；`background=True` 启动的进程不受影响；
+   - `background=True` 时通过子 Shell `(__msh_c=$MSH_CMD; unset MSH_CMD; eval -- "$__msh_c") > /tmp/bg_<hex>.log 2>&1` 完整捕获多语句后台输出；
+   - 超长输出以宿主机 `sessions/<id>/bash_outputs/00001.txt` 的自增序号为准留档，并同步写入容器 `/tmp/bash_outputs/00001.txt`（向容器内模型返回容器侧路径）；
+   - 通过镜像构建约定 `COPY Dockerfile /etc/Dockerfile` 与简短 Docstring，零常驻 Token 引导模型按需自省环境配方并利用容器原生 `/tmp` 加速高频小文件 I/O。
+
+### 3.3 独立联网工具契约（`tools/web.py`）
+
+`web_search(query)` 与 `web_fetch(url)` 作为两个完全独立的扁平工具暴露（分别返回 JSON 数组摘要与 Markdown 网页正文），直接运行在 Harness 宿主进程中调用底层提供商接口（当前支持 Tavily），不受当前会话终端环境（`pwsh` / `bash`）影响。请求超时 30 秒，任何失败（含正文为空）都返回 `ToolError("错误：…")` 而不抛异常。`web_fetch` 正文超过 50,000 字符时截断并注明总长度。
+
+### 3.4 `subagent` 空参懒加载手册与跨环境编排契约（`tools/subagent.py`）
+
+`subagent` 赋予主 Agent 创建、配置和驱动独立子会话的能力，采用**“两阶段按需懒加载”**设计：
+
+1. **第一阶段：纯静态极简常驻 Schema**：
+   `subagent.__doc__` 不包含任何动态模型列表或其他工具描述（`required: []`），100% 保护主会话运行期 KV 缓存；同时也解除了启动读死配置的限制，修改 `subagents.yaml` 后无需重启 `msh` 即可实时生效。
+2. **第二阶段：纯空参 `subagent()` 返回动态完整手册**：
+   当所有入参均为默认值时，不创建会话，而是实时读取 `subagents.yaml`（以 OpenRouter 标准 `model` 为唯一键）并联动 `llm.get_model_modalities()` 标注各模型支持的输入模态（对不支持 `"image"` 的纯文本模型显式提示勿派看图任务），同时输出 `format_tools_doc()` 提取的 8 工具职责清单、终端互斥与文件系统跟随规则、**跨环境工作区相对路径交接铁律**以及三种调用模式速查。
+3. **四分支路由、独立容器隔离与类 HTTP 报文回传**：
+   - 根据入参路由为：**查阅手册**（全空参）、**新建会话**（`session_id` 空 + `prompt` + `model`）、**多轮追问**（已有 `session_id` + 非空 `prompt`）或**中断续跑**（已有 `session_id` + 空 `prompt`；对已正常完成、队列为空且无未结后台子任务的会话则直接返回最终结果，无任何写入；否则继续运行以消费队列或等待子任务汇总）。
+   - 子会话拥有独立的 `child_session_id` 与专属容器 `msh-{child_session_id}`，与主会话环境互不干扰；多轮唤醒时若移除了 `"bash"` 或工作区变更，自动调用 `stop_container(child_session_id)` 回收闲置容器。
+   - 执行完毕后统一按 **`session_id: <id>\nstatus: <completed|max_steps|error|stopped|async_launched|queued|running>\n\n<body>`** 格式回传，正常完成时仅提纯最后一轮最后一个 `text` 正文块带回主对话。
+4. **前台 / 后台与只读查询**（`run_in_background`、`status_only`，均默认 `False`；调度细节见 [内核契约](./kernel.md) §3.4）：
+
+   | 调用 | 目标状态 | 行为 |
+   | --- | --- | --- |
+   | 任意带 `session_id` 的执行调用 | 自身，或沿同步等待链 / 后台归属链的祖先 | 拒绝（防环路与死锁） |
+   | `status_only=True` | 任意（须已存在） | 只读：运行中返回 `running` + 正在生成参数的工具名 / 草稿 / 当前工具 / 最近正文摘要；空闲返回真实状态与结论。忽略其他参数，不启动、不弹中断、不改归属 |
+   | 空 `prompt` | 空闲、无中断、队列空且无后台子任务 | 直接返回最终结果 |
+   | `run_in_background=True` | 空闲（新建 / 追问 / 续跑） | 先用 `build_request` 校验（失败则不落盘、不启动），再启动并返回 `async_launched` |
+   | `run_in_background=True` + `prompt` | 忙碌 | `prompt` 以 `kind="user"` 入子会话队列，归属改挂当前会话，返回 `queued`；`tools` / `system_prompt` / `title` 不生效 |
+   | `run_in_background=True` 无 `prompt` | 忙碌 | 仅返回 `running` 提示 |
+   | `run_in_background=False` | 忙碌 | 拒绝 |
+   | `run_in_background=False` | 空闲 | 撤销原有后台归属，同步等待子会话静默后返回结果 |
+
+   “忙碌”指运行中，或正被某调用方同步等待。
+
+---
+
+## 4. 内置原语调整对齐清单（维护参考）
+
+日常扩展垂直能力请优先通过 **Skills** 或 **MCP** 实现，保持 8 个内置原语稳定。若未来确需调整内置原语本身，按序对齐以下 4 处即可：
+
+1. **工具实现模块（`harness/backend/src/ms_harness/tools/<module>.py`）**：编写带规范 Google Docstring 的函数及闭包工厂函数。
+2. **工具注册表与组装闸门（`harness/backend/src/ms_harness/tools/__init__.py`）**：同步更新 `BUILTIN_TOOLS`（若属终端工具则同步更新 `SHELL_TOOLS`）、`format_tools_doc()` 与 `build_tools()`（`subagent` 空参手册的工具清单会自动随之更新）。
+3. **前端工具清单**：设置栏勾选项由后端 `init_state.tools`（即 `BUILTIN_TOOLS`）动态下发，无需改 HTML；同步 `harness/frontend/src/agent-preset.ts` 的回退清单 `DEFAULT_TOOLS`（终端工具另需核对 `exclusiveShell()`）。
+4. **前端消息流工具展示（`harness/frontend/src/messages/tool-block.ts`）**：对齐图标、动作文案与参数生成期文案（`drafting`）字典及摘要字段 `TARGET_KEYS`（缺省回退为通用扳手图标），并按需更新同目录 `types.ts` 的工具名类型。
