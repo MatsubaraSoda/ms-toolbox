@@ -26,7 +26,7 @@ interface StaticMapping {
 /**
  * 将 npm 安装的 MathJax 4 运行时与本地字体按需暴露在 /mathjax/ 下：
  * - dev 模式直接从 node_modules 伺服，不污染源码与 git 仓库；
- * - build 模式拷贝最小必要离线集合（tex-chtml + 全部 TeX 扩展含 mhchem + ui 右键菜单 + newcm CHTML 字体）到 dist/mathjax/。
+ * - build 模式拷贝最小必要离线集合（tex-chtml + 全部 TeX 扩展含 mhchem + ui 右键菜单 + newcm CHTML 字体）到 <outDir>/mathjax/。
  */
 function mathjaxOfflinePlugin(): Plugin {
   const mathjaxRoot = path.resolve(ROOT_DIR, "node_modules/mathjax");
@@ -54,7 +54,7 @@ function mathjaxOfflinePlugin(): Plugin {
     },
   ];
 
-  let outDir = path.resolve(ROOT_DIR, "dist");
+  let outDir = path.resolve(ROOT_DIR, "dist"); // configResolved 时覆盖为实际 build.outDir
 
   function resolveMappedFile(relPath: string): string | null {
     for (const mapping of mappings) {
@@ -116,6 +116,11 @@ function mathjaxOfflinePlugin(): Plugin {
 
 export default defineConfig({
   plugins: [tailwindcss(), mathjaxOfflinePlugin()],
+  build: {
+    // 直接产出到 Python 包内，由 harness/webui.py 托管并打进 wheel
+    outDir: path.resolve(ROOT_DIR, "../../python/src/ms_toolbox/harness/webdist"),
+    emptyOutDir: true,
+  },
   server: {
     proxy: {
       "/ws": { target: "ws://127.0.0.1:8000", ws: true },

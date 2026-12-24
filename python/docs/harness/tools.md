@@ -154,5 +154,5 @@ def pwsh(command: str, timeout: int = 30) -> str:
 
 1. **工具实现模块（`src/ms_toolbox/harness/tools/<module>.py`）**：编写带规范 Google Docstring 的函数及闭包工厂函数。
 2. **工具注册表与组装闸门（`src/ms_toolbox/harness/tools/__init__.py`）**：同步更新 `BUILTIN_TOOLS`（若属终端工具则同步更新 `SHELL_TOOLS`）、`format_tools_doc()` 与 `build_tools()`（`subagent` 空参手册的工具清单会自动随之更新）。
-3. **前端设置栏勾选项（`src/ms_toolbox/harness/site/index.html`）**：在 `#right-sidebar` 的 `tools` 区域对齐 `<input type="checkbox" name="tools" value="<tool_name>">`。
-4. **前端消息流工具图标（`src/ms_toolbox/harness/site/js/message-list.js`）**：在 `createBlockEl()` 的 `toolIcons` 字典中对齐对应工具名称的图标（缺省回退为 `🔧`）。
+3. **前端工具清单**：设置栏勾选项由后端 `init_state.tools`（即 `BUILTIN_TOOLS`）动态下发，无需改 HTML；同步 `web/harness/src/agent-preset.ts` 的回退清单 `DEFAULT_TOOLS`（终端工具另需核对 `exclusiveShell()`）。
+4. **前端消息流工具展示（`web/harness/src/messages/tool-block.ts`）**：对齐图标与动作文案字典（缺省回退为通用扳手图标），并按需更新同目录 `types.ts` 的工具名类型。

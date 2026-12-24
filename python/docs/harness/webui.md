@@ -1,6 +1,6 @@
-# Harness Web UI 外壳与前端视图契约
+# Harness Web UI 外壳与通信协议契约
 
-本文档记录 Harness Web UI 外壳（后端 `src/ms_toolbox/harness/webui.py` 与零构建前端 `src/ms_toolbox/harness/site/`）的服务托管与内核事件挂载机制、前后端 WebSocket 通信协议、四大区域 CSS/JS 隔离规范，以及消息流增量渲染机制。
+本文档记录 Web UI 后端外壳 `src/ms_toolbox/harness/webui.py` 的服务托管、内核事件挂载与前后端 WebSocket 通信协议。前端视图架构见 [`web/harness/docs/harness-webui.md`](../../../web/harness/docs/harness-webui.md)。
 
 ---
 
@@ -8,7 +8,7 @@
 
 ### 1.1 单端口托管与内核事件挂载（`webui.py`）
 
-`webui.py` 利用 `websockets` 库的 `process_request` 钩子，在同一个端口上同时提供 HTTP 静态资源服务（映射 `site/` 前端文件与 `/sessions/{session_id}/assets/` 会话图片）和 WebSocket 实时双向通信。对于 WebSocket 升级请求，若携带 `Origin` 请求头，仅允许 hostname 为 `localhost`、`127.0.0.1` 或 `::1`（任意端口）的来源，其余外域 `Origin` 直接返回 `403 Forbidden` 拒绝握手（无 `Origin` 头的非浏览器客户端正常放行）。
+`webui.py` 利用 `websockets` 库的 `process_request` 钩子，在同一个端口上同时提供 HTTP 静态资源服务和 WebSocket 实时双向通信。带 `Upgrade: websocket` 头的请求不限路径（前端使用 `/ws`，`/` 同样可用）。对于 WebSocket 升级请求，若携带 `Origin` 请求头，仅允许 hostname 为 `localhost`、`127.0.0.1` 或 `::1`（任意端口）的来源，其余外域 `Origin` 直接返回 `403 Forbidden` 拒绝握手（无 `Origin` 头的非浏览器客户端正常放行）。
 
 后端不私有维护会话运行状态，而是统一调用 `kernel.is_running` / `kernel.submit` / `kernel.continue_session` / `kernel.stop`，并在模块加载时通过 `kernel.add_listener()` 挂载广播回调，使人类对话与 `subagent` 派生的子会话在网页端拥有 100% 一致的实时体验：
 
@@ -17,19 +17,15 @@
 - `on_queue_change(session_id, queue)` ➔ 广播 `queue_state`；
 - `on_delta(session_id, block_type, delta, seq)` ➔ 向所有在线连接广播带单调序号 `seq` 的 `stream_delta`。
 
-### 1.2 零构建前端四大区域 1:1 映射（`site/`）
+### 1.2 静态托管与访问边界
 
-前端不引入任何打包器或第三方 UI 框架，直接按页面顶层业务区域将 HTML 顶层 ID、CSS 样式文件与原生 ES Module（`type="module"`）做 **1:1 同名拆分**：
+HTTP 请求路径先剥离 `?query` 再做百分号解码，`Content-Type` 取自 `webui.py` 内的显式映射表（不依赖系统注册表，未知后缀为 `application/octet-stream`）。
 
-| 区域职责 | `index.html` 顶层选择器 | 样式文件（`site/css/`） | 视图模块（`site/js/`） |
-| --- | --- | --- | --- |
-| **全局骨架与总控入口** | `body` / `.main-content` | `base.css` | `main.js` |
-| **左边栏：对话管理** | `#left-sidebar` | `left-sidebar.css` | `left-sidebar.js` |
-| **中间上部：消息展示流** | `#message-list` | `message-list.css` | `message-list.js` |
-| **中间下部：输入与附件栏** | `#chat-box` | `chat-box.css` | `chat-box.js` |
-| **右边栏：当前对话设置** | `#right-sidebar` | `right-sidebar.css` | `right-sidebar.js` |
-
-> 注：第三方离线渲染库（`markdown-it`、`texmath`、`mathjax4`）独立存放于 `site/assets/` 下，由 `index.html` 通过 `<script defer>` 全局加载。
+| 路径 | 映射目标 | 规则 |
+| --- | --- | --- |
+| `/`、`/<file>` | 包内 `webdist/`（`web/harness` 的 `npm run build` 产物） | 越出目录或文件不存在回 `404`；`index.html` 未构建时，`/` 与 `/index.html` 回 `200` 构建引导页 |
+| `/sessions/{session_id}/assets/{filename}` | 会话附件目录 | 唯一放行的会话内容；响应带 `Content-Security-Policy: sandbox`，附件中的脚本不会以本站身份执行 |
+| 其余 `/sessions/...` | 无 | `meta.json`、`api_messages.json`、`http_logs/`、`pwsh_outputs/` 等一律 `403`；目录穿越回 `403` 或 `404` |
 
 ---
 
@@ -37,12 +33,12 @@
 
 ### 2.1 收发入口约定
 
-前后端统一通过封装函数隐藏 JSON 序列化细节，业务层直接读写原生 Python `dict` 或 JavaScript `Object`。后端通过 `webui_clients` 集合维护在线连接，区分**单发**与**广播**：
+前后端统一通过封装函数隐藏 JSON 序列化细节，业务层直接读写原生 Python `dict` 或 TypeScript 对象。后端通过 `webui_clients` 集合维护在线连接，区分**单发**与**广播**：
 
 | 端 | 所在文件 | 发送函数 | 接收函数 | 业务层数据类型 |
 | --- | --- | --- | --- | --- |
 | **后端 (Python)** | `src/ms_toolbox/harness/webui.py` | `send_to_frontend(websocket, data)`（单发）<br>`broadcast_to_frontend(data)`（向 `webui_clients` 广播） | `receive_from_frontend(websocket)` | `dict` |
-| **前端 (JS)** | `src/ms_toolbox/harness/site/js/main.js` | `sendToBackend(data)` | `receiveFromBackend(event)` | `Object` |
+| **前端 (TS)** | `web/harness/src/ws.ts`（类型见 `protocol.ts`） | `createSocket(...).send(message)` | `onMessage(message)` 回调 | `ClientMessage` / `ServerMessage` |
 
 ### 2.2 命名规范与语义边界
 
@@ -103,33 +99,3 @@
 | `running_state` | 广播 | 内核触发 `on_running_change`（任务加入或退出 `running_tasks` 时） | `running_sessions` |
 | `workspace_error` | 单发 | 新会话首条 `submit_chat` 或 `update_config` 校验工作区目录不存在时 | `message` |
 | `error` | 单发 | 客户端请求被拒绝时（运行中操作、缺少参数、目标会话不存在等） | `request_type`, `message` |
-
----
-
-## 3. CSS 样式分层与 JS 单向数据流
-
-### 3.1 原生 CSS Nesting 作用域隔离
-
-- **`base.css`**：仅存放三栏视口 Flex 骨架、左右侧边栏共用折叠样式（`.sidebar`）以及跨区域通用原子组件（`.icon-btn`、`.asset-item`、`[hidden]`）。
-- **区域同名 CSS**：4 个区域样式文件的全部规则均包裹在各自唯一的顶层 ID 选择器内部（如 `#left-sidebar { ... }`），借助浏览器原生 CSS Nesting 避免跨区类名污染。
-
-### 3.2 Coordinator 总控单向数据流（`main.js`）
-
-- **模块边界禁令**：仅 `main.js` 持有 WebSocket 实例（`ws`）与核心共享状态（`currentSessionId`、`sessionList`、`runningSessions`）。4 个视图模块仅操作自身顶层容器内的 DOM，**严禁直接调用 WebSocket，也严禁视图模块之间相互 `import`**。
-- **事件向上，数据向下**：各视图模块通过唯一的 `initXxx({ onAction... })` 将用户交互向上汇报给 `main.js`；`main.js` 收到后端消息后经防串台校验（`msg.session_id === currentSessionId`），单向调用子视图的 `renderXxx` / `updateXxx` / `setXxx` 更新界面。
-
----
-
-## 4. `#message-list` 增量渲染与流式转正机制
-
-为兼顾流式打字实时性、自由滚动阅读体验与数学公式排版性能，`message-list.js` 遵循以下四条 DOM 更新契约：
-
-1. **顶置 System 卡片与 `+1` 索引偏移**：
-   `ui_messages` 不包含 `system` 消息；`renderMessages(systemPrompt, messages, sessionId)` 固定将 `meta.system_prompt` 渲染为 `messageList` 的第 `0` 个子节点，因此容器 DOM 子节点数恒为 **`messages.length + 1`**。右侧边栏修改保存配置时，调用 `updateSystemMessage()` 仅原地替换第 `0` 个节点，不影响下方历史消息与 `<details>` 展开状态。
-2. **全量重绘与增量同步分离**：
-   - **`renderMessages()`（全量重置）**：仅在新建、加载或切换会话时调用，重建全部 DOM 并滚动到底部。
-   - **`updateMessages()`（增量同步）**：在同一会话运行或回溯期间调用，仅裁剪多余尾部节点、追加新消息与新 `block`，**绝不重建已有消息 DOM**（配合 CSS `overflow-anchor: none` 保持滚动位置稳定）；同时自动清理非末尾历史消息中因“放弃继续、直接发新消息”而残留的旧 `.interrupt-box` 节点。
-3. **流式草稿（`.is-streaming`）原地转正**：
-   收到 `stream_delta` 期间，`appendStreamDelta()` 在末尾 `.message-blocks` 内维护带 `.is-streaming` 类的草稿节点并累加 `streamingTexts` 实时渲染；收到落盘后的 `messages` 快照时，`updateMessages()` 按序剥离 `.is-streaming` 将草稿**原地转正**，避免销毁重建闪烁。
-4. **MathJax 异步排版清理与忙时合并**：
-   覆盖或移除节点前先执行 `MathJax.typesetClear([el])`；`typesetMath(el)` 通过 `typesetting` 锁与 `nextTarget` 单槽位缓存合并高频流式帧，避免 Promise 队列堆积阻塞主线程。

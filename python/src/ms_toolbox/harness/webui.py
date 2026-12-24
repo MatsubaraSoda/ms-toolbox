@@ -1,13 +1,12 @@
 import asyncio
 import ctypes
 import json
-import mimetypes
 import sys
 import traceback
 from http import HTTPStatus
 from pathlib import Path
 from tkinter import Tk, filedialog
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 
 from websockets.asyncio.server import serve
 from websockets.datastructures import Headers
@@ -29,10 +28,39 @@ from ms_toolbox.harness.tools.bash import (
     stop_container,
 )
 
-# 网页静态资源服务：自动映射同级 site/ 目录下的静态文件与 sessions/ 下的会话资源
-SITE_DIR = (Path(__file__).parent / "site").resolve()
-mimetypes.add_type("text/javascript", ".js")
+# 前端构建产物目录：在 web/harness 执行 `npm run build` 生成（不入库，随 wheel 分发）
+WEBDIST_DIR = (Path(__file__).parent / "webdist").resolve()
 
+# 显式映射而非依赖 mimetypes：Windows 注册表可能把 .js 等类型改坏
+_CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+}
+
+_MISSING_BUILD_PAGE = """<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>msh：前端尚未构建</title></head>
+<body>
+<h1>前端尚未构建</h1>
+<p>请在仓库的 <code>web/harness</code> 目录运行以下命令，然后刷新本页：</p>
+<pre>npm ci
+npm run build</pre>
+</body>
+</html>
+"""
 _ALLOWED_WS_ORIGINS = {"localhost", "127.0.0.1", "::1"}
 
 # 记录当前所有在线的 Web UI 客户端连接
@@ -52,7 +80,46 @@ def _session_exists(session_id: str) -> bool:
     return target_dir.parent == sessions_root and (target_dir / "meta.json").is_file()
 
 
+def _http_response(status: HTTPStatus, content_type: str, body: bytes, extra=()) -> Response:
+    headers = Headers([
+        ("Content-Type", content_type),
+        ("Content-Length", str(len(body))),
+        ("Connection", "close"),
+        ("X-Content-Type-Options", "nosniff"),
+        *extra,
+    ])
+    return Response(status, status.phrase, headers, body)
+
+
+def _error_response(status: HTTPStatus) -> Response:
+    return _http_response(status, "text/plain; charset=utf-8", status.phrase.encode())
+
+
+def _file_response(file_path: Path, extra=()) -> Response:
+    content_type = _CONTENT_TYPES.get(file_path.suffix.lower(), "application/octet-stream")
+    return _http_response(HTTPStatus.OK, content_type, file_path.read_bytes(), extra)
+
+
+def _serve_session_asset(rel_path: str) -> Response:
+    """只放行 <session_id>/assets/<filename>，会话目录内的其余存档一律拒绝"""
+    parts = rel_path.split("/")
+    if len(parts) != 3 or parts[1] != "assets" or any("\\" in p or p in ("", ".", "..") for p in parts):
+        return _error_response(HTTPStatus.FORBIDDEN)
+
+    sessions_root = get_sessions_dir().resolve()
+    assets_dir = (sessions_root / parts[0] / "assets").resolve()
+    file_path = (assets_dir / parts[2]).resolve()
+    # resolve 后再校验一次，挡住盘符、符号链接与目录联接造成的逃逸
+    if assets_dir.parent.parent != sessions_root or file_path.parent != assets_dir:
+        return _error_response(HTTPStatus.FORBIDDEN)
+    if not file_path.is_file():
+        return _error_response(HTTPStatus.NOT_FOUND)
+    # 附件内容不可信：直接打开 HTML / SVG 时禁止其以本站身份执行脚本
+    return _file_response(file_path, [("Content-Security-Policy", "sandbox")])
+
+
 def serve_site(_, request):
+    """HTTP 请求返回静态资源；WebSocket 升级请求（任意路径，含 / 与 /ws）返回 None 放行"""
     is_websocket = request.headers.get("Upgrade", "").lower() == "websocket"
     if is_websocket:
         origin = request.headers.get("Origin")
@@ -65,21 +132,18 @@ def serve_site(_, request):
             )
         return None
 
-    if request.path.startswith("/sessions/"):
-        rel_path = request.path.removeprefix("/sessions/")
-        base_dir = get_sessions_dir().resolve()
-    else:
-        rel_path = "index.html" if request.path == "/" else request.path.lstrip("/")
-        base_dir = SITE_DIR
+    path = unquote(urlsplit(request.path).path)
+    if "\0" in path:
+        return _error_response(HTTPStatus.NOT_FOUND)
+    if path.startswith("/sessions/"):
+        return _serve_session_asset(path.removeprefix("/sessions/"))
 
-    file_path = (base_dir / rel_path).resolve()
-
-    if file_path.is_relative_to(base_dir) and file_path.is_file():
-        content_type, _ = mimetypes.guess_type(file_path)
-        headers = Headers([("Content-Type", content_type or "application/octet-stream")])
-        return Response(HTTPStatus.OK, "OK", headers, file_path.read_bytes())
-    return Response(HTTPStatus.NOT_FOUND, "Not Found", Headers(), b"")
-
+    file_path = (WEBDIST_DIR / ("index.html" if path == "/" else path.lstrip("/"))).resolve()
+    if file_path.is_relative_to(WEBDIST_DIR) and file_path.is_file():
+        return _file_response(file_path)
+    if path in ("/", "/index.html"):
+        return _http_response(HTTPStatus.OK, _CONTENT_TYPES[".html"], _MISSING_BUILD_PAGE.encode())
+    return _error_response(HTTPStatus.NOT_FOUND)
 
 def pick_directory() -> str:
     """弹出系统原生文件夹选择框并返回所选路径"""

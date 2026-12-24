@@ -108,7 +108,7 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web_se
 - **`queue.py`（会话统一持久化队列）**
   读写 `sessions/{session_id}/queue.json`，承接运行中提交的用户消息与后台通知；安全边界吸纳与 Idle-Wake 规则见 [内核调度契约](./harness/kernel.md) §3.3。
 - **`webui.py`（单端口 HTTP + WebSocket 服务与 Web 外壳）**
-  利用 `websockets` 的 `process_request` 钩子在单端口上同时托管 `site/` 静态资源、`sessions/` 会话图片与 WebSocket 通信（详细协议与视图架构见 [Web UI 外壳与前端视图契约](./harness/webui.md)）；在更新会话配置移除 `bash`、变更工作区或删除会话时自动触发容器回收。
+  利用 `websockets` 的 `process_request` 钩子在单端口上同时托管 `webdist/` 前端构建产物、`sessions/{id}/assets/` 会话附件与 WebSocket 通信（详见 [Web UI 外壳与通信协议契约](./harness/webui.md)）；在更新会话配置移除 `bash`、变更工作区或删除会话时自动触发容器回收。
 - **`llm.py`（大模型 HTTP 通信、SSE 流式组装与模态缓存）**
   向上游屏蔽流式与非流式接口差异，对外统一提供 `fetch_llm(request_body, on_delta)`；同时维护 OpenRouter `/api/v1/models` 进程级输入模态缓存 `get_model_modalities()`（未命中刷新后仍无此模型则直接报错拦截）与历史图片内存降级函数 `strip_unsupported_images()`。
 - **`session.py`（纯同步会话存档管理）**
@@ -122,8 +122,8 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web_se
   - `bash.py`：通过 `docker exec -e MSH_CMD` 管理并调用 `msh-{session_id}` 隔离容器执行 Bash 命令（含输出流合并、后台子 Shell 运行、宿主机 `bash_outputs/` 与容器 `/tmp/bash_outputs/` 双侧同步落盘及容器生命周期销毁）。
   - `web.py`：封装底层提供商（当前支持 Tavily）暴露独立的 `web_search` 与 `web_fetch` 工具。
   - `subagent.py`：异步协程工具，支持空参 `subagent()` 懒加载动态完整手册，基于真实 `session_id` 寻址前台通过 `await kernel.run(session)`、后台通过 `kernel.launch_background()` 驱动子会话，采用第一人称沟通提示并以类 HTTP 报文回传最终结论或中断状态。
-- **`site/`（零构建模块化原生前端）**
-  无任何打包构建步骤，按四大区域 1:1 拆分 HTML 顶层 ID、原生嵌套 CSS 与 ES Modules：由总控 `main.js` 集中维护 WebSocket 连接与会话状态，单向调度 `left-sidebar.js`、`message-list.js`、`chat-box.js`、`right-sidebar.js` 完成增量 DOM 渲染与交互响应。
+- **`web/harness/`（前端源码，Vite + TypeScript + Tailwind CSS v4）**
+  位于仓库根的 [`web/harness/`](../../web/harness/)，在该目录执行 `npm ci && npm run build` 后产出到包内 `webdist/`（不入库，随 wheel 分发），由 `webui.py` 托管；从源码运行 `msh` 前需先构建一次。视图架构见 [前端文档](../../web/harness/docs/harness-webui.md)。
 
 ## 架构契约文档
 
@@ -134,4 +134,4 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web_se
 | **[内核调度与执行循环契约](./harness/kernel.md)** | LLM OS 四层边界、`build_request` 前置模态/互斥校验、纯文本模型内存图像降级、`run_agent_loop` 循环、`running_tasks` 取消穿透与三端 `interrupt` 对称矩阵 |
 | **[会话存档与双轨消息契约](./harness/session.md)** | `sessions/` 三件套（`meta` / `ui_messages` / `api_messages`）与双环境输出目录结构、四类内容块、上游协议兼容写入约定及 `rewind_to` 双轨锚点回溯 |
 | **[工具开发与接入契约](./harness/tools.md)** | 8 工具扁平封顶原则、Google Docstring 自动 Schema 解析、`ToolResult` 双字段契约、`HostFS`/`ContainerFS` 文件三原语、`pwsh`/`bash` 环境变量传参与落盘规范及 `subagent` 懒加载手册契约 |
-| **[Web UI 外壳与前端视图契约](./harness/webui.md)** | `webui.py` 单端口托管与内核挂载、WebSocket 三类消息协议、原生 CSS 嵌套隔离、Coordinator 单向数据流及 `#message-list` 增量流式渲染 |
+| **[Web UI 外壳与通信协议契约](./harness/webui.md)** | `webui.py` 单端口托管与内核挂载、静态资源与会话附件访问边界、WebSocket 三类消息协议 |

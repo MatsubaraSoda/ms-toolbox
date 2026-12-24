@@ -14,6 +14,8 @@ npm run build
 npx playwright test e2e/unit   # 纯 Node，不需要浏览器与后端
 ```
 
+`npm run build` 直接产出到 `python/src/ms_toolbox/harness/webdist/`（不入库），由 `msh` 在同一端口托管并随 wheel 分发；发布流程（`publish.yml`）会在 `uv build` 前执行构建。
+
 ## 单向数据流
 
 ```text
