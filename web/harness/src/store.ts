@@ -1,5 +1,6 @@
 /** 纯 reducer + 订阅：唯一的前端状态源。不碰 DOM 与 WebSocket */
 import { toViewMessages } from "./adapter";
+import { initialConfig } from "./agent-preset";
 import {
   draftKey,
   EMPTY_DRAFT,
@@ -15,6 +16,7 @@ import type {
   Draft,
   QueueItem,
   ServerMessage,
+  SessionConfig,
   SessionMeta,
   SessionSummary,
   StoredMessage,
@@ -42,6 +44,13 @@ export interface State {
   /** 按会话键（#draft 或 sessionId）隔离的未发送内容；服务端快照与增量从不写它 */
   drafts: Record<string, ComposerDraft>;
   pending: PendingSubmit[];
+  /** #draft 的对话配置；null 表示未改过，跟随 agents[0] */
+  newConfig: SessionConfig | null;
+  /** 以下三个回执不带来源信息，需记录请求发起方（undefined 表示无在途请求；null 表示 #draft） */
+  picking?: string | null;
+  saving?: string;
+  copying?: string;
+  workspaceError: { sessionId: string | null; message: string } | null;
 }
 
 export type Action =
@@ -51,7 +60,12 @@ export type Action =
   | { type: "draft_text"; key: string; text: string }
   | { type: "draft_add"; key: string; text?: string; files?: ComposerDraft["files"] }
   | { type: "draft_remove_file"; key: string; index: number }
-  | { type: "submit"; clientId: string };
+  | { type: "submit"; clientId: string }
+  | { type: "new_config"; config: SessionConfig }
+  | { type: "pick"; sessionId: string | null }
+  | { type: "save_config"; sessionId: string }
+  | { type: "copy"; sessionId: string }
+  | { type: "clear_workspace_error" };
 
 export const initialState: State = {
   connected: false,
@@ -63,6 +77,8 @@ export const initialState: State = {
   loaded: {},
   drafts: {},
   pending: [],
+  newConfig: null,
+  workspaceError: null,
 };
 
 /** 结构共享：内容未变的子树沿用旧引用（视图层靠引用判断是否重建 DOM） */
@@ -133,6 +149,8 @@ function adoptNewSession(state: State, id: string): State {
   const { [NEW_DRAFT_KEY]: draft = EMPTY_DRAFT, ...drafts } = state.drafts;
   return {
     ...state,
+    newConfig: null,
+    workspaceError: null,
     drafts: { ...drafts, [id]: subtractSent(draft, sent) },
     pending: state.pending.map((p) => (p === sent ? { ...p, sessionId: id } : p)),
   };
@@ -160,6 +178,15 @@ function reduceReceipt(state: State, action: Extract<ServerMessage, { type: "ses
   return next;
 }
 
+/** session_copied 不带新 id：在新增会话中按后端的「原标题 (n)」规则认出副本 */
+export function findCopiedSession(state: State, action: ServerMessage): string | undefined {
+  if (action.type !== "session_copied" || !state.copying) return;
+  const title = state.sessions.find((s) => s.id === state.copying)?.title ?? "";
+  const prefix = `${title.replace(/ \(\d+\)$/, "")} (`;
+  const added = action.sessions.filter((s) => !state.sessions.some((old) => old.id === s.id));
+  return (added.find((s) => s.title.startsWith(prefix)) ?? added[0])?.id;
+}
+
 export function reduce(state: State, action: Action): State {
   switch (action.type) {
     case "select":
@@ -169,6 +196,9 @@ export function reduce(state: State, action: Action): State {
       return {
         ...state,
         connected: false,
+        picking: undefined,
+        saving: undefined,
+        copying: undefined,
         // 新建请求无从对账：丢弃记录（#draft 内容仍在）；已有会话等重连后的快照对账
         pending: state.pending
           .filter((p) => p.sessionId !== null)
@@ -265,11 +295,22 @@ export function reduce(state: State, action: Action): State {
         action.session_id,
         { queue: action.queue }
       );
+    case "new_config":
+      return { ...state, newConfig: action.config };
+    case "pick":
+      return { ...state, picking: action.sessionId };
+    case "save_config":
+      return { ...state, saving: action.sessionId, workspaceError: null };
+    case "copy":
+      return { ...state, copying: action.sessionId };
+    case "clear_workspace_error":
+      return state.workspaceError ? { ...state, workspaceError: null } : state;
     case "config_updated":
-      return patchSession(state, action.session_id, {
+      return patchSession({ ...state, saving: undefined, workspaceError: null }, action.session_id, {
         meta: share(state.loaded[action.session_id]?.meta, action.meta),
       });
     case "session_copied":
+      return { ...state, copying: undefined, sessions: share(state.sessions, action.sessions) };
     case "session_renamed":
       return { ...state, sessions: share(state.sessions, action.sessions) };
     case "session_deleted": {
@@ -287,10 +328,17 @@ export function reduce(state: State, action: Action): State {
     case "agents_updated":
       return { ...state, agents: share(state.agents, action.agents) };
     case "error":
-      return action.request_type === "submit_chat" ? rejectSubmit(state, action.message) : state;
-    case "workspace_error":
+      if (action.request_type === "submit_chat") return rejectSubmit(state, action.message);
+      if (action.request_type === "update_config") return { ...state, saving: undefined };
+      if (action.request_type === "copy_session") return { ...state, copying: undefined };
+      return state;
+    case "workspace_error": {
+      const sessionId = state.saving ?? null;
+      const workspaceError = { sessionId, message: action.message };
+      if (sessionId !== null) return { ...state, saving: undefined, workspaceError };
       // 新建被拒：#draft 内容原样保留
-      return { ...state, pending: state.pending.filter((p) => p.sessionId !== null) };
+      return { ...state, workspaceError, pending: state.pending.filter((p) => p.sessionId !== null) };
+    }
     case "queue_withdrawn": {
       const { ok, item, session_id, item_id } = action;
       if (!ok || !item) return state;
@@ -298,9 +346,14 @@ export function reduce(state: State, action: Action): State {
       const next = addToDraft(confirm(state, [item_id]), session_id, { text: item.content });
       return queue ? patchSession(next, session_id, { queue }) : next;
     }
-    case "dir_picked":
-      // 一次性回执，由 main.ts 直接处理
-      return state;
+    case "dir_picked": {
+      if (state.picking === undefined) return state;
+      const next: State = { ...state, picking: undefined, workspaceError: null };
+      // 已有会话的路径只填入编辑中的表单（main.ts），不落入状态
+      if (state.picking !== null) return next;
+      const config = state.newConfig ?? initialConfig(state.agents);
+      return { ...next, newConfig: { ...config, workspace_dir: action.path } };
+    }
   }
 }
 

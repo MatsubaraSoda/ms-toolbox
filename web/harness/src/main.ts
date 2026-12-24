@@ -7,7 +7,8 @@ import { createSessions, type SessionView } from "./sessions";
 import { createComposer } from "./composer";
 import { createSessionMessages } from "./messages/message-list";
 import { createSessionSettings } from "./session-settings";
-import { createStore, isCreationReceipt, type State } from "./store";
+import { createStore, findCopiedSession, isCreationReceipt, type State } from "./store";
+import { initialConfig } from "./agent-preset";
 import { draftKey, EMPTY_DRAFT } from "./drafts";
 import { createQueueTray, type QueueEntry } from "./queue-tray";
 import { createToaster } from "./toast";
@@ -25,6 +26,14 @@ const sessions = createSessions({
   onSelectSession: (id) => navigate(id),
   onShowMessages: () => showView("messages"),
   onShowSettings: () => showView("settings"),
+  onCopy: (session_id) => {
+    if (store.getState().copying) return;
+    if (sendOnline({ type: "copy_session", session_id })) {
+      store.dispatch({ type: "copy", sessionId: session_id });
+    }
+  },
+  onRename: (session_id, title) => void sendOnline({ type: "rename_session", session_id, title }),
+  onDelete: (session_id) => void sendOnline({ type: "delete_session", session_id }),
 });
 
 const toast = createToaster();
@@ -55,11 +64,23 @@ const sessionMessages = createSessionMessages({
 const sessionSettings = createSessionSettings({
   onSaveConfig: (config) => {
     const { activeId } = store.getState();
-    if (activeId) socket.send({ type: "update_config", session_id: activeId, config });
+    if (activeId && sendOnline({ type: "update_config", session_id: activeId, config })) {
+      store.dispatch({ type: "save_config", sessionId: activeId });
+    }
   },
+  onDraftChange: (config) => {
+    if (store.getState().activeId === null) store.dispatch({ type: "new_config", config });
+  },
+  onPickDir: () => {
+    if (sendOnline({ type: "pick_dir" })) {
+      store.dispatch({ type: "pick", sessionId: store.getState().activeId });
+    }
+  },
+  onOpenAgents: () => void sendOnline({ type: "open_agents" }),
+  onClearWorkspaceError: () => store.dispatch({ type: "clear_workspace_error" }),
 });
 
-// 应用设置（暂未实现）
+// 应用设置：由后端用系统默认程序打开 config.yaml
 const appSettingsButton = el(
   "button",
   "flex h-9 items-center px-2.5 gap-2 rounded-lg text-sm text-muted-foreground cursor-pointer hover:text-foreground hover:bg-foreground/5 transition-colors",
@@ -67,6 +88,8 @@ const appSettingsButton = el(
   "应用设置"
 );
 appSettingsButton.type = "button";
+appSettingsButton.title = "打开 config.yaml";
+appSettingsButton.addEventListener("click", () => void sendOnline({ type: "open_settings" }));
 
 const notice = el("div", "w-full max-w-180 pb-2 text-xs text-red-700 empty:hidden");
 
@@ -107,12 +130,11 @@ function render(state: State): void {
   const switched = !prev || prev.activeId !== state.activeId;
   const session = state.activeId ? state.loaded[state.activeId] : undefined;
   const before = prev?.activeId ? prev.loaded[prev.activeId] : undefined;
-  const optionsChanged = !prev || prev.tools !== state.tools || prev.agents !== state.agents;
-
-  if (switched || prev.sessions !== state.sessions) {
-    sessions.render(state.sessions, state.activeId);
+  if (switched || prev.sessions !== state.sessions || prev.running !== state.running) {
+    sessions.render(state.sessions, state.activeId, state.running);
   }
-  if (optionsChanged) sessionSettings.setOptions(state.tools, state.agents);
+  if (!prev || prev.tools !== state.tools) sessionSettings.setTools(state.tools);
+  if (!prev || prev.agents !== state.agents) sessionSettings.setAgents(state.agents);
 
   if (switched) {
     shell.closeNarrowSidebar();
@@ -120,9 +142,12 @@ function render(state: State): void {
     sessionMessages.reset();
     scrollPending = true;
   }
-  if (switched || optionsChanged || before?.meta !== session?.meta) {
-    if (session) sessionSettings.setupSaved(session.meta);
-    else if (state.activeId === null) sessionSettings.setupNew();
+  if (state.activeId === null) {
+    if (switched || prev.newConfig !== state.newConfig || prev.agents !== state.agents) {
+      sessionSettings.setupNew(state.newConfig ?? initialConfig(state.agents));
+    }
+  } else if (session && (switched || before?.meta !== session.meta)) {
+    sessionSettings.setupSaved(session.meta);
   }
   if (switched) {
     showView("messages");
@@ -141,7 +166,9 @@ function render(state: State): void {
 
   const running = state.activeId !== null && state.running.includes(state.activeId);
   sessionMessages.setRunning(running);
-  composer.render(state.drafts[draftKey(state.activeId)] ?? EMPTY_DRAFT, running);
+  sessionSettings.setLocked(running || (state.activeId !== null && !session));
+  const error = state.workspaceError;
+  sessionSettings.setWorkspaceError(error && error.sessionId === state.activeId ? error.message : "");  composer.render(state.drafts[draftKey(state.activeId)] ?? EMPTY_DRAFT, running);
   queueTray.render(queueEntries(state));
   notice.textContent = state.connected ? "" : "连接已断开，正在重连…";
 }
@@ -186,9 +213,15 @@ function navigate(id: string | null): void {
 
 /** 断线时拒绝操作：避免停止/回溯等请求在重连后才迟到执行 */
 function actOnActive(build: (sessionId: string) => ClientMessage): void {
-  const { activeId, connected } = store.getState();
-  if (!connected) toast("连接已断开，请稍后重试");
-  else if (activeId) socket.send(build(activeId));
+  const { activeId } = store.getState();
+  if (activeId) sendOnline(build(activeId));
+}
+
+function sendOnline(message: ClientMessage): boolean {
+  const { connected } = store.getState();
+  if (connected) socket.send(message);
+  else toast("连接已断开，请稍后重试");
+  return connected;
 }
 
 function handleSend(): void {
@@ -243,6 +276,7 @@ async function restoreAssets(sessionId: string, assets: StoredAsset[] = []): Pro
 function handleMessage(message: ServerMessage): void {
   const before = store.getState();
   const created = isCreationReceipt(before, message);
+  const copied = findCopiedSession(before, message);
   store.dispatch(message);
 
   switch (message.type) {
@@ -272,6 +306,12 @@ function handleMessage(message: ServerMessage): void {
       if (activeId === message.session_id) sessionSettings.setupSaved(message.meta);
       break;
     }
+    case "session_copied":
+      if (copied) navigate(copied);
+      break;
+    case "dir_picked":
+      if (before.picking && before.picking === before.activeId) sessionSettings.setWorkspaceDir(message.path);
+      break;
     case "session_deleted":
       if (readHash() === message.session_id) history.replaceState(null, "", "#draft");
       break;
@@ -296,6 +336,11 @@ const socket = createSocket({
 
 window.addEventListener("hashchange", () => select(readHash()));
 window.addEventListener("popstate", () => select(readHash()));
+
+// 外部改完 agents.yaml 切回网页即热更新
+window.addEventListener("focus", () => {
+  if (store.getState().connected) socket.send({ type: "reload_agents" });
+});
 
 store.subscribe(render);
 render(store.getState());

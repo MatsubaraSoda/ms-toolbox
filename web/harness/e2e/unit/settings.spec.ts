@@ -1,0 +1,55 @@
+import { expect, test } from "@playwright/test";
+import { applyPreset, exclusiveShell, initialConfig } from "../../src/agent-preset";
+import type { ServerMessage, SessionConfig } from "../../src/protocol";
+import { findCopiedSession, initialState, reduce, type Action, type State } from "../../src/store";
+
+const config: SessionConfig = { effort: "low", workspace_dir: "w", model: "m", provider: "p", tools: ["read"], system_prompt: "s" };
+const meta = { ...config, id: "a", title: "A" };
+const sessions = [{ id: "a", title: "A" }];
+const loaded: ServerMessage = {
+  type: "session_loaded", session_id: "a", meta, messages: [], sessions, draft: null, draft_seq: 0, queue: [],
+};
+const run = (state: State, ...actions: Action[]) => actions.reduce(reduce, state);
+const inA = run(initialState, { type: "select", id: "a" }, loaded);
+const failed: ServerMessage = { type: "workspace_error", message: "文件夹不存在" };
+
+test("预设只覆盖已声明字段，遵守 effort 锁定与终端互斥", () => {
+  expect(applyPreset(config, { name: "x", model: "n", provider: "" })).toEqual({ ...config, model: "n", provider: "" });
+  expect(applyPreset(config, { name: "x", effort: "high" }, { locked: true }).effort).toBe("low");
+  expect(applyPreset(config, { name: "x", effort: "" }, { forbidDefault: true }).effort).toBe("low");
+  expect(applyPreset(config, { name: "x", tools: ["pwsh", "bash"] }).tools).toEqual(["pwsh"]);
+  expect(exclusiveShell(["pwsh", "bash"], "bash")).toEqual(["bash"]);
+  expect(initialConfig([{ name: "1", model: "first" }, { name: "2", model: "second" }]).model).toBe("first");
+});
+
+test("复制：认出副本而非同时出现的其他会话", () => {
+  const state = run(inA, { type: "copy", sessionId: "a" });
+  const reply: ServerMessage = {
+    type: "session_copied", sessions: [{ id: "child", title: "子任务" }, { id: "b", title: "A (1)" }, ...sessions],
+  };
+  expect(findCopiedSession(state, reply)).toBe("b");
+  expect(reduce(state, reply).copying).toBeUndefined();
+  expect(findCopiedSession(inA, reply)).toBeUndefined();
+});
+
+test("删除当前会话回到 #draft，删除其他会话不切换", () => {
+  const gone = run(inA, { type: "session_deleted", session_id: "a", sessions: [] });
+  expect(gone.activeId).toBeNull();
+  expect(gone.loaded.a).toBeUndefined();
+  expect(run(inA, { type: "session_deleted", session_id: "z", sessions }).activeId).toBe("a");
+});
+
+test("workspace_error 归属发起方，不丢草稿", () => {
+  const saved = run(inA, { type: "save_config", sessionId: "a" }, failed);
+  expect(saved.workspaceError).toEqual({ sessionId: "a", message: "文件夹不存在" });
+  expect(saved.loaded.a.meta).toBe(inA.loaded.a.meta);
+  const created = run(initialState, { type: "new_config", config }, { type: "submit", clientId: "k" }, failed);
+  expect(created).toMatchObject({ newConfig: config, pending: [], workspaceError: { sessionId: null } });
+});
+
+test("目录选择：只有 #draft 的结果写入草稿配置", () => {
+  const picked: ServerMessage = { type: "dir_picked", path: "D:/x" };
+  const draft = run(initialState, { type: "pick", sessionId: null }, { type: "select", id: "a" }, picked);
+  expect(draft.newConfig?.workspace_dir).toBe("D:/x");
+  expect(run(inA, { type: "pick", sessionId: "a" }, picked).newConfig).toBeNull();
+});
