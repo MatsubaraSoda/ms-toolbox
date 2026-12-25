@@ -126,7 +126,7 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web_se
 - **`catalog.py`（OpenRouter 模型目录与定价/涨价悬崖元数据缓存）**
   零循环依赖，进程级缓存 OpenRouter `/api/v1/models`（输入模态、上下文窗口、每 1M 定价、长上下文涨价悬崖与去噪简介）及 `/endpoints` 端点级折扣与悬崖，对外区分零 IO 只读 `peek_*` 与按需联网加载 `ensure_model_catalog` / `load_*` / `get_model_modalities`。
 - **`llm.py`（大模型 HTTP / SSE 传输层与流式组装）**
-  向上游屏蔽流式与非流式接口差异，对外统一提供 `fetch_llm(request_body, on_delta)`（流式时经 `StreamAssembler` 拼装响应并回调思考、正文与工具调用增量；连接超时 15s、读取超时 180s；流式响应提前断开且无结束标志时抛 `ConnectionError`）与历史图片内存降级函数 `strip_unsupported_images()`。
+  向上游屏蔽流式与非流式接口差异，对外统一提供 `fetch_llm(request_body, on_delta)`（流式时经 `StreamAssembler` 拼装响应并回调思考、正文与工具调用增量；连接超时 15s、有效数据帧超时 180s——空行与 `: OPENROUTER PROCESSING` 心跳不重置超时；主动取消或超时退出时在 `iter_sse_chunks` 与 `finally` 立即对底层套接字执行 `shutdown(SHUT_RDWR)` + `response.close()` 释放上游连接；提前断开且无结束标志时抛 `ConnectionError`）与历史图片内存降级函数 `strip_unsupported_images()`。
 - **`session.py`（纯同步会话存档管理）**
   不依赖异步事件循环与网络通信，纯粹负责本地 `sessions/{session_id}/` 下三件套存档与双轨状态维护（见 [会话存档与双轨消息契约](./session.md)）：包括会话增删改查、配置同步、附件落盘、`pwsh_outputs/` 与 `bash_outputs/` 路径管理、原始流水与错误留痕、安全中断块读写及 `rewind_to` 双轨回溯截断。
 - **`tools/`（自动 Schema 解析与 8 大内置工具实现）**

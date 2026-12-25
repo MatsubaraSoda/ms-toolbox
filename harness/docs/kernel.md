@@ -43,7 +43,7 @@
 
 单次循环受全局 `config.yaml` 中的 `max_steps` 控制（留空默认 `5`，设为 `0` 则无限循环）。进入主循环发送网络请求前，先读取 `max_steps` 并在工作线程中执行 `build_request(session)`（已纳入主 `CancelledError` 保护范围：若在拉取模态列表等前置校验阶段被手动停止，同样会对称写入 `{"type": "interrupt", "reason": "stopped"}` 并落盘广播）；若 `config.yaml` 损坏、模型名无效或终端工具互斥校验未通过，直接写入 `error.txt` 并在 UI 轨追加 `{"type": "interrupt", "reason": "error", "detail": str(e)}` 提前返回（不浪费任何 API 请求）。通过前置校验后，每步严格遵循以下顺序：
 
-请求超时（连接 15s、读取 180s）或流式响应提前 EOF（未收到 `data: [DONE]`、无 `error` 且无 `finish_reason`）时 `fetch_llm()` 抛异常，半截回复不落盘，按下述异常流程按瞬态故障处理（见 §2.3），半截回复绝不落盘。
+请求超时（连接 15s、读取/有效非心跳数据帧间隔 180s——流式主协程对 `queue.get()` 施加 `asyncio.wait_for` 超时，防止上游持续发送 `: OPENROUTER PROCESSING` 等空心跳无限续命）或流式响应提前 EOF（未收到 `data: [DONE]`、无 `error` 且无 `finish_reason`）时 `fetch_llm()` 抛异常，半截回复不落盘，按下述异常流程按瞬态故障处理（见 §2.3）。无论是流式有效数据超时还是用户主动 `Stop` 取消，`_fetch_stream()` 的 `finally` 都会立即置位 `stop_event`（`iter_sse_chunks` 每行开头优先检查，早于空行与心跳过滤）并对底层响应执行 TCP `shutdown(SHUT_RDWR)` + `response.close()`，秒级释放上游 `in-flight` 连接与额度。
 
 1. **原始流水先行落盘**：调用 `fetch_llm()` 拿到响应后，第一时间执行 `session.save_http(request_body, response_body)` 写入 `http_logs/00001.json`，避免后续字段解析报错导致丢失上游现场。
 2. **三级响应验货**：依次拦截顶层 `error`（如 429 限流、401 鉴权失败）、`choices[0]` 中途断流错误（如上游 502），并提前对所有 `tool_calls` 执行 `json.loads` 校验参数合法性。任一环节异常均写入 `error.txt`；不可重试或自动重试耗尽时在 UI 轨末尾追加 `{"type": "interrupt", "reason": "error", "detail": ...}` 暂停循环。

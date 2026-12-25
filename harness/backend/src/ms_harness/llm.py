@@ -1,7 +1,9 @@
 """大模型 HTTP / SSE 传输层：统一封装流式与非流式请求、SSE 拼装与纯文本图像降级。"""
 
+import _socket
 import asyncio
 import json
+import socket
 import threading
 import time
 
@@ -40,12 +42,19 @@ def strip_unsupported_images(messages: list[dict], supports_image: bool) -> list
     return result
 
 
-def iter_sse_chunks(lines, state: dict | None = None):
+def iter_sse_chunks(
+    lines,
+    state: dict | None = None,
+    stop_event: threading.Event | None = None,
+):
     """过滤空行、心跳注释与结束符，逐个产出解析后的 chunk 字典。
 
+    每读一行开头即检查 stop_event（早于空行与 `:` 心跳过滤），确保取消后不再被纯心跳流挂住。
     读到结束符 `data: [DONE]` 时置 state["done"]，供调用方识别流是否完整。
     """
     for line in lines:
+        if stop_event is not None and stop_event.is_set():
+            break
         if not line or line.startswith(":"):
             continue
         if line == "data: [DONE]":
@@ -205,6 +214,49 @@ async def _fetch_non_stream(url: str, headers: dict, request_body: dict) -> dict
         }}
 
 
+def _close_stream_response(response) -> None:
+    """安全且立即切断流式响应底层连接。
+
+    Windows 下 `BufferedReader` 持有底层 SocketIO 的 `_io_refs` 与读锁：当后台线程阻塞在
+    `socket.recv()` 时，直接调 `response.close()` 或 `socket.close()` 会因 `_io_refs > 0`
+    与读锁竞争而被迫等到整个 `LLM_TIMEOUT[1]` 超时。此处先通过 `_socket.socket` 对底层真实
+    TCP/TLS 套接字执行 `shutdown(SHUT_RDWR)` + `close()`（立即向远端发 FIN 释放 OpenRouter
+    in-flight 额度并物理关闭 fd 唤醒阻塞中的 `recv()`），再调用 `response.close()` 回收资源。
+    对已关闭连接或测试替身全程静默容错。
+    """
+    raw = getattr(response, "raw", None)
+    if raw is not None:
+        sock = None
+        sock_shutdown = getattr(raw, "_sock_shutdown", None)
+        if sock_shutdown is not None:
+            sock = getattr(sock_shutdown, "__self__", None)
+        if sock is None:
+            fp = getattr(raw, "_fp", None)
+            sock = getattr(getattr(getattr(fp, "fp", None), "raw", None), "_sock", None)
+        if sock is None:
+            sock = getattr(getattr(raw, "_connection", None), "sock", None)
+        if isinstance(sock, socket.socket):
+            try:
+                # 直接调用底层 _socket.socket 方法，避免 SSLSocket.shutdown 改写 _sslobj
+                # 以及 socket.socket.close 因 _io_refs > 0 推迟物理 closesocket
+                _socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                _socket.socket.close(sock)
+            except OSError:
+                pass
+        elif callable(sock_shutdown):
+            try:
+                sock_shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+    try:
+        response.close()
+    except Exception:
+        pass
+
+
 async def _fetch_stream(url: str, headers: dict, request_body: dict, on_delta=None) -> dict:
     """流式请求：边读 SSE 帧边通过回调推送增量，结束后拼回完整 response_body"""
     body = {
@@ -216,29 +268,55 @@ async def _fetch_stream(url: str, headers: dict, request_body: dict, on_delta=No
     queue = asyncio.Queue()
     loop = asyncio.get_running_loop()
     stop_event = threading.Event()
+    response_lock = threading.Lock()
+    active_response = [None]
     stream_state = {"done": False}
+    read_timeout = LLM_TIMEOUT[1] if isinstance(LLM_TIMEOUT, tuple) else LLM_TIMEOUT
+
+    def enqueue(item):
+        if stop_event.is_set():
+            return
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, item)
+        except RuntimeError:
+            # 事件循环已关闭（调用方已退出）
+            pass
 
     def pump_sse():
         try:
             with requests.post(
                 url, json=body, headers=headers, stream=True, timeout=LLM_TIMEOUT
             ) as response:
-                response.encoding = "utf-8"
-                if not response.ok:
-                    loop.call_soon_threadsafe(queue.put_nowait, _http_error_body(response))
-                else:
-                    for chunk in iter_sse_chunks(response.iter_lines(decode_unicode=True), stream_state):
-                        if stop_event.is_set():
-                            break
-                        loop.call_soon_threadsafe(queue.put_nowait, chunk)
-            loop.call_soon_threadsafe(queue.put_nowait, None)
+                with response_lock:
+                    if stop_event.is_set():
+                        # 响应头返回前主协程已取消或超时，立即退出 with 块触发 response.close()
+                        return
+                    active_response[0] = response
+                try:
+                    response.encoding = "utf-8"
+                    if not response.ok:
+                        enqueue(_http_error_body(response))
+                    else:
+                        for chunk in iter_sse_chunks(
+                            response.iter_lines(decode_unicode=True),
+                            stream_state,
+                            stop_event,
+                        ):
+                            if stop_event.is_set():
+                                break
+                            enqueue(chunk)
+                finally:
+                    with response_lock:
+                        active_response[0] = None
+            enqueue(None)
         except json.JSONDecodeError as e:
-            # 连接在某一帧中间被掐断
-            loop.call_soon_threadsafe(
-                queue.put_nowait, ConnectionError(f"上游流式数据不完整：{e}")
-            )
+            if not stop_event.is_set():
+                # 连接在某一帧中间被掐断
+                enqueue(ConnectionError(f"上游流式数据不完整：{e}"))
         except Exception as e:
-            loop.call_soon_threadsafe(queue.put_nowait, e)
+            # 主动断连/取消期间关闭底层连接引发的读异常属预期行为，不再入队或刷屏
+            if not stop_event.is_set():
+                enqueue(e)
 
     threading.Thread(target=pump_sse, daemon=True).start()
 
@@ -247,7 +325,10 @@ async def _fetch_stream(url: str, headers: dict, request_body: dict, on_delta=No
 
     try:
         while True:
-            chunk = await queue.get()
+            try:
+                chunk = await asyncio.wait_for(queue.get(), timeout=read_timeout)
+            except asyncio.TimeoutError:
+                raise TimeoutError("上游流式响应超时（长时间未收到有效数据帧）") from None
             if chunk is None:
                 break
             if isinstance(chunk, Exception):
@@ -280,7 +361,12 @@ async def _fetch_stream(url: str, headers: dict, request_body: dict, on_delta=No
                                 "delta": (tc.get("function") or {}).get("arguments") or "",
                             })
     finally:
-        stop_event.set()
+        with response_lock:
+            stop_event.set()
+            resp_to_close = active_response[0]
+            active_response[0] = None
+        if resp_to_close is not None:
+            _close_stream_response(resp_to_close)
 
     # 走到这里说明并非本地停止（那会抛 CancelledError）：既无结束标志也无错误，即上游提前断流
     if not (stream_state["done"] or assembler.error is not None or assembler.finish_reason):
