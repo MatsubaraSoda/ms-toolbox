@@ -106,19 +106,27 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web_se
 - **`config.py`（配置、Agent 预设与 Subagent 模型表加载）**
   管理数据根目录（默认 `ms-harness`）下的 `config.yaml`（含 `get_shell_max_output_chars()` 与 `get_handoff_tokens()`）、`agents.yaml`、`subagents.yaml`（直接以 `model` 为键动态读取）与 `sessions/`，并提供 `open_harness_dir()`。YAML 读写线程安全（`RLock` + 每次新建 `YAML()` 实例），回写采用临时文件原子替换。
 - **`handoff.py`（硅碳同构自动会话接力核心）**
-  实现智能生效水位计算（`compute_effective_handoff_limit`：结合 `handoff_tokens`、`llm.peek_pricing_cliff` 的 `85%` 与 `llm.peek_context_length` 的 `80%`）、越线续聊防死循环棘轮（`compute_active_handoff_limit`）、确定性 `read`/`write`/`edit` 文件足迹提取（`extract_file_operations`），以及花费 `$0` 静态克隆预装首轮闭合交接上下文的 `create_handoff_session()`。
+  实现智能生效水位计算（`compute_effective_handoff_limit`：结合 `handoff_tokens`、`catalog.peek_pricing_cliff` 的 `85%` 与 `catalog.peek_context_length` 的 `80%`）、越线续聊防死循环棘轮（`compute_active_handoff_limit`）、确定性 `read`/`write`/`edit` 文件足迹提取（`extract_file_operations`），以及花费 `$0` 静态克隆预装首轮闭合交接上下文的 `create_handoff_session()`。
 - **`main.py`（极简命令行入口）**
   解析 `--port` 命令行参数并按需启动 `webui.start_webui(port)`。
-- **`kernel.py`（核心 Agent 循环与全局调度中枢）**
-  系统唯一运行中枢（详细调度原语、取消穿透与状态广播见 [内核调度与执行循环契约](./kernel.md)）。集中维护活跃会话表 `running_tasks`，进入循环前通过 `build_request()` 完成模型模态校验与终端互斥检查，发请求前通过 `strip_unsupported_images()` 对纯文本模型执行内存图像块动态降级，并通过 `run_agent_loop()` 驱动 ReAct 循环与状态广播。
+- **`kernel.py`（全局多会话调度中枢）**
+  系统唯一运行中枢（详细调度原语、取消穿透与状态广播见 [内核调度与执行循环契约](./kernel.md)）。集中维护全局活跃进程表 `running_tasks`、流式草稿/序号、重试状态、监听器总线、队列唤醒、后台子会话归属结算与 `start`/`stop`/`run` 取消穿透，并通过 `LoopHooks` 驱动 `loop.py`（薄导出 `build_request` 与 `run_agent_loop`）。
+- **`loop.py`（单会话 ReAct 执行引擎）**
+  单向向下依赖、绝不反向导入 `kernel`。实现前置模态/互斥校验与请求壳组装 `build_request()`、瞬态重试步进 `_request_step()`、响应落盘 `_record_assistant_step()`、Cache-Safe 自动交接 `_perform_handoff_step()` 与主循环 `run_agent_loop()`，经由轻量回调钩子 `LoopHooks` 与全局调度层解耦交互。
 - **`queue.py`（会话统一持久化队列）**
   读写 `sessions/{session_id}/queue.json`，承接运行中提交的用户消息与后台通知；安全边界吸纳与 Idle-Wake 规则见 [内核调度契约](./kernel.md) §3.3。
+- **`retry.py`（瞬态故障分级与退避参数）**
+  区分可重试瞬态错误（网络断连、超时、HTTP 408/429/5xx 等）与确定性失败，提供 `UpstreamError`、`is_transient()` 与指数退避 `retry_delay()`。
+- **`tool_stream.py`（工具调用参数流式节流器）**
+  提供 `ToolCallThrottle`，对流式 `tool_calls` 参数增量按 60ms 窗口合并并在首见/名称变化/流结束前立即刷出，与 `stream_lock` 协同保证 `seq` 严格有序。
 - **`webui.py`（单端口 HTTP + WebSocket 服务与 Web 外壳）**
   利用 `websockets` 的 `process_request` 钩子在单端口上同时托管 `webdist/` 前端构建产物、`sessions/{id}/assets/` 会话附件与 WebSocket 通信（详见 [HTTP + WebSocket 通信协议契约](./protocol.md)）；在更新会话配置移除 `bash`、变更工作区或删除会话时自动触发容器回收。
 - **`usage.py`（回合用量汇总）**
   纯函数 `accumulate_usage()`，把单步 LLM 响应累加进 assistant 消息的 `usage`（口径见 [会话存档与双轨消息契约](./session.md) §3.3）。
-- **`llm.py`（大模型 HTTP 通信、SSE 流式组装与模型目录缓存）**
-  向上游屏蔽流式与非流式接口差异，对外统一提供 `fetch_llm(request_body, on_delta)`（流式时回调思考、正文与工具调用增量，后者经 `tool_stream.py` 节流；连接超时 15s、读取超时 180s；流式响应提前断开且无结束标志时抛 `ConnectionError`）；同时维护 OpenRouter `/api/v1/models` 进程级输入模态缓存 `get_model_modalities()`（未命中刷新后仍无此模型则直接报错拦截）与历史图片内存降级函数 `strip_unsupported_images()`。
+- **`catalog.py`（OpenRouter 模型目录与定价/涨价悬崖元数据缓存）**
+  零循环依赖，进程级缓存 OpenRouter `/api/v1/models`（输入模态、上下文窗口、每 1M 定价、长上下文涨价悬崖与去噪简介）及 `/endpoints` 端点级折扣与悬崖，对外区分零 IO 只读 `peek_*` 与按需联网加载 `ensure_model_catalog` / `load_*` / `get_model_modalities`。
+- **`llm.py`（大模型 HTTP / SSE 传输层与流式组装）**
+  向上游屏蔽流式与非流式接口差异，对外统一提供 `fetch_llm(request_body, on_delta)`（流式时经 `StreamAssembler` 拼装响应并回调思考、正文与工具调用增量；连接超时 15s、读取超时 180s；流式响应提前断开且无结束标志时抛 `ConnectionError`）与历史图片内存降级函数 `strip_unsupported_images()`。
 - **`session.py`（纯同步会话存档管理）**
   不依赖异步事件循环与网络通信，纯粹负责本地 `sessions/{session_id}/` 下三件套存档与双轨状态维护（见 [会话存档与双轨消息契约](./session.md)）：包括会话增删改查、配置同步、附件落盘、`pwsh_outputs/` 与 `bash_outputs/` 路径管理、原始流水与错误留痕、安全中断块读写及 `rewind_to` 双轨回溯截断。
 - **`tools/`（自动 Schema 解析与 8 大内置工具实现）**

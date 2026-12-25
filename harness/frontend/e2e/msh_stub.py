@@ -2,9 +2,9 @@
 
 import os
 
-from ms_harness import llm
+from ms_harness import catalog
 from ms_harness.main import run
 
-llm.OPENROUTER_MODELS_URL = os.environ["E2E_MODELS_URL"]
-llm._uses_model_catalog = lambda: True
+catalog.OPENROUTER_MODELS_URL = os.environ["E2E_MODELS_URL"]
+catalog._uses_model_catalog = lambda: True
 run()

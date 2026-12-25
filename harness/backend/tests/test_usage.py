@@ -6,7 +6,7 @@ import pytest
 from websockets.asyncio.client import connect as ws_connect
 from websockets.asyncio.server import serve as ws_serve
 
-from ms_harness import kernel, llm, webui
+from ms_harness import catalog, kernel, llm, webui
 from ms_harness.session import Session
 from ms_harness.usage import accumulate_usage
 
@@ -139,30 +139,30 @@ class _CatalogResponse:
 
 def test_context_length_priority_and_cache(monkeypatch):
     calls = []
-    monkeypatch.setattr(llm.requests, "get", lambda *a, **k: calls.append(1) or _CatalogResponse())
-    assert llm.peek_context_length("routed") is None
-    assert llm.context_length_pending("routed")
+    monkeypatch.setattr(catalog.requests, "get", lambda *a, **k: calls.append(1) or _CatalogResponse())
+    assert catalog.peek_context_length("routed") is None
+    assert catalog.context_length_pending("routed")
 
-    assert llm.load_context_length("routed") == 500000
-    assert llm.load_context_length("alias") == 2000000
-    assert llm.load_context_length("no-top") == 8000
-    assert llm.load_context_length("unknown-window") is None
-    assert not llm.context_length_pending("unknown-window")
+    assert catalog.load_context_length("routed") == 500000
+    assert catalog.load_context_length("alias") == 2000000
+    assert catalog.load_context_length("no-top") == 8000
+    assert catalog.load_context_length("unknown-window") is None
+    assert not catalog.context_length_pending("unknown-window")
     assert len(calls) == 1
 
 
 def test_context_length_offline_or_foreign_url_is_none(monkeypatch):
     def offline(*args, **kwargs):
-        raise llm.requests.ConnectionError("offline")
+        raise catalog.requests.ConnectionError("offline")
 
-    monkeypatch.setattr(llm.requests, "get", offline)
-    assert llm.load_context_length("some/model") is None
+    monkeypatch.setattr(catalog.requests, "get", offline)
+    assert catalog.load_context_length("some/model") is None
 
-    llm.MODEL_CONTEXT_LENGTHS["m"] = 100
-    monkeypatch.setattr(llm, "get_harness_config", lambda: {"url": "http://127.0.0.1:1/v1"})
-    assert llm.peek_context_length("m") is None
-    assert llm.load_context_length("some/model") is None
-    assert not llm.context_length_pending("some/model")
+    catalog.MODEL_CONTEXT_LENGTHS["m"] = 100
+    monkeypatch.setattr(catalog, "get_harness_config", lambda: {"url": "http://127.0.0.1:1/v1"})
+    assert catalog.peek_context_length("m") is None
+    assert catalog.load_context_length("some/model") is None
+    assert not catalog.context_length_pending("some/model")
 
 
 async def _recv_type(ws, msg_type: str) -> dict:
@@ -190,8 +190,8 @@ def _with_ws(case):
 
 def test_ws_snapshots_carry_context_length(make_session, tmp_path):
     session = make_session()
-    llm.MODEL_CONTEXT_LENGTHS["test-model"] = 200000
-    llm.MODEL_CONTEXT_LENGTHS["test-subagent"] = 64000
+    catalog.MODEL_CONTEXT_LENGTHS["test-model"] = 200000
+    catalog.MODEL_CONTEXT_LENGTHS["test-subagent"] = 64000
 
     async def case(ws):
         await ws.send(json.dumps({"type": "load_session", "session_id": session.id}))
@@ -207,7 +207,7 @@ def test_ws_snapshots_carry_context_length(make_session, tmp_path):
 
 def test_ws_cold_cache_pushes_context_length_later(make_session, monkeypatch):
     session = make_session(model="routed")
-    monkeypatch.setattr(llm.requests, "get", lambda *a, **k: _CatalogResponse())
+    monkeypatch.setattr(catalog.requests, "get", lambda *a, **k: _CatalogResponse())
 
     async def case(ws):
         await ws.send(json.dumps({"type": "load_session", "session_id": session.id}))

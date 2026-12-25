@@ -1,4 +1,4 @@
-/** 后端 WebSocket 协议与存档结构（事实来源：harness/webui.py、kernel.py、session.py） */
+/** 后端 WebSocket 协议与存档结构（事实来源：harness/backend/src/ms_harness/{webui,kernel,session}.py） */
 
 export type Effort = "" | "max" | "xhigh" | "high" | "medium" | "low" | "minimal" | "none";
 

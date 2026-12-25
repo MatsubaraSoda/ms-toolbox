@@ -10,7 +10,7 @@ from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Response
 
-from ms_harness import kernel, llm, queue
+from ms_harness import catalog, kernel, queue
 from ms_harness.config import (
     get_agents,
     get_sessions_dir,
@@ -180,14 +180,14 @@ async def receive_from_frontend(websocket):
 def _model_context_meta(model: str, provider: str = "") -> dict:
     """汇总前端上下文圆环所需的模型窗口、自动交接生效水位与长上下文涨价悬崖"""
     return {
-        "context_length": llm.peek_context_length(model),
+        "context_length": catalog.peek_context_length(model),
         "handoff_limit": compute_effective_handoff_limit(model, provider),
-        "pricing_cliff": llm.peek_pricing_cliff(model, provider),
+        "pricing_cliff": catalog.peek_pricing_cliff(model, provider),
     }
 
 
 async def _broadcast_context_length(session_id: str, model: str, provider: str = ""):
-    length = await asyncio.to_thread(llm.load_context_length, model)
+    length = await asyncio.to_thread(catalog.load_context_length, model)
     if length is not None:
         await broadcast_to_frontend({
             "type": "context_length",
@@ -195,7 +195,7 @@ async def _broadcast_context_length(session_id: str, model: str, provider: str =
             "model": model,
             "context_length": length,
             "handoff_limit": compute_effective_handoff_limit(model, provider),
-            "pricing_cliff": llm.peek_pricing_cliff(model, provider),
+            "pricing_cliff": catalog.peek_pricing_cliff(model, provider),
         })
 
 
@@ -203,7 +203,7 @@ def _warm_context_length(session: Session):
     """快照里的 context_length 只读缓存；缓存未热时后台拉取，拿到后另行广播，绝不阻塞会话加载"""
     model = session.meta.get("model", "")
     provider = session.meta.get("provider", "")
-    if llm.context_length_pending(model):
+    if catalog.context_length_pending(model):
         task = asyncio.create_task(_broadcast_context_length(session.id, model, provider))
         _catalog_tasks.add(task)
         task.add_done_callback(_catalog_tasks.discard)

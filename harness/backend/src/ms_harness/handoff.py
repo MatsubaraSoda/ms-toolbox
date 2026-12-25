@@ -9,7 +9,7 @@
 import json
 import re
 
-from ms_harness import llm
+from ms_harness import catalog
 from ms_harness.config import (
     DEFAULT_HANDOFF_TOKENS,
     get_handoff_tokens,
@@ -80,11 +80,11 @@ def compute_effective_handoff_limit(
         return 0
 
     candidates = [base]
-    cliff = llm.peek_pricing_cliff(model_id, provider)
+    cliff = catalog.peek_pricing_cliff(model_id, provider)
     if cliff is not None and cliff > 0:
         candidates.append(int(cliff * PRICING_CLIFF_RATIO))
 
-    ctx_len = llm.peek_context_length(model_id)
+    ctx_len = catalog.peek_context_length(model_id)
     if ctx_len is not None and ctx_len > 0:
         candidates.append(int(ctx_len * CONTEXT_LENGTH_RATIO))
 
@@ -111,7 +111,7 @@ def compute_active_handoff_limit(
         return base_limit
 
     target = initial_ctx + RATCHET_STEP_TOKENS
-    ctx_len = llm.peek_context_length(model_id)
+    ctx_len = catalog.peek_context_length(model_id)
     if ctx_len is not None and ctx_len > 0:
         cap = max(initial_ctx + RATCHET_MIN_HEADROOM, int(ctx_len * RATCHET_WINDOW_RATIO))
         target = min(target, cap)

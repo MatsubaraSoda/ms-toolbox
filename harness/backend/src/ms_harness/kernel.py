@@ -1,28 +1,21 @@
+"""全局多会话调度中枢：活跃进程表、草稿/重试/监听器总线、队列唤醒、后台归属结算与取消穿透。
+
+单会话 ReAct 循环引擎位于 ms_harness.loop，本模块通过 LoopHooks 回调注入状态交互，
+并薄导出 build_request / run_agent_loop 供外壳与测试直接调用。
+"""
+
 import asyncio
 import functools
 import inspect
-import json
-import time
 import traceback
 
-from ms_harness import llm, queue, retry
-from ms_harness.config import get_harness_config
-from ms_harness.handoff import (
-    HANDOFF_CANCELLED_TOOL_RESULT,
-    HANDOFF_SUMMARY_PROMPT,
-    compute_active_handoff_limit,
-    create_handoff_session,
-    get_session_context_tokens,
-)
-from ms_harness.llm import (
-    fetch_llm,
-    get_model_modalities,
-    strip_unsupported_images,
+from ms_harness import queue
+from ms_harness.loop import (
+    LoopHooks,
+    build_request,
+    run_agent_loop as _run_agent_loop,
 )
 from ms_harness.session import Session, make_default_title
-from ms_harness.tool_stream import ToolCallThrottle
-from ms_harness.tools.utils import ToolError, ToolResult
-from ms_harness.usage import accumulate_usage
 
 # 全局活跃会话进程表（session_id -> asyncio.Task）
 running_tasks: dict[str, asyncio.Task] = {}
@@ -402,16 +395,6 @@ def _mark_stopped(session: Session) -> bool:
     return True
 
 
-def _is_resumable(session: Session) -> bool:
-    """未吸纳到任何队列项时，判断是否仍有可请求的内容（排队项可能在启动前已被撤回）"""
-    if not session.api_messages or not session.ui_messages:
-        return False
-    if session.ui_messages[-1]["role"] != "assistant" or session.get_interrupt() is not None:
-        return False
-    last = session.api_messages[-1]
-    return last["role"] != "assistant" or bool(last.get("tool_calls"))
-
-
 def is_running(session_id: str) -> bool:
     """判断指定会话当前是否正在运行中"""
     return session_id in running_tasks
@@ -441,577 +424,41 @@ def stop(session_id: str):
             waiter.set_result(None)
 
 
-def build_request(session: Session) -> tuple[dict, dict, bool]:
-    """根据当前会话 meta 配置，校验模型模态能力并动态组装请求体外壳与工具映射表"""
-    from ms_harness.tools import build_tools
+def _make_loop_hooks(session_id: str) -> LoopHooks:
+    """为指定会话构造注入单会话执行循环的全局状态回调集合"""
 
-    meta = session.meta
-    model_id = meta["model"]
-    modalities = get_model_modalities(model_id)
-    supports_image = "image" in modalities
+    def record_delta(block_type: str, delta: str | dict) -> int:
+        draft = _session_drafts.setdefault(session_id, {"thought": "", "text": ""})
+        if block_type == "tool_call":
+            _merge_tool_call(draft, delta)
+        elif block_type in draft:
+            draft[block_type] += delta
+        return _next_seq(session_id)
 
-    body = {"model": model_id}
+    def keep_draft_tool_calls(has_tool_calls: bool):
+        calls = (_session_drafts.get(session_id) or {}).get("tool_calls", [])
+        _keep_draft_tool_calls(session_id, calls if has_tool_calls else [])
 
-    if "openrouter.ai" in get_harness_config()["url"]:
-        body["session_id"] = session.id
-        if meta["provider"]:
-            body["provider"] = {
-                "order": [meta["provider"]],
-                "allow_fallbacks": False,
-            }
-        baseline_effort = meta.get("baseline_effort", "")
-        if baseline_effort:
-            body["reasoning"] = {"effort": baseline_effort}
-        # Anthropic Claude 显式缓存特别处理：
-        # 与 OpenAI / Gemini 默认自动开启隐式缓存不同，Claude 全系列（含 Anthropic 官方、Google Vertex、
-        # Bedrock、Azure 等渠道）默认关闭缓存，必须显式声明 cache_control 才会写入并复用前缀 KV 缓存。
-        # OpenRouter 支持专门针对 Claude 模型（含 ~anthropic/ 动态别名）在请求体顶层注入 cache_control，
-        # 由网关自动将断点打在末尾可缓存块上并随多轮对话推进（默认 5 分钟 TTL，不污染通用 api_messages）。
-        if model_id.lstrip("~").startswith("anthropic/"):
-            body["cache_control"] = {"type": "ephemeral"}
-
-    tools, tool_map = build_tools(
-        tool_names=meta["tools"],
-        container_id=session.id,
-        pwsh_outputs_dir=session.pwsh_outputs_dir,
-        bash_outputs_dir=session.bash_outputs_dir,
-        workspace_dir=meta["workspace_dir"],
-        model_id=model_id,
-        supports_image=supports_image,
+    return LoopHooks(
+        record_delta=record_delta,
+        clear_draft=functools.partial(_clear_draft, session_id),
+        keep_draft_tool_calls=keep_draft_tool_calls,
+        promote_draft_tool=functools.partial(_promote_draft_tool, session_id),
+        set_retry=functools.partial(_set_retry, session_id),
+        on_queue_change=functools.partial(_notify_queue, session_id),
+        on_user_drained=functools.partial(reset_auto_wakes, session_id),
+        on_session_created=_notify_update,
     )
-    if tools:
-        body["tools"] = tools
-
-    return body, tool_map, supports_image
 
 
-async def _request_step(
-    session: Session, request_body: dict, on_delta=None
-) -> tuple[dict, list[dict], int | None, dict]:
-    """发起一步模型请求并验货，瞬态故障按指数退避自动重试。
-
-    返回 (assistant message, 已解析的工具参数, 思考秒数, response_body)；确定性错误或重试耗尽时抛出最后一次异常。
-    此阶段不写协议轨、不执行工具，重发同一请求是幂等的。
-    """
-    on_delta_takes_seq = _accepts_positional_args(on_delta, 3) if on_delta else False
-    attempt = 0
-
-    while True:
-        thought_start: float | None = None
-        thought_end: float | None = None
-        stream_lock = asyncio.Lock()
-
-        # 草稿与序号只在下发时推进：快照里的 draft 恰好对应 draft_seq，节流缓冲中的内容不会重复
-        async def publish(block_type: str, delta: str | dict):
-            draft = _session_drafts.setdefault(session.id, {"thought": "", "text": ""})
-            if block_type == "tool_call":
-                _merge_tool_call(draft, delta)
-            elif block_type in draft:
-                draft[block_type] += delta
-            seq = _next_seq(session.id)
-
-            if on_delta:
-                if on_delta_takes_seq:
-                    await on_delta(block_type, delta, seq)
-                else:
-                    await on_delta(block_type, delta)
-
-        tool_throttle = ToolCallThrottle(functools.partial(publish, "tool_call"), stream_lock)
-
-        async def wrapped_on_delta(block_type: str, delta: str | dict):
-            nonlocal thought_start, thought_end
-            if not delta:
-                return
-            if llm.STREAM:
-                if block_type == "thought" and thought_start is None:
-                    thought_start = time.monotonic()
-                elif block_type != "thought" and thought_start is not None and thought_end is None:
-                    thought_end = time.monotonic()
-
-            # 重试后重新收到有效流：撤掉重试提示
-            await _set_retry(session.id, None)
-            if block_type == "tool_call":
-                await tool_throttle.feed(delta)
-            else:
-                async with stream_lock:
-                    await publish(block_type, delta)
-
-        try:
-            response_body = await fetch_llm(request_body, on_delta=wrapped_on_delta)
-            await tool_throttle.flush()
-            stream_thought_seconds = response_body.pop("_thought_seconds", None)
-            if thought_start is not None and thought_end is None:
-                thought_end = time.monotonic()
-
-            # 拿到响应后第一时间落盘，防止后续解析字段报错导致丢失现场
-            session.save_http(request_body, response_body)
-
-            # 1. 拦截最外层错误（如 429 限流、401 鉴权失败等）
-            if "error" in response_body:
-                raise retry.upstream_error(response_body["error"])
-
-            # 2. 拦截生成中途错误（如上游 502 断流，错误藏在 choices[0] 里）
-            choice = response_body["choices"][0]
-            if "error" in choice or choice.get("finish_reason") == "error":
-                raise retry.upstream_error(
-                    choice.get("error"), "上游生成中途异常中断", transient_if_unknown=True
-                )
-
-            msg = choice["message"]
-
-            # 3. 先验货：提前解析所有工具参数，防止半截坏 JSON 混入后续的 api_messages 和 UI
-            parsed_args_list = [
-                json.loads(tc["function"]["arguments"])
-                for tc in msg.get("tool_calls") or []
-            ]
-        except Exception as e:
-            await tool_throttle.flush()
-            # 半截流草稿作废（前端收到重试状态时同步丢弃）
-            _clear_draft(session.id)
-            err = traceback.format_exc()
-            print(err)
-            session.save_error(err)
-            if attempt >= retry.MAX_RETRIES or not retry.is_transient(e):
-                await _set_retry(session.id, None)
-                raise
-            attempt += 1
-            await _set_retry(session.id, {"attempt": attempt, "max_attempts": retry.MAX_RETRIES})
-            await retry.sleep(retry.retry_delay(attempt, e))
-            continue
-        finally:
-            tool_throttle.close()
-
-        await _set_retry(session.id, None)
-        seconds = stream_thought_seconds
-        if seconds is None and thought_start is not None and thought_end is not None:
-            seconds = max(1, round(thought_end - thought_start))
-        return msg, parsed_args_list, seconds, response_body
-
-
-async def _perform_handoff_step(
-    session: Session,
-    ui_assistant: dict,
-    request_base: dict,
-    supports_image: bool,
-    on_delta=None,
-):
-    """执行 100% Cache-Safe 单次交接提纯步并静态创建接力新会话。
-
-    铁律：
-    - request_base 字节级不变（不改 tools / system / reasoning / cache_control，绝不加 tool_choice）；
-    - 向 api_messages 持久化追加一条冷静结构化的 role="user" 提纯指令（不污染 ui_messages）；
-    - 仅发起唯一一次 _request_step，绝不中途取消流；
-    - 若顽固模型仍返回 tool_calls，不执行工具、不重发请求，保留 assistant_message（含 reasoning_details）
-      并为每个 tool_call_id 补写合成 role="tool" 拒收消息（UI 记 status="cancelled"）合法闭合协议轨；
-    - 静态创建接力新会话、通知外壳新会话诞生，并在原会话末尾追加 handoff 中断块。
-    """
-    session.api_messages.append({
-        "role": "user",
-        "content": [{"type": "text", "text": HANDOFF_SUMMARY_PROMPT}],
-    })
-    session.save_messages()
-
-    api_messages = strip_unsupported_images(session.api_messages, supports_image)
-    request_body = {
-        **request_base,
-        "messages": [
-            {"role": "system", "content": session.meta["system_prompt"]},
-            *api_messages,
-        ],
-    }
-
-    try:
-        msg, parsed_args_list, thought_seconds, response_body = await _request_step(
-            session, request_body, on_delta
-        )
-    except Exception as e:
-        ui_assistant["blocks"].append({
-            "type": "interrupt",
-            "reason": "error",
-            "detail": str(e),
-        })
-        return
-
-    assistant_message = {
-        "role": "assistant",
-        "content": msg["content"],
-    }
-    if msg.get("tool_calls"):
-        assistant_message["tool_calls"] = msg["tool_calls"]
-    if msg.get("reasoning_details"):
-        assistant_message["reasoning_details"] = msg["reasoning_details"]
-
-    session.api_messages.append(assistant_message)
-
-    usage = accumulate_usage(
-        ui_assistant.get("usage"), response_body, session.meta.get("provider", "")
+async def run_agent_loop(session: Session, on_delta=None, on_update=None):
+    """薄导出：绑定全局草稿/重试/队列/新会话钩子后驱动单会话 ReAct 循环"""
+    await _run_agent_loop(
+        session,
+        on_delta=on_delta,
+        on_update=on_update,
+        hooks=_make_loop_hooks(session.id),
     )
-    if usage:
-        ui_assistant["usage"] = usage
-
-    if msg.get("reasoning"):
-        thought_block = {
-            "type": "thought",
-            "content": msg["reasoning"],
-        }
-        if llm.STREAM and thought_seconds is not None:
-            thought_block["seconds"] = thought_seconds
-        ui_assistant["blocks"].append(thought_block)
-
-    summary_text = (msg.get("content") or "").strip()
-    if msg.get("content"):
-        ui_assistant["blocks"].append({
-            "type": "text",
-            "content": msg["content"],
-        })
-
-    _clear_draft(session.id)
-
-    # 顽固模型在交接步仍返回 tool_calls：不执行工具、不重发请求，合成拒收消息合法闭合协议轨
-    if "tool_calls" in assistant_message:
-        for tool_call, func_args in zip(assistant_message["tool_calls"], parsed_args_list):
-            call_id = tool_call["id"]
-            session.api_messages.append({
-                "role": "tool",
-                "tool_call_id": call_id,
-                "content": json.dumps(
-                    {"result": HANDOFF_CANCELLED_TOOL_RESULT}, ensure_ascii=False
-                ),
-            })
-            ui_assistant["blocks"].append({
-                "type": "tool",
-                "call_id": call_id,
-                "name": tool_call["function"]["name"],
-                "args": func_args,
-                "result": HANDOFF_CANCELLED_TOOL_RESULT,
-                "status": "cancelled",
-            })
-
-    if not summary_text:
-        prior_texts = [
-            b["content"].strip()
-            for b in ui_assistant["blocks"]
-            if b.get("type") == "text"
-            and isinstance(b.get("content"), str)
-            and b["content"].strip()
-        ]
-        summary_text = prior_texts[-1] if prior_texts else ""
-
-    next_session = create_handoff_session(session, summary_text)
-    await _notify_update(next_session)
-
-    ui_assistant["blocks"].append({
-        "type": "interrupt",
-        "reason": "handoff",
-        "next_session_id": next_session.id,
-        "next_title": next_session.meta["title"],
-    })
-
-
-async def run_agent_loop(
-    session: Session,
-    on_delta=None,
-    on_update=None,
-):
-    ui_assistant: dict | None = None
-    pending_tool_calls: list[tuple[dict, dict]] = []
-    pending_user_content: list[dict] = []
-    active_tool_block: dict | None = None
-
-    async def save_and_update():
-        session.save_messages()
-        if on_update:
-            await on_update()
-
-    step = 0
-
-    async def drain_queue() -> bool:
-        """安全边界吸纳队列。只能在协议轨没有悬空 tool_calls 时调用"""
-        nonlocal ui_assistant, step
-
-        def commit(items: list[dict]):
-            nonlocal ui_assistant
-            ui_assistant = session.add_queued_messages(items)
-
-        items = queue.drain(session.id, commit)
-        if not items:
-            return False
-        if any(item["kind"] == "user" for item in items):
-            step = 0
-            _auto_wakes.pop(session.id, None)
-        await _notify_queue(session.id)
-        if on_update:
-            await on_update()
-        return True
-
-    try:
-        # 边界 (a)：首次请求前吸纳（早于 build_request，因吸纳可能刷新 meta.baseline_effort）
-        if not await drain_queue():
-            if not _is_resumable(session):
-                return
-            ui_assistant = session.ui_messages[-1]
-
-        # 进入主循环与发送网络请求前先校验模型与工具表（如 OpenRouter 模型名存在性、pwsh 与 bash 互斥）；
-        # 校验不通过则直接记录 error 中断并提前返回，不浪费 API 请求
-        try:
-            raw_steps = get_harness_config().get("max_steps")
-            max_steps = 5 if raw_steps in (None, "") else int(raw_steps)
-            request_base, tool_map, supports_image = await asyncio.to_thread(build_request, session)
-        except Exception as e:
-            err = traceback.format_exc()
-            print(err)
-            session.save_error(err)
-            ui_assistant["blocks"].append({
-                "type": "interrupt",
-                "reason": "error",
-                "detail": str(e),
-            })
-            await save_and_update()
-            return
-
-        # build_request 已确保 OpenRouter 目录缓存就绪：据此计算本次循环的生效交接水位（含越线棘轮）
-        initial_ctx = get_session_context_tokens(session)
-        last_context_tokens = initial_ctx
-        active_limit = compute_active_handoff_limit(
-            session.meta.get("model", ""),
-            session.meta.get("provider", ""),
-            initial_ctx=initial_ctx,
-        )
-
-        while True:
-            step += 1
-            api_messages = strip_unsupported_images(session.api_messages, supports_image)
-            request_body = {
-                **request_base,
-                "messages": [
-                    {"role": "system", "content": session.meta["system_prompt"]},
-                    *api_messages,
-                ],
-            }
-
-            try:
-                msg, parsed_args_list, thought_seconds, response_body = await _request_step(
-                    session, request_body, on_delta
-                )
-            except Exception as e:
-                # reason="error": 不可重试的上游报错、自动重试耗尽或工具参数 JSON 解析失败
-                ui_assistant["blocks"].append({
-                    "type": "interrupt",
-                    "reason": "error",
-                    "detail": str(e),
-                })
-                break
-
-            assistant_message = {
-                "role": "assistant",
-                "content": msg["content"],
-            }
-            if msg.get("tool_calls"):
-                assistant_message["tool_calls"] = msg["tool_calls"]
-                pending_tool_calls = list(zip(assistant_message["tool_calls"], parsed_args_list))
-            # 思考模型的防篡改签名回传要求（Anthropic Claude 全渠道 & Google Gemini 的 google-vertex 渠道）：
-            # 当开启思考的模型发起工具调用（tool_calls）时，响应的 reasoning_details 中会附带加密思考签名
-            # （例如 Claude 挂在 reasoning.text 上的 signature 字段，或 Gemini 独立的 reasoning.encrypted 块）。
-            # google-ai-studio/flex 对此校验较宽松，但 Anthropic Claude（含官方与 Vertex 等所有渠道）以及
-            # Gemini 的 google-vertex/global 渠道均强制要求下一轮回传消息历史时必须原封不动带回完整
-            # reasoning_details，否则上游会因签名缺失或校验失败而报错拒收（400 Invalid signature）甚至断开连接。
-            if msg.get("reasoning_details"):
-                assistant_message["reasoning_details"] = msg["reasoning_details"]
-
-            session.api_messages.append(assistant_message)
-
-            # 随本步的块一起落盘广播；之后被中断或报错也保留已产生的消耗
-            usage = accumulate_usage(
-                ui_assistant.get("usage"), response_body, session.meta.get("provider", "")
-            )
-            if usage:
-                ui_assistant["usage"] = usage
-                last_context_tokens = usage["context_tokens"]
-
-            if msg.get("reasoning"):
-                thought_block = {
-                    "type": "thought",
-                    "content": msg["reasoning"],
-                }
-                if llm.STREAM and thought_seconds is not None:
-                    thought_block["seconds"] = thought_seconds
-                ui_assistant["blocks"].append(thought_block)
-
-            if msg.get("content"):
-                ui_assistant["blocks"].append({
-                    "type": "text",
-                    "content": msg["content"],
-                })
-
-            # 思考与正文已进消息块；待执行的工具调用留在草稿里，逐个转正时再移除
-            draft_calls = (_session_drafts.get(session.id) or {}).get("tool_calls", [])
-            _keep_draft_tool_calls(session.id, draft_calls if "tool_calls" in assistant_message else [])
-
-            if "tool_calls" not in assistant_message:
-                # 触发点 B（边界 c）：正常回复已达到水位时，禁止因后台 notification 自动续跑；
-                # 队列无待吸纳的 user 消息则立即趁热缓存执行单次交接步并退出循环
-                if active_limit > 0 and last_context_tokens >= active_limit:
-                    await save_and_update()
-                    if queue.has_user_item(session.id) and await drain_queue():
-                        continue
-                    await _perform_handoff_step(
-                        session, ui_assistant, request_base, supports_image, on_delta
-                    )
-                    break
-                # 边界 (c)：本应结束时队列非空则续跑；仅剩通知且步数用尽时交给收尾唤醒
-                within_limit = max_steps <= 0 or step < max_steps
-                if (within_limit or queue.has_user_item(session.id)) and await drain_queue():
-                    continue
-                break
-
-            await save_and_update()
-            added_tool_chars = 0
-
-            while pending_tool_calls:
-                tool_call, func_args = pending_tool_calls[0]
-                call_id = tool_call["id"]
-                func_name = tool_call["function"]["name"]
-
-                tool_block = {
-                    "type": "tool",
-                    "call_id": call_id,
-                    "name": func_name,
-                    "args": func_args,
-                    "result": "",
-                    "status": "running",
-                }
-                ui_assistant["blocks"].append(tool_block)
-                active_tool_block = tool_block
-                _promote_draft_tool(session.id, tool_call)
-                await save_and_update()
-
-                tool_func = tool_map.get(func_name)
-                if tool_func is None:
-                    available = ", ".join(tool_map.keys()) or "（当前未启用任何工具）"
-                    tool_result = ToolResult(
-                        f"工具 '{func_name}' 不存在或未在当前会话中启用。"
-                        f"当前可用工具：{available}。请核对工具列表后使用合法工具或直接作答。"
-                    )
-                    tool_status = "failed"
-                else:
-                    try:
-                        if inspect.iscoroutinefunction(tool_func):
-                            tool_result = await tool_func(**func_args)
-                        else:
-                            tool_result = await asyncio.to_thread(tool_func, **func_args)
-                        raw = tool_result.result if isinstance(tool_result, ToolResult) else tool_result
-                        tool_status = "failed" if isinstance(raw, ToolError) else "completed"
-                    except Exception:
-                        error_detail = traceback.format_exc()
-                        tool_result = (
-                            f"工具执行报错了！详细堆栈如下：\n{error_detail}\n"
-                            "请分析原因：\n"
-                            "1. 如果是你的参数传错了，请修正参数后重试。\n"
-                            "2. 如果看起来是工具本身的 Python 代码写错了（即 Harness 存在 Bug），"
-                            "请不要重试，直接停止并向我汇报这个 Bug！"
-                        )
-                        tool_status = "failed"
-
-                if not isinstance(tool_result, ToolResult):
-                    tool_result = ToolResult(str(tool_result))
-                tool_result.result = str(tool_result.result)
-
-                tool_block["result"] = tool_result.result
-                tool_block["status"] = tool_status
-                active_tool_block = None
-
-                pending_tool_calls.pop(0)
-                pending_user_content.extend(tool_result.pending_user_content)
-
-                # 避免 OpenRouter 协议转换器误解析纯文本内容：
-                # Gemini 原生接口强制要求工具返回值必须是 JSON 对象（字典）。当直接传入纯字符串且恰好以
-                # "[" 或 "{" 开头（例如读取首行为 [project] 的 pyproject.toml）时，OpenRouter 会误将其
-                # 当作 JSON 数组/对象强行解析，导致文件内容残缺丢失。
-                # 因此在发给模型时统一包裹为合法的 JSON 对象字符串（同时对 OpenAI/Claude 等模型也完全兼容），
-                # 而下方的 ui_assistant 则继续保留原始纯文本以保证前端阅读体验。
-                tool_content = json.dumps({"result": tool_result.result}, ensure_ascii=False)
-                added_tool_chars += len(tool_content)
-                session.api_messages.append({
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "content": tool_content,
-                })
-
-                # 所有 tool 消息闭合后，若本轮有工具请求借道传递多模态内容，统一追加一条 user 消息
-                if not pending_tool_calls and pending_user_content:
-                    session.api_messages.append({
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": "以下是工具加载的多模态附件内容："},
-                            *pending_user_content,
-                        ],
-                    })
-                    pending_user_content.clear()
-
-                await save_and_update()
-
-            # 触发点 A：本轮工具已全部闭合落盘，计入新增工具输出字符估算，优先保护钱包与上下文质量
-            effective_ctx = last_context_tokens + added_tool_chars // 3
-            if active_limit > 0 and effective_ctx >= active_limit:
-                await _perform_handoff_step(
-                    session, ui_assistant, request_base, supports_image, on_delta
-                )
-                break
-
-            if max_steps > 0 and step >= max_steps and not queue.has_user_item(session.id):
-                # reason="max_steps": 本轮工具已执行完毕，但连续循环步数达到 max_steps 上限
-                ui_assistant["blocks"].append({
-                    "type": "interrupt",
-                    "reason": "max_steps",
-                })
-                break
-
-            # 边界 (b)：本轮 tool 消息（及借道 user 消息）已全部落盘
-            await drain_queue()
-
-    except asyncio.CancelledError:
-        _clear_draft(session.id)
-        await _set_retry(session.id, None)
-        stop_msg = "用户手动停止了工具执行"
-        for tool_call, func_args in pending_tool_calls:
-            call_id = tool_call["id"]
-            session.api_messages.append({
-                "role": "tool",
-                "tool_call_id": call_id,
-                "content": json.dumps({"result": stop_msg}, ensure_ascii=False),
-            })
-            if active_tool_block is not None and active_tool_block.get("call_id") == call_id:
-                active_tool_block["result"] = stop_msg
-                active_tool_block["status"] = "cancelled"
-                active_tool_block = None
-            else:
-                ui_assistant["blocks"].append({
-                    "type": "tool",
-                    "call_id": call_id,
-                    "name": tool_call["function"]["name"],
-                    "args": func_args,
-                    "result": stop_msg,
-                    "status": "cancelled",
-                })
-
-        if pending_user_content:
-            session.api_messages.append({
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "以下是工具加载的多模态附件内容："},
-                    *pending_user_content,
-                ],
-            })
-
-        # reason="stopped": 用户手动点击停止按钮取消了正在运行的请求或工具任务
-        ui_assistant["blocks"].append({
-            "type": "interrupt",
-            "reason": "stopped",
-        })
-        await save_and_update()
-        raise
-
-    await save_and_update()
 
 
 def start(session: Session) -> asyncio.Task:
@@ -1141,3 +588,36 @@ async def run(session: Session):
             or Session.load(session.id).get_interrupt() is not None
         ):
             return
+
+
+__all__ = [
+    "MAX_AUTO_WAKES",
+    "add_listener",
+    "add_sync_caller",
+    "background_jobs",
+    "build_request",
+    "clear_session_state",
+    "continue_session",
+    "get_busy_sessions",
+    "get_draft",
+    "get_retry",
+    "get_running_sessions",
+    "has_pending_jobs",
+    "is_ancestor",
+    "is_busy",
+    "is_running",
+    "launch_background",
+    "register_background_job",
+    "release_background_job",
+    "remove_sync_caller",
+    "reset_auto_wakes",
+    "rewind_session",
+    "run",
+    "run_agent_loop",
+    "running_tasks",
+    "start",
+    "stop",
+    "submit",
+    "sync_callers",
+    "withdraw",
+]

@@ -12,7 +12,7 @@ _BOOTSTRAP_MSH_HOME = tempfile.TemporaryDirectory(prefix="msh_test_bootstrap_")
 atexit.register(_BOOTSTRAP_MSH_HOME.cleanup)
 os.environ["MSH_HOME"] = _BOOTSTRAP_MSH_HOME.name
 
-from ms_harness import kernel, llm, retry  # noqa: E402
+from ms_harness import catalog, kernel, llm, retry  # noqa: E402
 from ms_harness.config import get_harness_config  # noqa: E402
 from ms_harness.session import Session  # noqa: E402
 
@@ -123,12 +123,12 @@ def isolated_msh_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     kernel.sync_callers.clear()
 
     # 预先填充默认测试模型模态，避免测试期间向外网请求 OpenRouter /models
-    llm.MODEL_CONTEXT_LENGTHS.clear()
-    llm.MODEL_CATALOG_META.clear()
-    llm.ENDPOINT_META_CACHE.clear()
-    llm.MODEL_MODALITIES.clear()
-    llm.MODEL_MODALITIES["test-model"] = {"text", "image"}
-    llm.MODEL_MODALITIES["test-subagent"] = {"text", "image"}
+    catalog.MODEL_CONTEXT_LENGTHS.clear()
+    catalog.MODEL_CATALOG_META.clear()
+    catalog.ENDPOINT_META_CACHE.clear()
+    catalog.MODEL_MODALITIES.clear()
+    catalog.MODEL_MODALITIES["test-model"] = {"text", "image"}
+    catalog.MODEL_MODALITIES["test-subagent"] = {"text", "image"}
 
     # 初始化隔离目录下的 config.yaml
     get_harness_config()
@@ -143,17 +143,16 @@ def isolated_msh_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         kernel._session_retries.clear()
         kernel.background_jobs.clear()
         kernel.sync_callers.clear()
-        llm.MODEL_MODALITIES.clear()
-        llm.MODEL_CONTEXT_LENGTHS.clear()
-        llm.MODEL_CATALOG_META.clear()
-        llm.ENDPOINT_META_CACHE.clear()
+        catalog.MODEL_MODALITIES.clear()
+        catalog.MODEL_CONTEXT_LENGTHS.clear()
+        catalog.MODEL_CATALOG_META.clear()
+        catalog.ENDPOINT_META_CACHE.clear()
 
 
 @pytest.fixture
 def fake_llm(monkeypatch: pytest.MonkeyPatch) -> FakeLLM:
     """注入可编排的假 fetch_llm。"""
     stub = FakeLLM()
-    monkeypatch.setattr(kernel, "fetch_llm", stub)
     monkeypatch.setattr(llm, "fetch_llm", stub)
     return stub
 

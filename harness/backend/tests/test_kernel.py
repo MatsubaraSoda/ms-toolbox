@@ -7,7 +7,7 @@ import pytest
 from platformdirs import user_config_path
 
 from ms_harness import config as harness_config
-from ms_harness import kernel, llm
+from ms_harness import catalog, kernel
 from ms_harness.config import get_harness_dir, get_sessions_dir
 from ms_harness.session import Session, list_sessions
 
@@ -305,8 +305,7 @@ def test_cancel_during_build_request_writes_stopped_interrupt(
             release_build.wait(timeout=5.0)
             return {"text", "image"}
 
-        monkeypatch.setattr(kernel, "get_model_modalities", blocking_modalities)
-        monkeypatch.setattr(llm, "get_model_modalities", blocking_modalities)
+        monkeypatch.setattr(catalog, "get_model_modalities", blocking_modalities)
 
         session = make_session(prompt="在 build_request 期间停止")
         task = kernel.start(session)

@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from ms_harness import kernel, queue
+from ms_harness import kernel, llm, queue
 from ms_harness.session import Session, list_sessions
 from ms_harness.tools.subagent import create_subagent_tool
 
@@ -52,7 +52,7 @@ class Router:
 def router(isolated_msh_home, fake_llm, monkeypatch):
     (isolated_msh_home / "subagents.yaml").write_text("- model: test-subagent\n", encoding="utf-8")
     stub = Router(fake_llm)
-    monkeypatch.setattr(kernel, "fetch_llm", stub)
+    monkeypatch.setattr(llm, "fetch_llm", stub)
     return stub
 
 

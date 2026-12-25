@@ -1,6 +1,6 @@
 # Harness 内核调度与执行循环契约
 
-本文档记录 Harness 内核层（`harness/backend/src/ms_harness/kernel.py`）在“LLM OS”同构分层中的职责边界、单会话指令周期、全局活跃进程表与取消信号穿透机制，以及面向各外壳层（Web UI / Subagent / 未来 CLI）的事件广播与中断恢复契约。
+本文档记录 Harness 内核层（调度中枢 `harness/backend/src/ms_harness/kernel.py` 与单会话执行引擎 `loop.py`）在“LLM OS”同构分层中的职责边界、单会话指令周期、全局活跃进程表与取消信号穿透机制，以及面向各外壳层（Web UI / Subagent / 未来 CLI）的事件广播与中断恢复契约。
 
 ---
 
@@ -19,19 +19,19 @@
 ```
 
 1. **存储层（Storage，`session.py`）**：纯粹负责本地持久化与双轨消息维护（`meta.json` / `ui_messages.json` / `api_messages.json`）、附件落盘与 `http_logs/` 留痕，不感知运行态与网络通信。
-2. **内核层（Kernel，`kernel.py`）**：系统唯一运行中枢。对内驱动单会话 ReAct 循环，集中维护全局活跃会话表 `running_tasks`；对外提供统一的启停原语与事件监听钩子，不感知 WebSocket 报文结构或具体终端 UI。
+2. **内核层（Kernel，`kernel.py` + `loop.py`）**：系统唯一运行中枢，内部按单向依赖拆为两层——`kernel.py` 集中维护全局活跃进程表 `running_tasks`、草稿/重试/监听器总线、队列唤醒与后台归属结算，对外提供统一启停原语；`loop.py` 纯粹负责单会话 ReAct 循环（绝不反向导入 `kernel`，经由 `LoopHooks` 回调与调度层交互）。两层均不感知 WebSocket 报文结构或具体终端 UI。
 3. **外壳层（Shells，`webui.py` / `tools/subagent.py` / 未来 `cli.py`）**：平等的外部交互入口，接收人类或主 Agent 的指令并通过 `kernel` 调度会话执行。
 4. **渲染层（Rendering）**：附着于各外壳内部，消费标准消息块与流式增量并转化为目标视图形态。
 
 ---
 
-## 2. 单会话指令周期（`build_request` & `run_agent_loop`）
+## 2. 单会话指令周期（`loop.py`：`build_request` & `run_agent_loop`）
 
 ### 2.1 运行期动态请求组装与单点前置校验（`build_request`）
 
-磁盘不再持久化完整的 `request_body.json`，而是每次进入循环前由 `build_request(session)` 根据 `session.meta` 在内存中完成前置校验并动态拼装请求外壳、`tool_map` 与多模态标志 `supports_image`：
+磁盘不再持久化完整的 `request_body.json`，而是每次进入循环前由 `loop.build_request(session)`（`kernel.build_request` 薄导出）根据 `session.meta` 在内存中完成前置校验并动态拼装请求外壳、`tool_map` 与多模态标志 `supports_image`：
 
-- **模型存在性、多模态与定价悬崖目录缓存（`llm.py`）**：调用 `llm.get_model_modalities(model_id)` 查询 OpenRouter `/api/v1/models` 进程级模态缓存（缓存未命中时自动拉取刷新一次；若刷新后仍不存在该 `model_id` 则直接抛出 `ValueError` 拦截，非 `openrouter.ai` 渠道则默认视为支持 `{"text", "image"}`），据此得出 `supports_image = "image" in modalities`。同一次 `/api/v1/models` 拉取除 `MODEL_MODALITIES` 与 `MODEL_CONTEXT_LENGTHS`（正整数 `top_provider.context_length` 优先，否则 `context_length`）外，还同步填充进程级 `MODEL_CATALOG_META`：包含每 1M tokens 的结构化 `pricing`（`prompt` / `completion` / `input_cache_read` / `input_cache_write`）、长上下文涨价悬崖 `pricing_cliff_tokens`（仅扫描 `pricing.overrides` 中的正整数 `min_prompt_tokens` 并取最小值，忽略纯 `utc_start`/`utc_days` 分时覆写）与悬崖覆写价 `pricing_cliff_pricing`（缺省字段继承基础价），以及去噪精简后的 `description`（≤160 字符）。此外，`ENDPOINT_META_CACHE` 按 `(model_id, provider)` 进程级缓存 `/api/v1/models/{author}/{slug}/endpoints` 中匹配 `tag == provider` 的端点级定价与悬崖（5 秒短超时，网络异常 / 404 / 未命中时缓存 `None` 避免重复请求并静默回退顶层值）。对外提供两类接口：
+- **模型存在性、多模态与定价悬崖目录缓存（`catalog.py`）**：调用 `catalog.get_model_modalities(model_id)` 查询 OpenRouter `/api/v1/models` 进程级模态缓存（缓存未命中时自动拉取刷新一次；若刷新后仍不存在该 `model_id` 则直接抛出 `ValueError` 拦截，非 `openrouter.ai` 渠道则默认视为支持 `{"text", "image"}`），据此得出 `supports_image = "image" in modalities`。同一次 `/api/v1/models` 拉取除 `MODEL_MODALITIES` 与 `MODEL_CONTEXT_LENGTHS`（正整数 `top_provider.context_length` 优先，否则 `context_length`）外，还同步填充进程级 `MODEL_CATALOG_META`：包含每 1M tokens 的结构化 `pricing`（`prompt` / `completion` / `input_cache_read` / `input_cache_write`）、长上下文涨价悬崖 `pricing_cliff_tokens`（仅扫描 `pricing.overrides` 中的正整数 `min_prompt_tokens` 并取最小值，忽略纯 `utc_start`/`utc_days` 分时覆写）与悬崖覆写价 `pricing_cliff_pricing`（缺省字段继承基础价），以及去噪精简后的 `description`（≤160 字符）。此外，`ENDPOINT_META_CACHE` 按 `(model_id, provider)` 进程级缓存 `/api/v1/models/{author}/{slug}/endpoints` 中匹配 `tag == provider` 的端点级定价与悬崖（5 秒短超时，网络异常 / 404 / 未命中时缓存 `None` 避免重复请求并静默回退顶层值）。对外提供两类接口：
   - **零 IO 只读查询（事件循环安全）**：`peek_model_modalities()`、`peek_context_length()`、`peek_model_meta()`、`peek_endpoint_meta()`、`peek_pricing_cliff(model_id, provider="")`（已缓存端点悬崖优先，否则回退顶层值）、`peek_effective_pricing(model_id, provider="")`；
   - **按需联网加载（阻塞，须放工作线程，失败静默降级不抛异常）**：`ensure_model_catalog()`、`load_context_length()`、`load_model_meta()`、`load_endpoint_meta()`、`load_effective_pricing()`。
 - **扁平工具组装与终端互斥闸门**：调用 `build_tools()` 组装当前勾选的内置工具（静默忽略未知旧工具名；若同时包含 `pwsh` 与 `bash` 多个终端工具则直接抛出 `ValueError` 拦截；并根据是否启用 `bash` 自动为 `read`/`write`/`edit` 注入 `ContainerFS` 或 `HostFS`，同时透传 `supports_image`）。
@@ -54,7 +54,7 @@
    - 工具正常返回时原地更新 `result`（统一存为纯 `str`）：返回值（或 `ToolResult.result`）是 `ToolError` 时记 `status="failed"`，否则记 `"completed"`；若工具内部抛出未捕获异常（非 `CancelledError`），内核捕获完整 Traceback 并原地更新 `status="failed"` 回传模型，引导模型区分传参错误（自行修正重试）与工具代码 Bug（立即停止汇报）。
 4. **流式思考计时与草稿序号（`seconds` / `draft` / `seq`）**：流式模式（`llm.STREAM=True`）下，从收到本轮第一个非空 `reasoning` 增量起计时（`time.monotonic()`），至收到第一个正文/工具调用增量或本轮 `fetch_llm` 返回时截止，记录 `max(1, round(elapsed))` 至 `thought.seconds`（非流式模式省略该字段）。同时为每个会话维护未落盘流式内存草稿 `draft`（`{"thought": "...", "text": "..."}`，生成工具调用时另含 `"tool_calls": [{"index", "call_id", "name", "args_text"}]`；无未落盘内容时为 `None`）与单调递增序号 `seq`；每次**下发**增量时推进 `seq` 并更新 `draft`（节流缓冲中的内容两者都不计，快照与增量因此不会重复）。思考与正文写入消息块前清出草稿；工具调用则逐个在其工具块写入 `ui_messages` 时移出，执行前面的工具期间，后面的调用仍留在草稿中。
    - **工具调用参数节流（`tool_stream.py`）**：`llm.py` 对每帧 `tool_calls` 回调 `on_delta("tool_call", {"index", "call_id", "name", "delta"})`（`call_id` / `name` 为累计值，`delta` 为本帧 `arguments` 片段）。每个 `index` 首次出现或 `call_id` / `name` 变化时立即下发，纯参数增量按 60ms 窗口合并；流结束或抛错前送出尾包，停止时直接取消定时器。同一请求的所有下发共用一把锁，保证按 `seq` 顺序发出。首个工具增量与思考、正文一样立即清除重试状态。
-5. **自动会话交接（Auto-Handoff，`handoff.py` + `kernel.py`）**：全系统 100% 硅碳同构、零 `is_subagent` 分支。进入主循环完成 `build_request()` 后（确保目录缓存已热），读取会话最新 `context_tokens` 为 `initial_ctx`，按 `compute_effective_handoff_limit(model, provider)` 计算生效水位 `min(handoff_tokens, int(cliff * 0.85), int(ctx_len * 0.80))`（`handoff_tokens <= 0` 时返回 `0` 关闭），并施加越线续聊防死循环棘轮：若 `initial_ctx >= base_limit`，本次循环动态刹车线上浮至 `initial_ctx + 64000`（若窗口已知则封顶 `max(initial_ctx + 8000, int(ctx_len * 0.92))`）。在两处协议闭合安全边界触发单次交接步：
+5. **自动会话交接（Auto-Handoff，`handoff.py` + `loop.py`）**：全系统 100% 硅碳同构、零 `is_subagent` 分支。进入主循环完成 `build_request()` 后（确保目录缓存已热），读取会话最新 `context_tokens` 为 `initial_ctx`，按 `compute_effective_handoff_limit(model, provider)` 计算生效水位 `min(handoff_tokens, int(cliff * 0.85), int(ctx_len * 0.80))`（`handoff_tokens <= 0` 时返回 `0` 关闭），并施加越线续聊防死循环棘轮：若 `initial_ctx >= base_limit`，本次循环动态刹车线上浮至 `initial_ctx + 64000`（若窗口已知则封顶 `max(initial_ctx + 8000, int(ctx_len * 0.92))`）。在两处协议闭合安全边界触发单次交接步：
    - **触发点 A（工具闭合落盘后、紧贴 `max_steps` 之前）**：若 `active_limit > 0` 且 `last_context_tokens + added_tool_chars // 3 >= active_limit`，立即执行单次交接步并 `break`。
    - **触发点 B（无 `tool_calls` 正常回复落盘后，边界 c）**：若 `active_limit > 0` 且 `last_context_tokens >= active_limit`，先落盘正常回复并禁止因后台 `notification` 自动续跑；若队列无待吸纳的 `user` 项，立即趁热缓存执行单次交接步并 `break`。
    - **100% Cache-Safe 单次交接步**：`request_base` 字节级不变（不改 `tools` / `system` / `reasoning` / `cache_control`，严禁加 `tool_choice`），向 `session.api_messages` 持久化追加结构化 `role: "user"` 交接提纯指令（不污染 `ui_messages`），仅发起唯一一次 `_request_step()`（绝不中途取消流）。若顽固模型仍返回 `tool_calls`，不执行工具、不重发请求，保留 `assistant_message`（含 `reasoning_details`）并为每个 `tool_call_id` 补写合成拒收 `role: "tool"` 消息（UI 记 `status="cancelled"`）。随后调用 `create_handoff_session()` 花费 `$0` 静态克隆配置并预装 `<handoff_context>` 与确定性提取的文件足迹（绝不自动启动），触发 `_notify_update(next_session)` 使外壳感知新会话诞生，最后在原会话末尾写入 `{"type": "interrupt", "reason": "handoff", "next_session_id": ..., "next_title": ...}` 落盘退出。
@@ -161,7 +161,7 @@
 
 ### 4.1 监听器钩子（`kernel.add_listener`）
 
-外壳层通过 `kernel.add_listener(on_running_change=..., on_update=..., on_delta=..., on_queue_change=...)` 挂载异步回调，内核在各生命周期节点自动向所有外壳广播：
+外壳层通过 `kernel.add_listener(on_running_change=..., on_update=..., on_delta=..., on_queue_change=..., on_retry_change=...)` 挂载异步回调，内核在各生命周期节点自动向所有外壳广播：
 
 | 回调钩子 | 触发时机 | Web UI 消费效果示例 |
 | --- | --- | --- |

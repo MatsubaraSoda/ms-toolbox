@@ -2,7 +2,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from ms_harness import kernel, llm, queue
+from ms_harness import catalog, kernel, queue
 from ms_harness.config import get_sessions_dir, get_subagents
 from ms_harness.session import Session
 from ms_harness.tools import BUILTIN_TOOLS, SHELL_TOOLS, format_tools_doc
@@ -73,10 +73,10 @@ def _format_model_entry(model_id: str, entry: dict, *, catalog_ready: bool) -> s
     provider = entry.get("provider", "")
     note = entry.get("note", "")
 
-    modalities = llm.peek_model_modalities(model_id)
-    meta = llm.peek_model_meta(model_id)
-    effective = llm.peek_effective_pricing(model_id, provider)
-    ctx_len = (effective.get("context_length") if effective else None) or llm.peek_context_length(model_id)
+    modalities = catalog.peek_model_modalities(model_id)
+    meta = catalog.peek_model_meta(model_id)
+    effective = catalog.peek_effective_pricing(model_id, provider)
+    ctx_len = (effective.get("context_length") if effective else None) or catalog.peek_context_length(model_id)
 
     head_parts: list[str] = []
     if modalities is not None:
@@ -127,18 +127,18 @@ def build_subagent_manual(subagent_func) -> str:
             "请不要尝试新建子会话，直接停下来提醒我去配置 `subagents.yaml`。）"
         )
     else:
-        catalog_ready = llm.ensure_model_catalog(list(subagent_map))
+        catalog_ready = catalog.ensure_model_catalog(list(subagent_map))
         if catalog_ready:
             pending_endpoints = [
                 (mid, entry["provider"])
                 for mid, entry in subagent_map.items()
-                if entry["provider"] and (mid, entry["provider"]) not in llm.ENDPOINT_META_CACHE
+                if entry["provider"] and (mid, entry["provider"]) not in catalog.ENDPOINT_META_CACHE
             ]
             if len(pending_endpoints) == 1:
-                llm.load_endpoint_meta(*pending_endpoints[0])
+                catalog.load_endpoint_meta(*pending_endpoints[0])
             elif len(pending_endpoints) > 1:
                 with ThreadPoolExecutor(max_workers=min(4, len(pending_endpoints))) as pool:
-                    list(pool.map(lambda pair: llm.load_endpoint_meta(*pair), pending_endpoints))
+                    list(pool.map(lambda pair: catalog.load_endpoint_meta(*pair), pending_endpoints))
 
         model_lines = [
             _format_model_entry(model_id, entry, catalog_ready=catalog_ready)

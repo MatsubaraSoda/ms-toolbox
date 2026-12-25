@@ -9,7 +9,7 @@ import pytest
 from websockets.asyncio.client import connect as ws_connect
 from websockets.asyncio.server import serve as ws_serve
 
-from ms_harness import config, handoff, kernel, llm, queue, webui
+from ms_harness import catalog, config, handoff, kernel, llm, queue, webui
 from ms_harness.session import Session, list_sessions, make_default_title
 from ms_harness.tools.subagent import create_subagent_tool
 
@@ -68,8 +68,8 @@ def test_handoff_tokens_config_parsing_and_defaults(isolated_msh_home: Path):
 
 def test_effective_handoff_limit_formula_cliffs_windows_and_ratchet():
     # 1M 平价无悬崖模型 -> 默认 256K
-    llm.MODEL_CONTEXT_LENGTHS["google/gemini-4-neon"] = 1048576
-    llm.MODEL_CATALOG_META["google/gemini-4-neon"] = {
+    catalog.MODEL_CONTEXT_LENGTHS["google/gemini-4-neon"] = 1048576
+    catalog.MODEL_CATALOG_META["google/gemini-4-neon"] = {
         "context_length": 1048576,
         "pricing": {},
         "pricing_cliff_tokens": None,
@@ -79,8 +79,8 @@ def test_effective_handoff_limit_formula_cliffs_windows_and_ratchet():
     assert handoff.compute_effective_handoff_limit("google/gemini-4-neon") == 256000
 
     # 272K 涨价悬崖（GPT-6.3）-> 85% = 231,200
-    llm.MODEL_CONTEXT_LENGTHS["openai/gpt-6.3-astra"] = 1050000
-    llm.MODEL_CATALOG_META["openai/gpt-6.3-astra"] = {
+    catalog.MODEL_CONTEXT_LENGTHS["openai/gpt-6.3-astra"] = 1050000
+    catalog.MODEL_CATALOG_META["openai/gpt-6.3-astra"] = {
         "context_length": 1050000,
         "pricing": {},
         "pricing_cliff_tokens": 272000,
@@ -90,8 +90,8 @@ def test_effective_handoff_limit_formula_cliffs_windows_and_ratchet():
     assert handoff.compute_effective_handoff_limit("openai/gpt-6.3-astra") == 231200
 
     # 100K 涨价悬崖（Haiku 5.5）-> 85% = 85,000
-    llm.MODEL_CONTEXT_LENGTHS["anthropic/claude-haiku-5.5"] = 1000000
-    llm.MODEL_CATALOG_META["anthropic/claude-haiku-5.5"] = {
+    catalog.MODEL_CONTEXT_LENGTHS["anthropic/claude-haiku-5.5"] = 1000000
+    catalog.MODEL_CATALOG_META["anthropic/claude-haiku-5.5"] = {
         "context_length": 1000000,
         "pricing": {},
         "pricing_cliff_tokens": 100000,
@@ -101,7 +101,7 @@ def test_effective_handoff_limit_formula_cliffs_windows_and_ratchet():
     assert handoff.compute_effective_handoff_limit("anthropic/claude-haiku-5.5") == 85000
 
     # 端点级悬崖优先于顶层悬崖
-    llm.ENDPOINT_META_CACHE[("openai/gpt-6.3-astra", "special/flex")] = {
+    catalog.ENDPOINT_META_CACHE[("openai/gpt-6.3-astra", "special/flex")] = {
         "provider": "special/flex",
         "context_length": 1050000,
         "pricing": {},
@@ -114,9 +114,9 @@ def test_effective_handoff_limit_formula_cliffs_windows_and_ratchet():
     )
 
     # 小窗口模型 80% 封顶（128K -> 102,400；64K -> 51,200）
-    llm.MODEL_CONTEXT_LENGTHS["small/128k"] = 128000
+    catalog.MODEL_CONTEXT_LENGTHS["small/128k"] = 128000
     assert handoff.compute_effective_handoff_limit("small/128k") == 102400
-    llm.MODEL_CONTEXT_LENGTHS["small/64k"] = 64000
+    catalog.MODEL_CONTEXT_LENGTHS["small/64k"] = 64000
     assert handoff.compute_effective_handoff_limit("small/64k") == 51200
 
     # 关闭（0）或用户显式更低上限
@@ -124,7 +124,7 @@ def test_effective_handoff_limit_formula_cliffs_windows_and_ratchet():
     assert handoff.compute_effective_handoff_limit("openai/gpt-6.3-astra", handoff_tokens=50000) == 50000
 
     # 极小窗口保护：下限为 1
-    llm.MODEL_CONTEXT_LENGTHS["tiny/1"] = 1
+    catalog.MODEL_CONTEXT_LENGTHS["tiny/1"] = 1
     assert handoff.compute_effective_handoff_limit("tiny/1") == 1
 
     # 越线棘轮计算
@@ -319,7 +319,7 @@ def test_point_a_tool_loop_char_estimate_triggers_cache_safe_handoff(
         },
         title="大工具输出交接",
     )
-    llm.MODEL_MODALITIES["anthropic/claude-test"] = {"text", "image"}
+    catalog.MODEL_MODALITIES["anthropic/claude-test"] = {"text", "image"}
     session.add_user_message("读一下大文件")
 
     fake_llm.push(
@@ -726,7 +726,7 @@ def test_subagent_background_handoff_settles_and_notifies_parent(
             return child_steps.pop(0)
         raise AssertionError(f"未预期会话: {first_user!r}")
 
-    monkeypatch.setattr(kernel, "fetch_llm", routed_llm)
+    monkeypatch.setattr(llm, "fetch_llm", routed_llm)
 
     async def case():
         kernel.start(parent)
@@ -777,7 +777,7 @@ def test_subagent_background_handoff_settles_and_notifies_parent(
                 return relay_steps.pop(0)
             raise AssertionError(f"未预期会话: {first_user!r}")
 
-        monkeypatch.setattr(kernel, "fetch_llm", relay_llm)
+        monkeypatch.setattr(llm, "fetch_llm", relay_llm)
         kernel.submit(parent.id, {"kind": "user", "content": "请唤醒接力会话继续"})
         await asyncio.wait_for(wait_quiet(), timeout=3.0)
 
@@ -800,17 +800,17 @@ def test_subagent_background_handoff_settles_and_notifies_parent(
 def test_ws_emits_handoff_limit_pricing_cliff_and_rejects_continue_on_handoff(
     isolated_msh_home: Path, make_session, monkeypatch
 ):
-    llm.MODEL_MODALITIES["openai/gpt-6.3-astra"] = {"text", "image"}
-    llm.MODEL_CONTEXT_LENGTHS["openai/gpt-6.3-astra"] = 1050000
-    llm.MODEL_CATALOG_META["openai/gpt-6.3-astra"] = {
+    catalog.MODEL_MODALITIES["openai/gpt-6.3-astra"] = {"text", "image"}
+    catalog.MODEL_CONTEXT_LENGTHS["openai/gpt-6.3-astra"] = 1050000
+    catalog.MODEL_CATALOG_META["openai/gpt-6.3-astra"] = {
         "context_length": 1050000,
         "pricing": {},
         "pricing_cliff_tokens": 272000,
         "pricing_cliff_pricing": None,
         "description": "",
     }
-    llm.MODEL_MODALITIES["small/128k"] = {"text"}
-    llm.MODEL_CONTEXT_LENGTHS["small/128k"] = 128000
+    catalog.MODEL_MODALITIES["small/128k"] = {"text"}
+    catalog.MODEL_CONTEXT_LENGTHS["small/128k"] = 128000
 
     session = make_session(model="openai/gpt-6.3-astra")
     session.ui_messages.append({
@@ -882,7 +882,7 @@ def test_ws_emits_handoff_limit_pricing_cliff_and_rejects_continue_on_handoff(
                             }]
                         }
 
-                monkeypatch.setattr(llm.requests, "get", lambda *a, **k: _CliffCatalogResp())
+                monkeypatch.setattr(catalog.requests, "get", lambda *a, **k: _CliffCatalogResp())
                 cold_session = make_session(model="cold/cliff-model")
                 await ws.send(json.dumps({"type": "load_session", "session_id": cold_session.id}))
                 cold_loaded = await recv_type(ws, "session_loaded")
