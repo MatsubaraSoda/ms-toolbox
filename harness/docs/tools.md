@@ -132,7 +132,11 @@ async def pwsh(command: str, timeout: int = 30) -> str:
 1. **第一阶段：纯静态极简常驻 Schema**：
    `subagent.__doc__` 不包含任何动态模型列表或其他工具描述（`required: []`），100% 保护主会话运行期 KV 缓存；同时也解除了启动读死配置的限制，修改 `subagents.yaml` 后无需重启 `msh` 即可实时生效。
 2. **第二阶段：纯空参 `subagent()` 返回动态完整手册**：
-   当所有入参均为默认值时，不创建会话，而是实时读取 `subagents.yaml`（以 OpenRouter 标准 `model` 为唯一键）并联动 `llm.get_model_modalities()` 标注各模型支持的输入模态（对不支持 `"image"` 的纯文本模型显式提示勿派看图任务），同时输出 `format_tools_doc()` 提取的 8 工具职责清单、终端互斥与文件系统跟随规则、**跨环境工作区相对路径交接铁律**以及三种调用模式速查。
+   当所有入参均为默认值时，不创建会话，而是经 `asyncio.to_thread` 在工作线程中实时读取 `subagents.yaml`（以 OpenRouter 标准 `model` 为唯一键；每条除 `model` 必填外，支持可选 `provider`、`effort` 与自定义备注 `note`，均自动去除首尾空白并向后兼容旧配置），按需拉取并缓存 OpenRouter 模型目录（`/api/v1/models`）与指定 `provider` 的端点定价（`/api/v1/models/{author}/{slug}/endpoints`），为每个子模型紧凑展示：
+   - 模型 ID、支持模态（对不支持 `"image"` 的纯文本模型显式提示勿派看图任务）、上下文窗口（如 `1.05M` / `1M` / `200K`）与配置的 `provider`；
+   - 真实单价（`$/1M`，优先取匹配 `provider` 端点的折扣价如 `google-ai-studio/flex`，未命中或失败时静默回退顶层模型价），若存在 `pricing.overrides[].min_prompt_tokens` 长上下文涨价悬崖则紧跟警示（如 `⚠️ >272K 涨至 In $16.00 / Out $60.00`）；
+   - 自定义 `note` 与精简后的官方 `description`（去 Markdown / URL 噪音，截断在 160 字符以内）；
+   - 若处于离线环境或非 OpenRouter 渠道，100% 优雅回退为基础展示，绝不报错或阻塞主事件循环；同时输出 `format_tools_doc()` 提取的 8 工具职责清单、终端互斥与文件系统跟随规则、**跨环境工作区相对路径交接铁律**以及调用模式与前后台速查。
 3. **四分支路由、独立容器隔离与类 HTTP 报文回传**：
    - 根据入参路由为：**查阅手册**（全空参）、**新建会话**（`session_id` 空 + `prompt` + `model`）、**多轮追问**（已有 `session_id` + 非空 `prompt`）或**中断续跑**（已有 `session_id` + 空 `prompt`；对已正常完成、队列为空且无未结后台子任务的会话则直接返回最终结果，无任何写入；否则继续运行以消费队列或等待子任务汇总）。
    - 子会话拥有独立的 `child_session_id` 与专属容器 `msh-{child_session_id}`，与主会话环境互不干扰；多轮唤醒时若移除了 `"bash"` 或工作区变更，自动调用 `stop_container(child_session_id)` 回收闲置容器。

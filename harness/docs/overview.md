@@ -60,11 +60,12 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web_se
   provider: deepinfra/fp8/flex
 ```
 
-`subagents.yaml` 直接以 OpenRouter 标准 `model` 名称作为唯一主键配置可用子会话模型（`model` 必填，`provider` 与 `effort` 可选）：
+`subagents.yaml` 直接以 OpenRouter 标准 `model` 名称作为唯一主键配置可用子会话模型（`model` 必填，`provider`、`effort` 与 `note` 可选；`note` 会与实时定价、涨价悬崖及官方简介一并展示在 `subagent()` 手册中）：
 
 ```yaml
 - model: deepseek/deepseek-v4.1-flash-1017
   provider: deepinfra/fp8/flex
+  note: 高性价比纯文本批处理
 
 - model: google/gemini-4-hydrogen
   provider: google-ai-studio/flex

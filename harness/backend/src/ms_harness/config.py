@@ -200,8 +200,9 @@ def get_subagents() -> dict[str, dict]:
 
         subagents[model_id] = {
             "model": model_id,
-            "provider": "" if item.get("provider") is None else str(item["provider"]),
+            "provider": "" if item.get("provider") is None else str(item["provider"]).strip(),
             "effort": "" if item.get("effort") in (None, "default") else str(item["effort"]),
+            "note": "" if item.get("note") is None else str(item["note"]).strip(),
         }
 
     return subagents

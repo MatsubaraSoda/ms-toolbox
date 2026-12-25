@@ -1,9 +1,9 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from ms_harness import kernel, queue
+from ms_harness import kernel, llm, queue
 from ms_harness.config import get_sessions_dir, get_subagents
-from ms_harness.llm import get_model_modalities
 from ms_harness.session import Session
 from ms_harness.tools import BUILTIN_TOOLS, SHELL_TOOLS, format_tools_doc
 from ms_harness.tools.bash import needs_container_cleanup, stop_container
@@ -12,8 +12,114 @@ from ms_harness.tools.utils import ToolError
 _MODALITY_ORDER = ("text", "image", "audio", "video", "file")
 
 
+def _format_tokens(count: int) -> str:
+    if count >= 1_000_000:
+        return f"{round(count / 1_000_000, 2):g}M"
+    if count >= 1_000:
+        if count % 1_000 == 0 or count >= 100_000:
+            return f"{round(count / 1_000)}K"
+        return f"{round(count / 1_000, 1):g}K"
+    return str(count)
+
+
+def _format_usd(price: float) -> str:
+    if price == 0:
+        return "$0"
+    if price < 0.0001:
+        text = f"{price:.6f}".rstrip("0").rstrip(".")
+        return f"${text if text and text != '0' else f'{price:g}'}"
+    text = f"{price:.4f}".rstrip("0").rstrip(".")
+    if "." not in text:
+        return f"${text}.00"
+    decimals = len(text.split(".", 1)[1])
+    if decimals < 2:
+        return f"${text}{'0' * (2 - decimals)}"
+    return f"${text}"
+
+
+def _format_pricing_line(effective: dict | None) -> str:
+    if not effective:
+        return ""
+    pricing = effective.get("pricing") or {}
+    parts = []
+    for key, label in (
+        ("prompt", "In"),
+        ("completion", "Out"),
+        ("input_cache_read", "CacheRead"),
+        ("input_cache_write", "CacheWrite"),
+    ):
+        if key in pricing:
+            parts.append(f"{label} {_format_usd(pricing[key])}")
+    if not parts:
+        return ""
+
+    line = f"定价: {' / '.join(parts)} (/1M)"
+    cliff_tokens = effective.get("pricing_cliff_tokens")
+    if cliff_tokens:
+        cliff_pricing = effective.get("pricing_cliff_pricing") or {}
+        cliff_parts = []
+        for key, label in (("prompt", "In"), ("completion", "Out")):
+            if key in cliff_pricing:
+                cliff_parts.append(f"{label} {_format_usd(cliff_pricing[key])}")
+        threshold = _format_tokens(cliff_tokens)
+        if cliff_parts:
+            line += f"（⚠️ >{threshold} 涨至 {' / '.join(cliff_parts)}）"
+        else:
+            line += f"（⚠️ >{threshold} 阶梯涨价）"
+    return line
+
+
+def _format_model_entry(model_id: str, entry: dict, *, catalog_ready: bool) -> str:
+    provider = entry.get("provider", "")
+    note = entry.get("note", "")
+
+    modalities = llm.peek_model_modalities(model_id)
+    meta = llm.peek_model_meta(model_id)
+    effective = llm.peek_effective_pricing(model_id, provider)
+    ctx_len = (effective.get("context_length") if effective else None) or llm.peek_context_length(model_id)
+
+    head_parts: list[str] = []
+    if modalities is not None:
+        sorted_mods = sorted(
+            modalities,
+            key=lambda m: (
+                _MODALITY_ORDER.index(m) if m in _MODALITY_ORDER else len(_MODALITY_ORDER),
+                m,
+            ),
+        )
+        mods_str = ", ".join(sorted_mods)
+        text_only = "（纯文本模型，请勿委派看图任务）" if "image" not in modalities else ""
+        head_parts.append(f"支持模态: `{mods_str}`{text_only}")
+    if ctx_len:
+        head_parts.append(f"上下文: `{_format_tokens(ctx_len)}`")
+    if provider:
+        head_parts.append(f"provider: `{provider}`")
+
+    header = f'- `"{model_id}"`'
+    if head_parts:
+        header += f" — {' | '.join(head_parts)}"
+    if modalities is None:
+        reason = "目录未收录该模型" if catalog_ready else "目录暂不可用"
+        header += f"（{reason}，未获取到模态与定价）"
+
+    sub_lines: list[str] = []
+    pricing_line = _format_pricing_line(effective)
+    if pricing_line:
+        sub_lines.append(f"  - {pricing_line}")
+
+    description = (meta.get("description") if meta else "") or ""
+    if note and description:
+        sub_lines.append(f"  - 备注: {note} | 简介: {description}")
+    elif note:
+        sub_lines.append(f"  - 备注: {note}")
+    elif description:
+        sub_lines.append(f"  - 简介: {description}")
+
+    return "\n".join([header, *sub_lines])
+
+
 def build_subagent_manual(subagent_func) -> str:
-    """动态组装 Subagent 完整使用手册（空参调用 subagent() 时按需返回）"""
+    """动态组装 Subagent 完整使用手册（空参调用 subagent() 时在工作线程中按需返回）"""
     subagent_map = get_subagents()
     if not subagent_map:
         models_section = (
@@ -21,19 +127,23 @@ def build_subagent_manual(subagent_func) -> str:
             "请不要尝试新建子会话，直接停下来提醒我去配置 `subagents.yaml`。）"
         )
     else:
-        model_lines = []
-        for model_id in subagent_map:
-            modalities = get_model_modalities(model_id)
-            sorted_mods = sorted(
-                modalities,
-                key=lambda m: (
-                    _MODALITY_ORDER.index(m) if m in _MODALITY_ORDER else len(_MODALITY_ORDER),
-                    m,
-                ),
-            )
-            mods_str = ", ".join(sorted_mods)
-            note = "（纯文本模型，请勿委派看图任务）" if "image" not in modalities else ""
-            model_lines.append(f'- `"{model_id}"` — 支持模态: `{mods_str}`{note}')
+        catalog_ready = llm.ensure_model_catalog(list(subagent_map))
+        if catalog_ready:
+            pending_endpoints = [
+                (mid, entry["provider"])
+                for mid, entry in subagent_map.items()
+                if entry["provider"] and (mid, entry["provider"]) not in llm.ENDPOINT_META_CACHE
+            ]
+            if len(pending_endpoints) == 1:
+                llm.load_endpoint_meta(*pending_endpoints[0])
+            elif len(pending_endpoints) > 1:
+                with ThreadPoolExecutor(max_workers=min(4, len(pending_endpoints))) as pool:
+                    list(pool.map(lambda pair: llm.load_endpoint_meta(*pair), pending_endpoints))
+
+        model_lines = [
+            _format_model_entry(model_id, entry, catalog_ready=catalog_ready)
+            for model_id, entry in subagent_map.items()
+        ]
         models_section = "\n".join(model_lines)
 
     tools_doc = format_tools_doc(subagent_func)
@@ -242,7 +352,7 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
     ) -> str:
         """创建或唤醒独立子会话（Subagent）执行子任务，仅将最终结论带回当前对话。
 
-        重要提示：首次调用前若不清楚当前可用的 model（及其多模态能力）、可选 tools 清单（含终端互斥规则）或新建/追问/续跑/后台运行的传参规范，请先不传任何参数调用 subagent() 获取完整使用手册。
+        重要提示：首次调用前若不清楚当前可用的 model（及其多模态能力、上下文窗口、定价与简介）、可选 tools 清单（含终端互斥规则）或新建/追问/续跑/后台运行的传参规范，请先不传任何参数调用 subagent() 获取完整使用手册。
 
         Args:
             prompt (str, optional): 发送给子会话的任务指令或追问内容；查阅手册或中断续跑时留空。
