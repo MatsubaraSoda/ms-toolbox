@@ -17,7 +17,7 @@ npx playwright test            # 含浏览器 E2E，需先 npm run build，并�
 
 `npm run build` 直接产出到 `harness/backend/src/ms_harness/webdist/`（不入库），由 `msh` 在同一端口托管并随 wheel 分发；本地从源码打包或使用 `msh` 前需先执行前端构建。
 
-`e2e/app.spec.ts` 是全场景验收：`harness.ts` 建临时 `MSH_HOME` 并在空闲端口启动真实后端，模型请求指向 `fake_llm.py`（按消息中的关键词回放剧本，全程离线）。后端经 `msh_stub.py` 启动，仅把模型目录指向假 LLM，以便离线获得 `context_length`。截图输出到仓库根的 `tmp/e2e-screenshots/`。
+`e2e/app.spec.ts` 是常规全场景验收（关闭自动交接），`e2e/handoff.spec.ts` 是 M9 自动交接与水位圆环全链路验收：`harness.ts` 建临时 `MSH_HOME` 并在空闲端口启动真实后端，模型请求指向 `fake_llm.py`（按消息中的关键词回放剧本，全程离线）。后端经 `msh_stub.py` 启动，仅把模型目录指向假 LLM，以便离线获得 `context_length`、`handoff_limit` 与 `pricing_cliff`。截图输出到仓库根的 `tmp/e2e-screenshots/`（自审图输出至 `tmp/m9_handoff_ui.png`）。
 
 ## 单向数据流
 
@@ -57,7 +57,8 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 
 - 视图消息与 `ui_messages` 下标一一对应。`AssistantMessage.complete` 为「非运行或非末条，且末块非 `interrupt`」，为真时显示复制回复按钮。
 - 回复底栏（`[data-assistant-footer]`）在本条不再生成中（`streaming` 为假）时挂载：左侧复制按钮，右侧 `{model} ({provider}) · {tokens} · ${cost}`（缺项省略，悬浮显示明细）。中断的回复只显示用量；旧存档没有 `usage` 则不显示。
-- 上下文圆环取最新一条带 `usage.context_tokens` 的回复，占比 75% 起琥珀色、90% 起红色；悬浮或键盘聚焦展开明细与本会话现存消息的累计花费。`#draft`、`context_length` 未知、或有回复内容却无任何用量记录（旧存档）时隐藏；空会话显示 0%。
+- 上下文圆环取最新一条带 `usage.context_tokens` 的回复；当 `handoff_limit > 0`（开启自动交接）时，进度条与预警水位对齐 `handoff_limit`（80% 起琥珀色、100% 起红色，同时保留总窗口 75%/90% 护栏），浮层展示 `交接水位`、`总上下文窗口` 与 `涨价悬崖`（`pricing_cliff` 非空时，如 `>272.0k`）及本会话累计花费；关闭自动交接（`handoff_limit === 0`）时按 `context_length`（75%/90%）计色。`#draft`、窗口与交接水位均未知、或有回复内容却无任何用量记录（旧存档）时隐藏；空会话显示 0%。
+- 末尾 `interrupt` 块按 `reason` 分流：`stopped` / `max_steps` / `error` 提供「继续执行 / 重试」按钮调用 `continue_chat`；`handoff` 渲染温和青蓝色跳转卡片（含接力目标标题，经 `session-title.ts` 原地同步改名，缺省回退显示 `next_session_id`），提供「前往新会话继续 →」按钮直接切入 `load_session(next_session_id)`，不渲染继续/重试按钮，且原会话输入框保持开放可继续追问。
 - `ThoughtBlock.streaming` 仅实时生成时为 `true`；没有 `seconds` 的已完成思考显示「已思考」。
 - 旧存档工具块缺 `status` 按 `completed`（结果为手动停止文案时按 `cancelled`）；会话未运行而块仍为 `running` 按 `cancelled`。
 - 草稿合成为末条助手消息尾部的临时 `thought` / `text` / `tool`（`status: "streaming"`）块。
@@ -83,7 +84,7 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 - **待确认发送**：`pending` 保留至 `client_id` 出现在队列或 `messages`。`error{request_type:"submit_chat"}` 退回草稿；断线后以重连快照对账，未见到则退回。`#draft` 在新建回执（`session_loaded`）后才清空。
 - **排队托盘**（`queue-tray.ts`）：`withdraw_queued{session_id,item_id}`，撤回内容与附件追加回草稿。附件读回完成前按发送，会等齐后再提交；读取失败则保留草稿。
 - **继续 / 回溯**：`continue_chat{session_id}`；`rewind_session{session_id,ui_index}`（`ui_index` 为 user 条目下标，两段式确认，运行中禁用），回执携带 `content`、`assets` 与回滚后的 `meta`；只有发起标签页收到非空的 `content` / `assets` 并追加回草稿，旁观标签页仅同步历史。连接未就绪时所有操作直接拒绝，不缓存重发。
-- **后台通知**：`kind:"subagent_notification"` 由 adapter 剥离外壳，渲染为 `notification-card.ts`，可跳转子会话。
+- **后台通知**：`kind:"subagent_notification"` 由 adapter 剥离外壳，渲染为 `notification-card.ts`（支持 `completed` / `handoff`（「已交接」青蓝徽章）/ `max_steps` / `stopped` / `error` 状态徽章），可跳转子会话。
 - **错误**：`error` / `workspace_error` 以 `toast.ts` 提示。
 
 ## 会话管理与设置

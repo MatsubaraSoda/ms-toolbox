@@ -182,7 +182,11 @@ function render(state: State): void {
   const error = state.workspaceError;
   sessionSettings.setWorkspaceError(error && error.sessionId === state.activeId ? error.message : "");
   composer.render(state.drafts[draftKey(state.activeId)] ?? EMPTY_DRAFT, running);
-  composer.setContext(session ? contextUsage(session.stored, session.contextLength) : null);
+  composer.setContext(
+    session
+      ? contextUsage(session.stored, session.contextLength, session.handoffLimit, session.pricingCliff)
+      : null
+  );
   queueTray.render(queueEntries(state));
   notice.textContent = state.connected ? "" : "连接已断开，正在重连…";
 }

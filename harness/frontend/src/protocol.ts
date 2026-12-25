@@ -42,7 +42,13 @@ export type StoredBlock =
       result?: string;
       status?: "running" | "completed" | "failed" | "cancelled";
     }
-  | { type: "interrupt"; reason: "stopped" | "max_steps" | "error"; detail?: string };
+  | { type: "interrupt"; reason: "stopped" | "max_steps" | "error"; detail?: string }
+  | {
+      type: "interrupt";
+      reason: "handoff";
+      next_session_id: string;
+      next_title?: string;
+    };
 
 /** 一个回合（可能含多次 LLM 请求）的用量；口径见后端 usage.py */
 export interface TurnUsage {
@@ -165,6 +171,10 @@ export type ServerMessage =
       queue: QueueItem[];
       /** 会话模型的上下文窗口；未知时为 null */
       context_length: number | null;
+      /** 生效自动交接水位（0 表示已关闭） */
+      handoff_limit?: number;
+      /** OpenRouter 长上下文涨价悬崖（无则为 null） */
+      pricing_cliff?: number | null;
     }
   | {
       type: "messages";
@@ -205,9 +215,18 @@ export type ServerMessage =
       meta: SessionMeta;
       sessions: SessionSummary[];
       context_length: number | null;
+      handoff_limit?: number;
+      pricing_cliff?: number | null;
     }
   /** 快照发出时模型目录尚未拉取，拿到后补发 */
-  | { type: "context_length"; session_id: string; model: string; context_length: number }
+  | {
+      type: "context_length";
+      session_id: string;
+      model: string;
+      context_length: number;
+      handoff_limit?: number;
+      pricing_cliff?: number | null;
+    }
   | {
       type: "session_rewound";
       session_id: string;

@@ -13,7 +13,8 @@ test.setTimeout(60_000);
 test.beforeAll(async () => {
   test.setTimeout(150_000);
   fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
-  harness = await startHarness();
+  // 常规全场景验收关闭自动交接，避免 [ctx:82]/[ctx:95] 圆环测试触发交接；自动交接见 handoff.spec.ts
+  harness = await startHarness({ handoffTokens: 0 });
 });
 test.afterAll(() => harness?.stop());
 

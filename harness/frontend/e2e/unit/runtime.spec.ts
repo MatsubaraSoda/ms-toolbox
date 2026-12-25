@@ -99,3 +99,43 @@ test("通知携带 child_title", () => {
   const [message] = toViewMessages("a", [{ role: "user", content: "x", kind: "subagent_notification", child_session_id: "c", child_title: "侦察" }], null, false);
   expect(message).toMatchObject({ childTitle: "侦察" });
 });
+
+test("handoff 中断块与 handoff 后台通知正确适配", () => {
+  const [assistant, notification] = toViewMessages(
+    "a",
+    [
+      {
+        role: "assistant",
+        blocks: [
+          { type: "text", content: "交接摘要" },
+          { type: "interrupt", reason: "handoff", next_session_id: "next-1", next_title: "核心重构 (2)" },
+        ],
+      },
+      {
+        role: "user",
+        kind: "subagent_notification",
+        child_session_id: "child-1",
+        child_title: "调研员",
+        status: "handoff",
+        content: '<subagent_notification session_id="child-1" status="handoff">\n[系统自动投递的后台子会话完工通知，非用户发言]\n\n已交接至 next-2\n</subagent_notification>',
+      },
+    ],
+    null,
+    false
+  );
+  expect(assistant).toEqual({
+    role: "assistant",
+    complete: false,
+    blocks: [
+      { type: "text", content: "交接摘要" },
+      { type: "interrupt", reason: "handoff", nextSessionId: "next-1", nextTitle: "核心重构 (2)" },
+    ],
+  });
+  expect(notification).toEqual({
+    role: "notification",
+    childSessionId: "child-1",
+    childTitle: "调研员",
+    status: "handoff",
+    content: "已交接至 next-2",
+  });
+});

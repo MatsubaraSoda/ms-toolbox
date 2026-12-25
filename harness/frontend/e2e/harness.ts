@@ -68,7 +68,11 @@ function killTree(child: ChildProcess): void {
   }
 }
 
-export async function startHarness(): Promise<Harness> {
+export interface HarnessOptions {
+  handoffTokens?: number;
+}
+
+export async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "msh-e2e-"));
   const home = path.join(root, "home");
   const workspace = path.join(root, "workspace");
@@ -82,7 +86,17 @@ export async function startHarness(): Promise<Harness> {
 
   const write = (name: string, lines: string[]) =>
     fs.writeFileSync(path.join(home, name), lines.join("\n") + "\n");
-  write("config.yaml", [`port: ${port}`, "max_steps: 5", "stream: true", "api_key: sk-e2e", `url: ${llm}/api/v1/chat/completions`]);
+  const configLines = [
+    `port: ${port}`,
+    "max_steps: 5",
+    "stream: true",
+    "api_key: sk-e2e",
+    `url: ${llm}/api/v1/chat/completions`,
+  ];
+  if (options.handoffTokens !== undefined) {
+    configLines.push(`handoff_tokens: ${options.handoffTokens}`);
+  }
+  write("config.yaml", configLines);
   write("agents.yaml", [
     "- name: 通用助手",
     "  model: test/mock-model",

@@ -8,6 +8,7 @@ import type { NotificationMessage, NotificationStatus } from "./types";
 
 const STATUS: Record<NotificationStatus, { label: string; tone: string }> = {
   completed: { label: "完成", tone: "bg-green-600/10 text-green-800" },
+  handoff: { label: "已交接", tone: "bg-sky-600/10 text-sky-800" },
   max_steps: { label: "达最大步数", tone: "bg-amber-500/15 text-amber-800" },
   stopped: { label: "已停止", tone: "bg-foreground/10 text-muted-foreground" },
   error: { label: "出错", tone: "bg-red-600/10 text-red-700" },
@@ -20,6 +21,8 @@ export function renderNotificationCard(
   titleOf: TitleLookup
 ): HTMLDivElement {
   const status = STATUS[message.status] ?? STATUS.error;
+  const badge = el("span", `rounded-full px-2 py-0.5 text-xs ${status.tone}`, status.label);
+  badge.dataset.notificationStatus = message.status;
   const open = el(
     "button",
     "shrink-0 rounded-lg border border-foreground/10 bg-background px-2.5 py-1 text-xs cursor-pointer hover:bg-sidebar transition-colors",
@@ -34,7 +37,7 @@ export function renderNotificationCard(
     "flex flex-wrap items-center gap-2 text-sm",
     icon(Bot, "size-4 shrink-0 text-muted-foreground"),
     el("span", "font-medium", "后台任务通知"),
-    el("span", `rounded-full px-2 py-0.5 text-xs ${status.tone}`, status.label),
+    badge,
     sessionLabel(
       message.childSessionId,
       message.childTitle || shortSessionId(message.childSessionId),

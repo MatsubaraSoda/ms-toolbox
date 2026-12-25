@@ -41,11 +41,18 @@ export interface TextBlock {
   streaming?: boolean;
 }
 
-export interface InterruptBlock {
-  type: "interrupt";
-  reason: "stopped" | "max_steps" | "error";
-  detail?: string;
-}
+export type InterruptBlock =
+  | {
+      type: "interrupt";
+      reason: "stopped" | "max_steps" | "error";
+      detail?: string;
+    }
+  | {
+      type: "interrupt";
+      reason: "handoff";
+      nextSessionId: string;
+      nextTitle?: string;
+    };
 
 export type Block = ThoughtBlock | TextBlock | ToolBlock | InterruptBlock;
 
@@ -69,7 +76,7 @@ export interface AssistantMessage {
   usage?: TurnUsage;
 }
 
-export type NotificationStatus = "completed" | "max_steps" | "stopped" | "error";
+export type NotificationStatus = "completed" | "handoff" | "max_steps" | "stopped" | "error";
 
 /** 后台子会话完工通知（存档中是带 kind 的 user 条目） */
 export interface NotificationMessage {

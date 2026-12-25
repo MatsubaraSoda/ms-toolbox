@@ -35,7 +35,7 @@ function renderBlock(block: Block, onResume: () => void, context: ToolBlockConte
     case "tool":
       return renderToolBlock(block, context);
     case "interrupt":
-      return renderInterruptBlock(block, onResume);
+      return renderInterruptBlock(block, onResume, context);
   }
 }
 
@@ -138,7 +138,7 @@ export function createSessionMessages({ onResume, onRewind, onOpenSession }: Mes
                   () => onRewind(i),
                   titleOf
                 )
-              : el("div", "flex flex-col gap-4 pb-4");
+              : el("div", "flex min-w-0 flex-col gap-4 pb-4");
         if (row) {
           clearMath(row);
           row.replaceWith(next);

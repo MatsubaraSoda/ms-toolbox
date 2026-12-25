@@ -33,6 +33,10 @@ export interface SessionState {
   retry: RetryState | null;
   queue: QueueItem[];
   contextLength: number | null;
+  /** 生效自动交接水位（0 表示已关闭） */
+  handoffLimit: number;
+  /** OpenRouter 长上下文涨价悬崖（无则为 null） */
+  pricingCliff: number | null;
   messages: Message[];
 }
 
@@ -306,6 +310,8 @@ export function reduce(state: State, action: Action): State {
           retry: action.retry,
           queue: action.queue,
           contextLength: action.context_length,
+          handoffLimit: action.handoff_limit ?? 0,
+          pricingCliff: action.pricing_cliff ?? null,
         }
       );
     }
@@ -374,12 +380,18 @@ export function reduce(state: State, action: Action): State {
         {
           meta: share(state.loaded[action.session_id]?.meta, action.meta),
           contextLength: action.context_length,
+          handoffLimit: action.handoff_limit ?? 0,
+          pricingCliff: action.pricing_cliff ?? null,
         }
       );
     case "context_length":
       // 拉取期间模型可能已被改掉
       if (state.loaded[action.session_id]?.meta.model !== action.model) return state;
-      return withSession(state, action.session_id, { contextLength: action.context_length });
+      return withSession(state, action.session_id, {
+        contextLength: action.context_length,
+        ...(action.handoff_limit !== undefined && { handoffLimit: action.handoff_limit }),
+        ...(action.pricing_cliff !== undefined && { pricingCliff: action.pricing_cliff }),
+      });
     case "session_copied":
       return { ...state, copying: undefined, sessions: share(state.sessions, action.sessions) };
     case "session_renamed":

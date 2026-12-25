@@ -11,8 +11,17 @@ const LEVELS = {
   danger: { stroke: "stroke-red-500", text: "text-red-500", bar: "bg-red-500" },
 };
 
-export function contextLevel(percent: number): keyof typeof LEVELS {
-  return percent >= 90 ? "danger" : percent >= 75 ? "warning" : "normal";
+export function contextLevel(
+  usage: Pick<ContextUsage, "used" | "contextLength" | "handoffLimit" | "percent">
+): keyof typeof LEVELS {
+  if (usage.handoffLimit > 0) {
+    const handoffRatio = usage.used / usage.handoffLimit;
+    const contextRatio = usage.contextLength ? usage.used / usage.contextLength : 0;
+    if (handoffRatio >= 1 || contextRatio >= 0.9) return "danger";
+    if (handoffRatio >= 0.8 || contextRatio >= 0.75) return "warning";
+    return "normal";
+  }
+  return usage.percent >= 90 ? "danger" : usage.percent >= 75 ? "warning" : "normal";
 }
 
 function circle(): SVGCircleElement {
@@ -46,7 +55,7 @@ export function createContextRing() {
 
   const popover = el(
     "div",
-    "absolute bottom-full right-0 z-30 mb-2 hidden w-56 rounded-xl border border-foreground/10 bg-background p-3 text-xs tabular-nums shadow-lg group-hover:block group-focus-within:block"
+    "absolute bottom-full right-0 z-30 mb-2 hidden w-60 rounded-xl border border-foreground/10 bg-background p-3 text-xs tabular-nums shadow-lg group-hover:block group-focus-within:block"
   );
   popover.setAttribute("data-context-popover", "");
 
@@ -54,12 +63,12 @@ export function createContextRing() {
   root.setAttribute("data-context-ring", "");
   root.hidden = true;
 
-  const row = (label: string, value: string) =>
+  const row = (label: string, value: string, valueClass = "") =>
     el(
       "div",
       "flex justify-between gap-3",
       el("span", "text-muted-foreground", label),
-      el("span", "", value)
+      el("span", valueClass, value)
     );
 
   let shown = "";
@@ -72,8 +81,19 @@ export function createContextRing() {
     root.hidden = !usage;
     if (!usage) return;
 
-    const { used, limit, percent, input, cached, output, sessionCost } = usage;
-    const level = contextLevel(percent);
+    const {
+      used,
+      limit,
+      contextLength,
+      handoffLimit,
+      pricingCliff,
+      percent,
+      input,
+      cached,
+      output,
+      sessionCost,
+    } = usage;
+    const level = contextLevel(usage);
     const style = LEVELS[level];
     root.dataset.level = level;
     arc.setAttribute("class", style.stroke);
@@ -84,12 +104,35 @@ export function createContextRing() {
     const fill = el("div", `h-full rounded-full ${style.bar}${percent > 0 ? " min-w-1" : ""}`);
     fill.style.width = `${percent}%`;
 
-    const rows = [
+    const metaRows = [
+      handoffLimit > 0 && row("交接水位", formatTokens(handoffLimit)),
+      handoffLimit > 0 && contextLength != null && row("总上下文窗口", formatTokens(contextLength)),
+      pricingCliff != null &&
+        row("涨价悬崖", `>${formatTokens(pricingCliff)}`, "font-medium text-amber-700"),
+    ].filter((node): node is HTMLDivElement => Boolean(node));
+
+    const usageRows = [
       input > 0 && row("输入上下文", formatTokens(input)),
       cached > 0 && row("缓存命中", formatTokens(cached)),
       output > 0 && row("最近输出", formatTokens(output)),
       sessionCost > 0 && row("本会话累计花费", formatCost(sessionCost)),
     ].filter((node): node is HTMLDivElement => Boolean(node));
+
+    const sections: HTMLDivElement[] = [];
+    if (metaRows.length) {
+      sections.push(el("div", "mt-2.5 flex flex-col gap-1", ...metaRows));
+    }
+    if (usageRows.length) {
+      sections.push(
+        el(
+          "div",
+          metaRows.length
+            ? "mt-2 flex flex-col gap-1 border-t border-foreground/10 pt-2"
+            : "mt-2.5 flex flex-col gap-1",
+          ...usageRows
+        )
+      );
+    }
 
     popover.replaceChildren(
       el(
@@ -99,7 +142,7 @@ export function createContextRing() {
         el("span", "text-muted-foreground", `${formatTokens(used)} / ${formatTokens(limit)}`)
       ),
       el("div", "mt-2 h-1.5 w-full overflow-hidden rounded-full bg-foreground/10", fill),
-      ...(rows.length ? [el("div", "mt-2.5 flex flex-col gap-1", ...rows)] : [])
+      ...sections
     );
   }
 

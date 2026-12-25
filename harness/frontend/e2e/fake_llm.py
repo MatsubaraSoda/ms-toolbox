@@ -34,13 +34,28 @@ CONTEXT_LENGTH = 200_000
 PROVIDER = "FakeProvider"
 
 
-def usage_of(prompt: str, after_tool: bool) -> dict:
+def usage_of(prompt: str, after_tool: bool, messages: list[dict] | None = None) -> dict:
     completion = 400
-    level = re.search(r"\[ctx:(\d+)\]", prompt)
-    if level:
+    source = prompt
+    is_handoff = prompt.startswith("[系统提示：上下文水位自动交接]")
+    if is_handoff and messages:
+        for msg in reversed(messages):
+            if msg.get("role") == "user":
+                txt = text_of(msg)
+                if re.search(r"\[(tokens|ctx):\d+\]", txt):
+                    source = txt
+                    break
+
+    tokens_match = re.search(r"\[tokens:(\d+)\]", source)
+    level = re.search(r"\[ctx:(\d+)\]", source)
+    if tokens_match:
+        prompt_tokens = max(0, int(tokens_match[1]) - completion)
+    elif level:
         prompt_tokens = CONTEXT_LENGTH * int(level[1]) // 100 - completion
     else:
         prompt_tokens = 13_000 if after_tool else 12_000
+    if is_handoff and (tokens_match or level):
+        prompt_tokens += 500
     return {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion,
@@ -118,14 +133,33 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(REQUESTS)
         if self.path == "/api/v1/models":
             return self._json({"data": [
+                *[
+                    {
+                        "id": mid,
+                        "architecture": {"input_modalities": ["text", "image"]},
+                        # 标称上限大于实际上游窗口：应以 top_provider 为准
+                        "context_length": 1_000_000,
+                        "top_provider": {"context_length": CONTEXT_LENGTH},
+                    }
+                    for mid in ("test/mock-model", "test/sub-model")
+                ],
                 {
-                    "id": mid,
+                    "id": "test/cliff-model",
                     "architecture": {"input_modalities": ["text", "image"]},
-                    # 标称上限大于实际上游窗口：应以 top_provider 为准
                     "context_length": 1_000_000,
-                    "top_provider": {"context_length": CONTEXT_LENGTH},
-                }
-                for mid in ("test/mock-model", "test/sub-model")
+                    "top_provider": {"context_length": 1_000_000},
+                    "pricing": {
+                        "prompt": "0.0000025",
+                        "completion": "0.000015",
+                        "overrides": [
+                            {
+                                "min_prompt_tokens": 272_000,
+                                "prompt": "0.000005",
+                                "completion": "0.0000225",
+                            }
+                        ],
+                    },
+                },
             ]})
         self._json({"error": "not found"}, 404)
 
@@ -136,6 +170,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True})
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         REQUESTS.append(body)
+        self._model = body.get("model") or "test/mock-model"
         try:
             self._complete(body["messages"])
         except (BrokenPipeError, ConnectionError):
@@ -147,7 +182,8 @@ class Handler(BaseHTTPRequestHandler):
         self._chunk({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
 
     def _chunk(self, data: dict):
-        chunk = {"id": "fake", "model": "test/mock-model", "provider": PROVIDER, **data}
+        model = getattr(self, "_model", "test/mock-model")
+        chunk = {"id": "fake", "model": model, "provider": PROVIDER, **data}
         self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
         self.wfile.flush()
 
@@ -230,7 +266,18 @@ class Handler(BaseHTTPRequestHandler):
         slow = re.search(r"\[slow:(\w+)\]", prompt)
         fixture = re.search(r"\[(math|markdown|overflow)\]", prompt)
 
-        if "[recover]" in prompt:
+        if prompt.startswith("[系统提示：上下文水位自动交接]"):
+            self._stream(
+                "content",
+                "## 1. 目标与核心约束\n"
+                "- 完成 M9 同构自动交接前后端验收与界面视觉自审。\n\n"
+                "## 2. 进展状态\n"
+                "- **已完成（Done）**：已核实上下文水位线、涨价悬崖提示与交接提纯链路。\n"
+                "- **进行中（In Progress）**：等待切换至接力新会话推进后续步骤。\n\n"
+                "## 3. 下一步具体行动\n"
+                "- 点击下方接力跳转按钮进入新会话继续执行。"
+            )
+        elif "[recover]" in prompt:
             if not after_tool:
                 self._tool_call("call_recover", "read", {"path": "notes.txt"})
                 finish = "tool_calls"
@@ -241,7 +288,23 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._stream("content", "重试后的完整结论。")
         elif prompt.startswith("<subagent_notification"):
-            self._stream("content", "已收到后台子会话的结论：**缓存命中率提升到 93%**，我已并入汇总。")
+            if 'status="handoff"' in prompt:
+                self._stream("content", "已收到后台子会话的自动交接通知，后续可在其接力新会话中继续。")
+            else:
+                self._stream("content", "已收到后台子会话的结论：**缓存命中率提升到 93%**，我已并入汇总。")
+        elif "[child-handoff]" in prompt:
+            self._stream("content", "后台子会话已完成阶段调研，上下文即将达到自动交接水位。")
+        elif "[bg-handoff]" in prompt:
+            if after_tool:
+                self._stream("content", "后台交接子任务已派出，等待状态通知。")
+            else:
+                self._tool_call("call_bg_handoff", "subagent", {
+                    "prompt": "[child-handoff] [ctx:85] 后台大上下文调研",
+                    "title": "交接子调研员",
+                    "model": "test/sub-model",
+                    "run_in_background": True,
+                })
+                finish = "tool_calls"
         elif "[child]" in prompt:
             self._stream("content", "子会话进行中…")
             self._wait("child")
@@ -294,7 +357,7 @@ class Handler(BaseHTTPRequestHandler):
 
         self._send({}, finish)
         # 与 OpenRouter 一致：用量在末帧单独下发
-        self._chunk({"choices": [], "usage": usage_of(prompt, after_tool)})
+        self._chunk({"choices": [], "usage": usage_of(prompt, after_tool, messages)})
         self.wfile.write(b"data: [DONE]\n\n")
 
 

@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { contextLevel } from "../../src/context-ring";
 import type { AssistantMessage } from "../../src/messages/types";
 import type { ServerMessage, StoredMessage, TurnUsage } from "../../src/protocol";
 import { initialState, reduce } from "../../src/store";
@@ -41,7 +42,15 @@ test("上下文用量取最新回合，花费累计整个会话", () => {
   const first = turn(usage({ prompt_tokens: 900, context_tokens: 1000, cost: 0.001 }));
   const second = turn(usage());
   expect(contextUsage([first, second], 20000)).toEqual({
-    used: 14200, limit: 20000, percent: 71, input: 14000, cached: 8000, output: 200,
+    used: 14200,
+    limit: 20000,
+    contextLength: 20000,
+    handoffLimit: 0,
+    pricingCliff: null,
+    percent: 71,
+    input: 14000,
+    cached: 8000,
+    output: 200,
     sessionCost: expect.closeTo(0.0074),
   });
   // 回溯掉末轮后回退；新占位尚无用量时沿用上一轮
@@ -50,13 +59,39 @@ test("上下文用量取最新回合，花费累计整个会话", () => {
   expect(contextUsage([second], 100)?.percent).toBe(100);
 });
 
+test("开启自动交接水位时：进度与预警对齐 handoffLimit，保留总窗口与涨价悬崖", () => {
+  const near = turn(usage({ prompt_tokens: 189_600, context_tokens: 190_000 }));
+  const result = contextUsage([near], 1_000_000, 231_200, 272_000)!;
+  expect(result).toMatchObject({
+    used: 190_000,
+    limit: 231_200,
+    contextLength: 1_000_000,
+    handoffLimit: 231_200,
+    pricingCliff: 272_000,
+  });
+  expect(result.percent).toBeCloseTo((190_000 / 231_200) * 100, 5);
+  expect(contextLevel(result)).toBe("warning");
+
+  const calm = contextUsage([turn(usage({ prompt_tokens: 150_000, context_tokens: 150_400 }))], 1_000_000, 231_200, 272_000)!;
+  expect(contextLevel(calm)).toBe("normal");
+
+  const over = contextUsage([turn(usage({ prompt_tokens: 235_000, context_tokens: 235_400 }))], 1_000_000, 231_200, 272_000)!;
+  expect(over.percent).toBe(100);
+  expect(contextLevel(over)).toBe("danger");
+
+  // 无总窗口但开启 handoffLimit 时仍按 handoffLimit 计算
+  const nonCatalog = contextUsage([turn(usage({ prompt_tokens: 127_600, context_tokens: 128_000 }))], null, 256_000, null)!;
+  expect(nonCatalog).toMatchObject({ limit: 256_000, contextLength: null, handoffLimit: 256_000, percent: 50 });
+  expect(contextLevel(nonCatalog)).toBe("normal");
+});
+
 test("窗口未知或旧存档无用量时隐藏，空会话显示 0%", () => {
   expect(contextUsage([turn(usage())], null)).toBeNull();
   expect(contextUsage([turn()], 20000)).toBeNull();
   expect(contextUsage([], 20000)).toMatchObject({ used: 0, percent: 0, sessionCost: 0 });
 });
 
-test("usage 与 context_length 变更触发新引用", () => {
+test("usage、context_length 与 handoff 元数据变更触发新引用", () => {
   const meta = {
     id: "a", title: "A", effort: "" as const, workspace_dir: ".", model: "m",
     provider: "", tools: [], system_prompt: "",
@@ -67,7 +102,9 @@ test("usage 与 context_length 变更触发新引用", () => {
   const loaded = reduce(initialState, {
     type: "session_loaded", session_id: "a", meta, messages: [turn(usage())], sessions: [],
     draft: null, draft_seq: 0, retry: null, queue: [], context_length: null,
+    handoff_limit: 256_000, pricing_cliff: null,
   });
+  expect(loaded.loaded.a).toMatchObject({ contextLength: null, handoffLimit: 256_000, pricingCliff: null });
 
   const same = reduce(loaded, snapshot(usage()));
   expect(same.loaded.a.messages).toBe(loaded.loaded.a.messages);
@@ -76,15 +113,19 @@ test("usage 与 context_length 变更触发新引用", () => {
   expect((grown.loaded.a.messages[0] as AssistantMessage).usage?.total_tokens).toBe(30000);
 
   const length = (model: string): ServerMessage => ({
-    type: "context_length", session_id: "a", model, context_length: 200000,
+    type: "context_length", session_id: "a", model, context_length: 1_000_000,
+    handoff_limit: 231_200, pricing_cliff: 272_000,
   });
   expect(reduce(grown, length("other"))).toBe(grown);
   const known = reduce(grown, length("m"));
-  expect(known.loaded.a.contextLength).toBe(200000);
-  const updated = reduce(known, {
-    type: "config_updated", session_id: "a", meta: { ...meta, model: "n" }, sessions: [], context_length: null,
+  expect(known.loaded.a).toMatchObject({
+    contextLength: 1_000_000, handoffLimit: 231_200, pricingCliff: 272_000,
   });
-  expect(updated.loaded.a.contextLength).toBeNull();
+  const updated = reduce(known, {
+    type: "config_updated", session_id: "a", meta: { ...meta, model: "n" }, sessions: [],
+    context_length: null, handoff_limit: 0, pricing_cliff: null,
+  });
+  expect(updated.loaded.a).toMatchObject({ contextLength: null, handoffLimit: 0, pricingCliff: null });
 });
 
 test("未知事件不改变状态", () => {

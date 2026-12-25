@@ -20,6 +20,16 @@ function toBlock(block: StoredBlock, running: boolean): Block {
         ...(block.call_id && { callId: block.call_id }),
       };
     }
+    case "interrupt":
+      if (block.reason === "handoff") {
+        return {
+          type: "interrupt",
+          reason: "handoff",
+          nextSessionId: block.next_session_id ?? "",
+          ...(block.next_title && { nextTitle: block.next_title }),
+        };
+      }
+      return block;
     default:
       return block;
   }

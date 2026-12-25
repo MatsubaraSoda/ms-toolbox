@@ -36,8 +36,15 @@ export function usageDetail(usage: TurnUsage): string {
 
 export interface ContextUsage {
   used: number;
+  /** 圆环与进度条对齐的基准上限：开启自动交接时取 handoffLimit，否则取 contextLength */
   limit: number;
-  /** 0–100 */
+  /** 模型总上下文窗口（未知时为 null） */
+  contextLength: number | null;
+  /** 生效自动交接水位（0 表示已关闭） */
+  handoffLimit: number;
+  /** OpenRouter 长上下文涨价悬崖（无则为 null） */
+  pricingCliff: number | null;
+  /** 0–100（相对 limit 的占比） */
   percent: number;
   /** 以下三项取最新一步 */
   input: number;
@@ -49,9 +56,17 @@ export interface ContextUsage {
 
 /**
  * 上下文圆环数据：取最新一条带用量的回复（回溯后自然回退到剩余的最新回合）。
- * 窗口未知时返回 null；有回复内容却完全没有用量记录（旧存档）时同样返回 null，避免误报 0%。
+ * 窗口与交接水位均未知时返回 null；有回复内容却完全没有用量记录（旧存档）时同样返回 null，避免误报 0%。
  */
-export function contextUsage(messages: StoredMessage[], limit: number | null): ContextUsage | null {
+export function contextUsage(
+  messages: StoredMessage[],
+  contextLength: number | null,
+  handoffLimit = 0,
+  pricingCliff: number | null = null
+): ContextUsage | null {
+  const effectiveHandoff = handoffLimit > 0 ? handoffLimit : 0;
+  const effectiveContext = contextLength && contextLength > 0 ? contextLength : null;
+  const limit = effectiveHandoff > 0 ? effectiveHandoff : effectiveContext;
   if (!limit) return null;
   let last: TurnUsage | undefined;
   let sessionCost = 0;
@@ -72,6 +87,9 @@ export function contextUsage(messages: StoredMessage[], limit: number | null): C
   return {
     used,
     limit,
+    contextLength: effectiveContext,
+    handoffLimit: effectiveHandoff,
+    pricingCliff: pricingCliff && pricingCliff > 0 ? pricingCliff : null,
     percent: Math.min((used / limit) * 100, 100),
     input,
     cached: last?.cached_tokens ?? 0,
