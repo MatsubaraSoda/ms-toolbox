@@ -54,7 +54,11 @@
    - 工具正常返回时原地更新 `result`（统一存为纯 `str`）：返回值（或 `ToolResult.result`）是 `ToolError` 时记 `status="failed"`，否则记 `"completed"`；若工具内部抛出未捕获异常（非 `CancelledError`），内核捕获完整 Traceback 并原地更新 `status="failed"` 回传模型，引导模型区分传参错误（自行修正重试）与工具代码 Bug（立即停止汇报）。
 4. **流式思考计时与草稿序号（`seconds` / `draft` / `seq`）**：流式模式（`llm.STREAM=True`）下，从收到本轮第一个非空 `reasoning` 增量起计时（`time.monotonic()`），至收到第一个正文/工具调用增量或本轮 `fetch_llm` 返回时截止，记录 `max(1, round(elapsed))` 至 `thought.seconds`（非流式模式省略该字段）。同时为每个会话维护未落盘流式内存草稿 `draft`（`{"thought": "...", "text": "..."}`，生成工具调用时另含 `"tool_calls": [{"index", "call_id", "name", "args_text"}]`；无未落盘内容时为 `None`）与单调递增序号 `seq`；每次**下发**增量时推进 `seq` 并更新 `draft`（节流缓冲中的内容两者都不计，快照与增量因此不会重复）。思考与正文写入消息块前清出草稿；工具调用则逐个在其工具块写入 `ui_messages` 时移出，执行前面的工具期间，后面的调用仍留在草稿中。
    - **工具调用参数节流（`tool_stream.py`）**：`llm.py` 对每帧 `tool_calls` 回调 `on_delta("tool_call", {"index", "call_id", "name", "delta"})`（`call_id` / `name` 为累计值，`delta` 为本帧 `arguments` 片段）。每个 `index` 首次出现或 `call_id` / `name` 变化时立即下发，纯参数增量按 60ms 窗口合并；流结束或抛错前送出尾包，停止时直接取消定时器。同一请求的所有下发共用一把锁，保证按 `seq` 顺序发出。首个工具增量与思考、正文一样立即清除重试状态。
-5. **步数上限中断**：本轮全部工具闭合落盘后，若 `max_steps > 0 and step >= max_steps`，追加 `{"type": "interrupt", "reason": "max_steps"}` 并退出循环。
+5. **自动会话交接（Auto-Handoff，`handoff.py` + `kernel.py`）**：全系统 100% 硅碳同构、零 `is_subagent` 分支。进入主循环完成 `build_request()` 后（确保目录缓存已热），读取会话最新 `context_tokens` 为 `initial_ctx`，按 `compute_effective_handoff_limit(model, provider)` 计算生效水位 `min(handoff_tokens, int(cliff * 0.85), int(ctx_len * 0.80))`（`handoff_tokens <= 0` 时返回 `0` 关闭），并施加越线续聊防死循环棘轮：若 `initial_ctx >= base_limit`，本次循环动态刹车线上浮至 `initial_ctx + 64000`（若窗口已知则封顶 `max(initial_ctx + 8000, int(ctx_len * 0.92))`）。在两处协议闭合安全边界触发单次交接步：
+   - **触发点 A（工具闭合落盘后、紧贴 `max_steps` 之前）**：若 `active_limit > 0` 且 `last_context_tokens + added_tool_chars // 3 >= active_limit`，立即执行单次交接步并 `break`。
+   - **触发点 B（无 `tool_calls` 正常回复落盘后，边界 c）**：若 `active_limit > 0` 且 `last_context_tokens >= active_limit`，先落盘正常回复并禁止因后台 `notification` 自动续跑；若队列无待吸纳的 `user` 项，立即趁热缓存执行单次交接步并 `break`。
+   - **100% Cache-Safe 单次交接步**：`request_base` 字节级不变（不改 `tools` / `system` / `reasoning` / `cache_control`，严禁加 `tool_choice`），向 `session.api_messages` 持久化追加结构化 `role: "user"` 交接提纯指令（不污染 `ui_messages`），仅发起唯一一次 `_request_step()`（绝不中途取消流）。若顽固模型仍返回 `tool_calls`，不执行工具、不重发请求，保留 `assistant_message`（含 `reasoning_details`）并为每个 `tool_call_id` 补写合成拒收 `role: "tool"` 消息（UI 记 `status="cancelled"`）。随后调用 `create_handoff_session()` 花费 `$0` 静态克隆配置并预装 `<handoff_context>` 与确定性提取的文件足迹（绝不自动启动），触发 `_notify_update(next_session)` 使外壳感知新会话诞生，最后在原会话末尾写入 `{"type": "interrupt", "reason": "handoff", "next_session_id": ..., "next_title": ...}` 落盘退出。
+6. **步数上限中断**：本轮全部工具闭合落盘且未触发交接后，若 `max_steps > 0 and step >= max_steps`，追加 `{"type": "interrupt", "reason": "max_steps"}` 并退出循环。
 
 ### 2.3 瞬态故障自动重试（`retry.py`）
 
@@ -121,8 +125,8 @@
 | `user` 入队且空闲 | 重置计数并启动（吸纳时清掉旧中断） |
 | `notification` 入队且空闲 | 无中断且连续自动唤醒 `< MAX_AUTO_WAKES`（8）才启动，否则只排队 |
 | 任务正常收尾且队列非空 | `runner` 的 `finally` 在无 `await` 的同步段内 pop 并复查：有 `user` 项直接启动，否则按 `notification` 规则 |
-| 被 Stop / `error` / `max_steps` / 任务异常 | 队列原样保留，不自动唤醒 |
-| `continue_session` | 弹出中断块，或无中断但队列非空时启动，并重置计数 |
+| 被 Stop / `error` / `max_steps` / `handoff` / 任务异常 | 队列原样保留，不自动唤醒 |
+| `continue_session` | 弹出中断块，或无中断但队列非空时启动，并重置计数；停在 `handoff` 且队列为空时返回 `False`（不盲目弹中断发空请求） |
 
 自动唤醒计数仅存内存。任务被取消时（含吸纳前被停止），末尾 assistant 一律补记 `stopped`。`kernel.start` 对运行中会话返回现有任务；`kernel.run` 会一直等到该会话彻底静默（含收尾续跑的新任务），续跑任务使用磁盘新实例，调用方须重新 `Session.load` 取结果。
 
@@ -141,7 +145,7 @@
 **静默结算**（`_settle_background_job`，全程无 `await`）。触发点：`runner` 收尾同步段（在队列续跑判定之后）、首拍前取消兜底、`notification` 入队但未能唤醒目标、归属被撤销或转移。
 
 - 仍在运行（含刚被自身队列续跑）：不结算。
-- 停在 `stopped` / `error` / `max_steps` 或任务异常退出（记 `error`）：立即结算。
+- 停在 `stopped` / `error` / `max_steps` / `handoff` 或任务异常退出（记 `error`）：立即结算。
 - 正常完成但仍有未结算的后台子任务：暂不结算；后代完工通知唤醒它汇总后再结算。若通知因中断态或唤醒上限无法唤醒它，则按现状结算，避免悬空。
 
 - 正常完成但队列非空（通常因达到 `MAX_AUTO_WAKES` 未消费）：`status` 降级为 `max_steps` 并附说明；`subagent` 空 `prompt` 续跑即可消费。
@@ -173,6 +177,6 @@
 
 | 场景 | Web UI（图形交互） | Subagent 工具（参数驱动） | 未来 CLI（命令交互） |
 | --- | --- | --- | --- |
-| **循环结束检查** | 末尾为 `interrupt` 时渲染提示框与「继续执行 / 点击重试」按钮 | `get_interrupt()` 为 `None` 提取末尾 `text` 汇报；非空则返回对应 `status` 与续跑指引 | `get_interrupt()` 非空时打印中断原因，提示输入 `/continue` |
-| **原地恢复继续** | 点击按钮 ➔ `kernel.continue_session(session)` | `session_id` 非空且 `prompt=""` ➔ 有中断则 `pop_interrupt()` 后前台 `run` 或后台启动；无中断直接返回结果 | 输入 `/continue` ➔ 校验 `get_interrupt()` 后 `pop_interrupt()` ➔ `await kernel.run(session)` |
+| **循环结束检查** | 末尾为 `interrupt` 时渲染提示框（`handoff` 展示接力新会话 `next_session_id` 跳转引导；其余展示「继续执行 / 点击重试」） | `get_interrupt()` 为 `None` 提取末尾 `text` 汇报；`handoff` 保留交接正文并附 `next_session_id` 接棒指引；其余返回对应 `status` 与续跑指引 | `get_interrupt()` 非空时打印中断原因（`handoff` 提示切换 `next_session_id`，其余提示 `/continue`） |
+| **原地恢复继续** | 点击按钮 ➔ `kernel.continue_session(session)`（`handoff` 且空队列时拒绝） | `session_id` 非空且 `prompt=""` ➔ `handoff` 幂等返回交接结果不启动；其余中断 `pop_interrupt()` 后启动；无中断直接返回结果 | 输入 `/continue` ➔ 校验 `get_interrupt()` 后 `pop_interrupt()` ➔ `await kernel.run(session)` |
 | **放弃恢复直接提问** | 输入框发新消息 ➔ `kernel.submit`（吸纳时自动清旧中断） | `session_id` 与 `prompt` 均非空 ➔ `add_user_message`（自动清旧中断）➔ `await kernel.run(session)` | 直接输入新文本 ➔ `add_user_message`（自动清旧中断）➔ `await kernel.run(session)` |

@@ -167,7 +167,8 @@ def build_subagent_manual(subagent_func) -> str:
         "## 4. 调用模式速查\n"
         "1. **新建会话**：`session_id` 留空，传入 `prompt` 与 `model`，并按需显式指定 `tools`（不传默认为空列表无工具）、`system_prompt` 与 `title`。\n"
         "2. **多轮追问**：传入已有 `session_id` 与新 `prompt`，在同一会话上下文中继续追问或布置下一步（`tools` / `system_prompt` 不传则保持原配置，传入则覆盖更新）。\n"
-        "3. **中断续跑**：当子会话返回 `status: max_steps` 或 `status: error` 时，传入 `session_id` 且将 `prompt` 留空，即可原地继续执行或重试。对已正常完成的会话传空 `prompt` 会直接返回其最终结果。\n\n"
+        "3. **中断续跑**：当子会话返回 `status: max_steps` 或 `status: error` 时，传入 `session_id` 且将 `prompt` 留空，即可原地继续执行或重试。对已正常完成的会话传空 `prompt` 会直接返回其最终结果。\n"
+        "4. **自动交接（`status: handoff`）**：当子会话达到上下文水位上限时，系统会自动提纯交接总结并静态创建已预装现场的接力新会话 `next_session_id`；请直接传入 `session_id=\"<next_session_id>\"` 与非空 `prompt` 唤醒接力新会话继续推进（无需重复传 `model` / `tools` / `system_prompt`）。\n\n"
         "## 5. 前台同步与后台异步\n"
         "- **前台同步（默认）**：阻塞等待子会话完成并直接返回结论；我停止当前会话时子会话一并停止。目标正在运行时拒绝调用。\n"
         "- **后台异步（`run_in_background=True`）**：立即返回 `status: async_launched`，子会话独立运行，停止当前会话不影响它。"
@@ -178,14 +179,18 @@ def build_subagent_manual(subagent_func) -> str:
     )
 
 
+def _extract_last_text(session: Session) -> str:
+    blocks = session.ui_messages[-1].get("blocks", []) if session.ui_messages else []
+    text_blocks = [b["content"] for b in blocks if b["type"] == "text" and b.get("content")]
+    return text_blocks[-1] if text_blocks else ""
+
+
 def describe_result(session: Session) -> tuple[str, str]:
     """返回已静默会话的 (status, 正文)，供工具回执与后台完工通知共用"""
     interrupt = session.get_interrupt()
 
     if interrupt is None:
-        blocks = session.ui_messages[-1].get("blocks", []) if session.ui_messages else []
-        text_blocks = [b["content"] for b in blocks if b["type"] == "text" and b.get("content")]
-        body = text_blocks[-1] if text_blocks else "（子会话已完成执行，但未输出正文内容。）"
+        body = _extract_last_text(session) or "（子会话已完成执行，但未输出正文内容。）"
         if queue.list_items(session.id):
             return "max_steps", (
                 "队列中仍有未汇总的子任务通知或消息（通常是自动唤醒次数已达上限），任务尚未完成。\n"
@@ -195,7 +200,21 @@ def describe_result(session: Session) -> tuple[str, str]:
         return "completed", body
 
     reason = interrupt["reason"]
-    if reason == "max_steps":
+    if reason == "handoff":
+        next_id = interrupt.get("next_session_id", "")
+        summary = _extract_last_text(session) or "（该子会话未输出文字交接摘要，请结合工作区文件或接力新会话核实当前现场。）"
+        if next_id:
+            guide = (
+                f"该子会话已达到上下文水位上限，系统已自动整理交接总结并静态创建接力新会话 "
+                f"`{next_id}`（已预装交接上下文与文件足迹，尚未启动）。\n"
+                f"next_session_id: {next_id}\n"
+                f'如需继续推进剩余工作，请调用 subagent(session_id="{next_id}", prompt="...", run_in_background=True)'
+                "（前台同步可省略 run_in_background）；若确需在原会话补问，请传入非空 prompt。"
+            )
+        else:
+            guide = "该子会话已达到上下文水位上限并输出交接总结。"
+        body = f"{guide}\n\n---\n\n{summary}"
+    elif reason == "max_steps":
         body = (
             "已达到单次最大步数上限，任务尚未完成。\n"
             f'如需接着当前进度继续执行，请调用 subagent(session_id="{session.id}") 并将 prompt 留空；'
@@ -258,10 +277,12 @@ def _find_session_id(session_id: str) -> str | None:
 
 
 def _is_finished(session: Session) -> bool:
-    """空 prompt 调用时是否已无可继续的内容"""
+    """空 prompt 调用时是否已无可继续的内容（已交接完结的 handoff 会话同样直接幂等返回）"""
+    interrupt = session.get_interrupt()
+    if interrupt is not None:
+        return interrupt.get("reason") == "handoff"
     return (
-        session.get_interrupt() is None
-        and not queue.list_items(session.id)
+        not queue.list_items(session.id)
         and not kernel.has_pending_jobs(session.id)
     )
 

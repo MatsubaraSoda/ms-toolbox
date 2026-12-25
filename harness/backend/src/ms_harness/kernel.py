@@ -7,6 +7,13 @@ import traceback
 
 from ms_harness import llm, queue, retry
 from ms_harness.config import get_harness_config
+from ms_harness.handoff import (
+    HANDOFF_CANCELLED_TOOL_RESULT,
+    HANDOFF_SUMMARY_PROMPT,
+    compute_active_handoff_limit,
+    create_handoff_session,
+    get_session_context_tokens,
+)
 from ms_harness.llm import (
     fetch_llm,
     get_model_modalities,
@@ -274,10 +281,17 @@ def _wake(session_id: str, by_user: bool):
 
 
 def continue_session(session: Session) -> bool:
-    """手动继续：弹出中断块续跑；无中断但队列非空时也启动消费"""
+    """手动继续：弹出中断块续跑；无中断但队列非空时也启动消费。
+
+    停在 handoff 中断且队列为空时，当前会话本轮已闭合结束，不盲目弹出中断发起空续跑请求。
+    """
     if is_running(session.id):
         return False
-    if session.pop_interrupt() is None and not queue.list_items(session.id):
+    interrupt = session.get_interrupt()
+    has_queued = bool(queue.list_items(session.id))
+    if interrupt is not None and interrupt.get("reason") == "handoff" and not has_queued:
+        return False
+    if session.pop_interrupt() is None and not has_queued:
         return False
     _auto_wakes.pop(session.id, None)
     start(session)
@@ -574,6 +588,126 @@ async def _request_step(
         return msg, parsed_args_list, seconds, response_body
 
 
+async def _perform_handoff_step(
+    session: Session,
+    ui_assistant: dict,
+    request_base: dict,
+    supports_image: bool,
+    on_delta=None,
+):
+    """执行 100% Cache-Safe 单次交接提纯步并静态创建接力新会话。
+
+    铁律：
+    - request_base 字节级不变（不改 tools / system / reasoning / cache_control，绝不加 tool_choice）；
+    - 向 api_messages 持久化追加一条冷静结构化的 role="user" 提纯指令（不污染 ui_messages）；
+    - 仅发起唯一一次 _request_step，绝不中途取消流；
+    - 若顽固模型仍返回 tool_calls，不执行工具、不重发请求，保留 assistant_message（含 reasoning_details）
+      并为每个 tool_call_id 补写合成 role="tool" 拒收消息（UI 记 status="cancelled"）合法闭合协议轨；
+    - 静态创建接力新会话、通知外壳新会话诞生，并在原会话末尾追加 handoff 中断块。
+    """
+    session.api_messages.append({
+        "role": "user",
+        "content": [{"type": "text", "text": HANDOFF_SUMMARY_PROMPT}],
+    })
+    session.save_messages()
+
+    api_messages = strip_unsupported_images(session.api_messages, supports_image)
+    request_body = {
+        **request_base,
+        "messages": [
+            {"role": "system", "content": session.meta["system_prompt"]},
+            *api_messages,
+        ],
+    }
+
+    try:
+        msg, parsed_args_list, thought_seconds, response_body = await _request_step(
+            session, request_body, on_delta
+        )
+    except Exception as e:
+        ui_assistant["blocks"].append({
+            "type": "interrupt",
+            "reason": "error",
+            "detail": str(e),
+        })
+        return
+
+    assistant_message = {
+        "role": "assistant",
+        "content": msg["content"],
+    }
+    if msg.get("tool_calls"):
+        assistant_message["tool_calls"] = msg["tool_calls"]
+    if msg.get("reasoning_details"):
+        assistant_message["reasoning_details"] = msg["reasoning_details"]
+
+    session.api_messages.append(assistant_message)
+
+    usage = accumulate_usage(
+        ui_assistant.get("usage"), response_body, session.meta.get("provider", "")
+    )
+    if usage:
+        ui_assistant["usage"] = usage
+
+    if msg.get("reasoning"):
+        thought_block = {
+            "type": "thought",
+            "content": msg["reasoning"],
+        }
+        if llm.STREAM and thought_seconds is not None:
+            thought_block["seconds"] = thought_seconds
+        ui_assistant["blocks"].append(thought_block)
+
+    summary_text = (msg.get("content") or "").strip()
+    if msg.get("content"):
+        ui_assistant["blocks"].append({
+            "type": "text",
+            "content": msg["content"],
+        })
+
+    _clear_draft(session.id)
+
+    # 顽固模型在交接步仍返回 tool_calls：不执行工具、不重发请求，合成拒收消息合法闭合协议轨
+    if "tool_calls" in assistant_message:
+        for tool_call, func_args in zip(assistant_message["tool_calls"], parsed_args_list):
+            call_id = tool_call["id"]
+            session.api_messages.append({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": json.dumps(
+                    {"result": HANDOFF_CANCELLED_TOOL_RESULT}, ensure_ascii=False
+                ),
+            })
+            ui_assistant["blocks"].append({
+                "type": "tool",
+                "call_id": call_id,
+                "name": tool_call["function"]["name"],
+                "args": func_args,
+                "result": HANDOFF_CANCELLED_TOOL_RESULT,
+                "status": "cancelled",
+            })
+
+    if not summary_text:
+        prior_texts = [
+            b["content"].strip()
+            for b in ui_assistant["blocks"]
+            if b.get("type") == "text"
+            and isinstance(b.get("content"), str)
+            and b["content"].strip()
+        ]
+        summary_text = prior_texts[-1] if prior_texts else ""
+
+    next_session = create_handoff_session(session, summary_text)
+    await _notify_update(next_session)
+
+    ui_assistant["blocks"].append({
+        "type": "interrupt",
+        "reason": "handoff",
+        "next_session_id": next_session.id,
+        "next_title": next_session.meta["title"],
+    })
+
+
 async def run_agent_loop(
     session: Session,
     on_delta=None,
@@ -635,6 +769,15 @@ async def run_agent_loop(
             await save_and_update()
             return
 
+        # build_request 已确保 OpenRouter 目录缓存就绪：据此计算本次循环的生效交接水位（含越线棘轮）
+        initial_ctx = get_session_context_tokens(session)
+        last_context_tokens = initial_ctx
+        active_limit = compute_active_handoff_limit(
+            session.meta.get("model", ""),
+            session.meta.get("provider", ""),
+            initial_ctx=initial_ctx,
+        )
+
         while True:
             step += 1
             api_messages = strip_unsupported_images(session.api_messages, supports_image)
@@ -683,6 +826,7 @@ async def run_agent_loop(
             )
             if usage:
                 ui_assistant["usage"] = usage
+                last_context_tokens = usage["context_tokens"]
 
             if msg.get("reasoning"):
                 thought_block = {
@@ -704,6 +848,16 @@ async def run_agent_loop(
             _keep_draft_tool_calls(session.id, draft_calls if "tool_calls" in assistant_message else [])
 
             if "tool_calls" not in assistant_message:
+                # 触发点 B（边界 c）：正常回复已达到水位时，禁止因后台 notification 自动续跑；
+                # 队列无待吸纳的 user 消息则立即趁热缓存执行单次交接步并退出循环
+                if active_limit > 0 and last_context_tokens >= active_limit:
+                    await save_and_update()
+                    if queue.has_user_item(session.id) and await drain_queue():
+                        continue
+                    await _perform_handoff_step(
+                        session, ui_assistant, request_base, supports_image, on_delta
+                    )
+                    break
                 # 边界 (c)：本应结束时队列非空则续跑；仅剩通知且步数用尽时交给收尾唤醒
                 within_limit = max_steps <= 0 or step < max_steps
                 if (within_limit or queue.has_user_item(session.id)) and await drain_queue():
@@ -711,6 +865,7 @@ async def run_agent_loop(
                 break
 
             await save_and_update()
+            added_tool_chars = 0
 
             while pending_tool_calls:
                 tool_call, func_args = pending_tool_calls[0]
@@ -774,10 +929,12 @@ async def run_agent_loop(
                 # 当作 JSON 数组/对象强行解析，导致文件内容残缺丢失。
                 # 因此在发给模型时统一包裹为合法的 JSON 对象字符串（同时对 OpenAI/Claude 等模型也完全兼容），
                 # 而下方的 ui_assistant 则继续保留原始纯文本以保证前端阅读体验。
+                tool_content = json.dumps({"result": tool_result.result}, ensure_ascii=False)
+                added_tool_chars += len(tool_content)
                 session.api_messages.append({
                     "role": "tool",
                     "tool_call_id": call_id,
-                    "content": json.dumps({"result": tool_result.result}, ensure_ascii=False),
+                    "content": tool_content,
                 })
 
                 # 所有 tool 消息闭合后，若本轮有工具请求借道传递多模态内容，统一追加一条 user 消息
@@ -792,6 +949,14 @@ async def run_agent_loop(
                     pending_user_content.clear()
 
                 await save_and_update()
+
+            # 触发点 A：本轮工具已全部闭合落盘，计入新增工具输出字符估算，优先保护钱包与上下文质量
+            effective_ctx = last_context_tokens + added_tool_chars // 3
+            if active_limit > 0 and effective_ctx >= active_limit:
+                await _perform_handoff_step(
+                    session, ui_assistant, request_base, supports_image, on_delta
+                )
+                break
 
             if max_steps > 0 and step >= max_steps and not queue.has_user_item(session.id):
                 # reason="max_steps": 本轮工具已执行完毕，但连续循环步数达到 max_steps 上限

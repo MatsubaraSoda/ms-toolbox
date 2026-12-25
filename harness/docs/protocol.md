@@ -68,7 +68,7 @@ HTTP 请求路径先剥离 `?query` 再做百分号解码，`Content-Type` 取�
 | `submit_chat` | 发送消息（含文本或图片附件），**运行中可用** | `session_id`, `content`, `files`, `client_id`（可选，作为队列项 `id`）, `config`（仅新会话首条携带）, `title`（可选，仅新会话生效；留空用默认标题） | 新会话首条先回 `session_loaded`（目录无效回 `workspace_error`）；消息入队后广播 `queue_state`，空闲则启动并广播 `running_state`、`messages`、`stream_delta` |
 | `withdraw_queued` | 撤回尚未被吸纳的排队消息 | `session_id`, `item_id` | `queue_withdrawn`（成功时另广播 `queue_state`） |
 | `stop_chat` | 运行中点击 `⏹` 停止按钮 | `session_id` | 调用 `kernel.stop()`，触发 `messages` 与 `running_state` |
-| `continue_chat` | 点击中断提示框的「继续执行 / 点击重试」 | `session_id` | 弹出末尾中断块（或在无中断但队列非空时）启动内核，触发 `running_state`、`messages`、`stream_delta` |
+| `continue_chat` | 点击中断提示框的「继续执行 / 点击重试」 | `session_id` | 弹出末尾中断块（或在无中断但队列非空时）启动内核，触发 `running_state`、`messages`、`stream_delta`；停在 `handoff` 且空队列时返回 `error` 提示切换至接力新会话或发新消息追问 |
 | `update_config` | 右侧边栏编辑当前会话配置后点击保存 | `session_id`, `config`, `title`（可选；也接受 `config.title`，顶层优先；传空串恢复默认标题，缺省不改） | `config_updated`（目录不存在回 `workspace_error`；若变更工作区或取消勾选 `bash` 则自动销毁容器） |
 | `open_app_dir` | 打开应用目录（`config.yaml` 等所在处） | 无 | 无（系统资源管理器打开；失败回 `error`） |
 | `reload_agents` | 浏览器窗口重新获得焦点（`focus` 事件） | 无 | `agents_updated` |
@@ -81,13 +81,13 @@ HTTP 请求路径先剥离 `?query` 再做百分号解码，`Content-Type` 取�
 
 | `type` | 发送时机 | 附带字段（除 `type` 外） |
 | --- | --- | --- |
-| `session_loaded` | `load_session` 读取完毕，或新会话首条 `submit_chat` 创建会话后 | `session_id`, `meta`, `messages`（UI 消息数组）, `sessions`, `draft`（`{"thought": str, "text": str, "tool_calls"?: [{"index": int, "call_id": str, "name": str, "args_text": str}]} \| None`）, `draft_seq`（`int`）, `retry`（`{"attempt": int, "max_attempts": int} \| None`，正在自动重试时非空）, `queue`（待处理队列项数组）, `context_length`（`int \| None`，会话模型的上下文窗口） |
+| `session_loaded` | `load_session` 读取完毕，或新会话首条 `submit_chat` 创建会话后 | `session_id`, `meta`, `messages`（UI 消息数组）, `sessions`, `draft`（`{"thought": str, "text": str, "tool_calls"?: [{"index": int, "call_id": str, "name": str, "args_text": str}]} \| None`）, `draft_seq`（`int`）, `retry`（`{"attempt": int, "max_attempts": int} \| None`，正在自动重试时非空）, `queue`（待处理队列项数组）, `context_length`（`int \| None`，会话模型的上下文窗口）, `handoff_limit`（`int`，自动交接生效水位，`0` 表示关闭）, `pricing_cliff`（`int \| None`，长上下文涨价悬崖阈值） |
 | `queue_withdrawn` | 处理 `withdraw_queued` 后 | `session_id`, `item_id`, `ok`（已消费或不存在为 `false`）, `item`（仅成功时，含原文与附件） |
 | `session_copied` | `copy_session` 复制会话目录并生成新标题后 | `sessions` |
 | `session_renamed` | `rename_session` 更新会话标题并落盘后 | `sessions` |
 | `session_deleted` | `delete_session` 清理容器与本地会话目录后 | `session_id`, `sessions` |
 | `session_rewound` | `rewind_session` 截断双轨历史并落盘后（随后广播空 `queue_state`） | `session_id`, `messages`, `content`（回填输入框的原文本）, `assets`（原附件）, `meta`, `sessions`；发给其他连接的副本中 `content` 为 `""`、`assets` 为 `[]` |
-| `config_updated` | `update_config` 校验通过并保存配置后 | `session_id`, `meta`, `sessions`, `context_length` |
+| `config_updated` | `update_config` 校验通过并保存配置后 | `session_id`, `meta`, `sessions`, `context_length`, `handoff_limit`, `pricing_cliff` |
 | `agents_updated` | `reload_agents` 重新读取 Agent 预设列表后 | `agents` |
 
 #### 后端 ➔ 前端：状态同步
@@ -96,7 +96,7 @@ HTTP 请求路径先剥离 `?query` 再做百分号解码，`Content-Type` 取�
 | --- | --- | --- | --- |
 | `init_state` | 单发 | WebSocket 连接刚建立时，或收到 `init_session` 时 | `agents`, `tools`（内置工具名列表 `BUILTIN_TOOLS`）, `sessions`, `running_sessions`（忙碌会话）。`agents.yaml` 无法解析时 `agents` 为 `[]`，并紧随一条 `request_type: "reload_agents"` 的 `error` |
 | `messages` | 广播 | 内核触发 `on_update`（会话首帧进入循环及每次 `save_messages()` 后） | `session_id`, `data`（UI 消息数组）, `sessions`；另带 `draft`（结构同 `session_loaded.draft`，此时只剩尚未转正的工具调用，否则为 `null`），客户端以它替换本地草稿 |
-| `context_length` | 广播 | 快照发出时模型目录尚未拉取：后台线程拉取成功后补发（非 OpenRouter、离线或窗口未知时不发） | `session_id`, `model`, `context_length` |
+| `context_length` | 广播 | 快照发出时模型目录尚未拉取：后台线程拉取成功后补发（非 OpenRouter、离线或窗口未知时不发） | `session_id`, `model`, `context_length`, `handoff_limit`, `pricing_cliff` |
 | `queue_state` | 广播 | 队列入队、撤回、被吸纳时 | `session_id`, `queue`（全量，项结构见 kernel.md §3.3） |
 | `stream_delta` | 广播 | 内核触发 `on_delta`（流式输出思考或正文增量时） | `session_id`, `block_type`（`"thought"` \| `"text"` \| `"tool_call"`）, `delta`, `seq`（单调递增序号 `int`）；`tool_call` 另带 `index`, `call_id`, `name`，`delta` 为参数 JSON 片段（60ms 合并） |
 | `retry_state` | 广播 | LLM 请求进入自动重试、或重试状态结束时 | `session_id`, `retry`（同 `session_loaded.retry`；非空表示此前的流式草稿作废）, `seq`（已发出增量的最大序号） |

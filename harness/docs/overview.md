@@ -30,6 +30,7 @@ msh --port 8080
 ```yaml
 port: 8000                                # 默认监听端口（可通过命令行 --port 覆盖）
 max_steps: 5                              # 单次最大循环步数（留空默认 5，设为 0 则无限循环）
+handoff_tokens: 256000                    # 自动上下文交接水位基线（默认 256000，设为 0 关闭；遇 OpenRouter 涨价悬崖按 85%、小窗口按 80% 自动收紧）
 stream: true                              # 是否启用流式输出（启动时读取一次，留空默认 true；设为 false 则等待完整响应后一次性渲染）
 shell_max_output_chars: 50000             # Shell 类工具（pwsh / bash）单次返回的最大字符数（留空默认 50000）
 docker_image: msh-image                   # Docker 沙箱容器镜像（如自定义镜像或 nikolaik/python-nodejs:python3.12-nodejs26）
@@ -103,7 +104,9 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web_se
 后端模块位于 [`harness/backend/src/ms_harness/`](../backend/src/ms_harness/)（包名 `ms-harness`，模块名 `ms_harness`），按“存储层 ➔ 内核层 ➔ 外壳与工具层”清晰解耦：
 
 - **`config.py`（配置、Agent 预设与 Subagent 模型表加载）**
-  管理数据根目录（默认 `ms-harness`）下的 `config.yaml`（含 `get_shell_max_output_chars()`）、`agents.yaml`、`subagents.yaml`（直接以 `model` 为键动态读取）与 `sessions/`，并提供 `open_harness_dir()`。YAML 读写线程安全（`RLock` + 每次新建 `YAML()` 实例），回写采用临时文件原子替换。
+  管理数据根目录（默认 `ms-harness`）下的 `config.yaml`（含 `get_shell_max_output_chars()` 与 `get_handoff_tokens()`）、`agents.yaml`、`subagents.yaml`（直接以 `model` 为键动态读取）与 `sessions/`，并提供 `open_harness_dir()`。YAML 读写线程安全（`RLock` + 每次新建 `YAML()` 实例），回写采用临时文件原子替换。
+- **`handoff.py`（硅碳同构自动会话接力核心）**
+  实现智能生效水位计算（`compute_effective_handoff_limit`：结合 `handoff_tokens`、`llm.peek_pricing_cliff` 的 `85%` 与 `llm.peek_context_length` 的 `80%`）、越线续聊防死循环棘轮（`compute_active_handoff_limit`）、确定性 `read`/`write`/`edit` 文件足迹提取（`extract_file_operations`），以及花费 `$0` 静态克隆预装首轮闭合交接上下文的 `create_handoff_session()`。
 - **`main.py`（极简命令行入口）**
   解析 `--port` 命令行参数并按需启动 `webui.start_webui(port)`。
 - **`kernel.py`（核心 Agent 循环与全局调度中枢）**

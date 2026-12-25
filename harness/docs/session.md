@@ -87,13 +87,14 @@
 | `thought` | `content` (`str`) | `seconds` (`int`) | 模型思考过程；流式模式下记录思考耗时秒数 `seconds`，非流式模式省略 |
 | `text` | `content` (`str`) | 无 | 模型回复正文；Web UI 直接按 Markdown + MathJax 渲染，`subagent` 工具提取最后一个 `text` 块作为最终结论汇报 |
 | `tool` | `call_id` (`str`), `name` (`str`), `args` (`dict`), `result` (`str`), `status` (`"running"` \| `"completed"` \| `"failed"` \| `"cancelled"`) | 无 | 工具执行前先落 `running` 块，完成后原地更新 `status` 与 `result` |
-| `interrupt` | `reason` (`"max_steps"` \| `"stopped"` \| `"error"`) | `detail` (`str`) | 仅可能出现在末尾 `assistant` 消息的最后一项，标记本轮循环暂停原因 |
+| `interrupt` | `reason` (`"max_steps"` \| `"stopped"` \| `"error"` \| `"handoff"`) | `detail` (`str`), `next_session_id` (`str`), `next_title` (`str`) | 仅可能出现在末尾 `assistant` 消息的最后一项，标记本轮循环暂停原因；`handoff` 附带静态创建的接力新会话 `next_session_id` 与 `next_title` |
 
 围绕末尾 `interrupt` 块，`Session` 提供以下安全操作约定：
 
 - **`get_interrupt() -> dict | None`**：检查末尾消息是否为 `assistant` 且最后一个 block 为 `type == "interrupt"`，是则返回该字典，否则返回 `None`。
 - **`pop_interrupt() -> dict | None`**：仅在 `get_interrupt()` 非空时弹出末尾中断块并落盘（防止无按钮约束的 Subagent 或 CLI 误删正常正文块）。
 - **放弃恢复自动清理**：`add_user_message()` 在追加新提问开头会自动调用一次 `pop_interrupt()`，收起上一轮未恢复而遗留的旧中断块。
+- **静态预装接力首轮（`Session.seed_closed_turn` 与 `handoff.create_handoff_session`）**：自动交接时在存储层完整克隆原会话 `model`、`provider`、`tools`（拷贝）、`workspace_dir`、`system_prompt`（思考强度 `baseline_effort` 与 `effort` 一步对齐为原会话当前目标 `effort`，原 `baseline_effort == ""` 则均保持 `""`；默认标题生成新默认标题，自定义标题按 `"标题 (2)"` / `"标题 (3)"` 优雅递增无叠罗汉），通过 `seed_closed_turn()` 在双轨预装第 0 条 `user`（`rewind_to: 0`，含 `<handoff_context source_session_id="...">` 与确定性提取的文件足迹）与第 1 条闭合 `assistant` 确认文本并原子落盘，不自动启动运行。
 
 ### 3.3 `assistant.usage` 回合用量
 

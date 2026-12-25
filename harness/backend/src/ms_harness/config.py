@@ -54,9 +54,12 @@ def __getattr__(name: str) -> Path:
         return get_sessions_dir()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
+DEFAULT_HANDOFF_TOKENS = 256000
+
 DEFAULT_HARNESS_CONFIG_YAML = """
 port: 8000
 max_steps: 5
+handoff_tokens: 256000
 stream: true
 shell_max_output_chars: 50000
 docker_image:
@@ -143,6 +146,30 @@ def get_shell_max_output_chars() -> int:
     """获取 Shell 类工具单次返回的最大字符数（留空默认 50000）"""
     raw = get_harness_config().get("shell_max_output_chars")
     return 50000 if raw in (None, "") else int(raw)
+
+
+def parse_handoff_tokens(raw) -> int:
+    """安全解析 handoff_tokens：缺省或非法值回退默认 256000，<= 0 返回 0（关闭自动交接）"""
+    if raw in (None, "") or isinstance(raw, bool):
+        return DEFAULT_HANDOFF_TOKENS
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return DEFAULT_HANDOFF_TOKENS
+        try:
+            val = int(text)
+        except ValueError:
+            return DEFAULT_HANDOFF_TOKENS
+    else:
+        return DEFAULT_HANDOFF_TOKENS
+    return 0 if val <= 0 else val
+
+
+def get_handoff_tokens() -> int:
+    """获取全局自动交接水位基线（默认 256000；<= 0 视为 0 关闭；非法值回退默认）"""
+    return parse_handoff_tokens(get_harness_config().get("handoff_tokens"))
 
 
 def get_agents() -> list[dict]:

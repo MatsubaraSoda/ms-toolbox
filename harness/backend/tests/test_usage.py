@@ -216,6 +216,7 @@ def test_ws_cold_cache_pushes_context_length_later(make_session, monkeypatch):
         assert pushed == {
             "type": "context_length", "session_id": session.id,
             "model": "routed", "context_length": 500000,
+            "handoff_limit": 256000, "pricing_cliff": None,
         }
 
     _with_ws(case)

@@ -16,6 +16,7 @@ from ms_harness.config import (
     get_sessions_dir,
     open_harness_dir,
 )
+from ms_harness.handoff import compute_effective_handoff_limit
 from ms_harness.session import Session, list_sessions, make_default_title
 from ms_harness.tools import BUILTIN_TOOLS
 from ms_harness.tools.bash import (
@@ -176,7 +177,16 @@ async def receive_from_frontend(websocket):
         yield json.loads(raw_msg)
 
 
-async def _broadcast_context_length(session_id: str, model: str):
+def _model_context_meta(model: str, provider: str = "") -> dict:
+    """汇总前端上下文圆环所需的模型窗口、自动交接生效水位与长上下文涨价悬崖"""
+    return {
+        "context_length": llm.peek_context_length(model),
+        "handoff_limit": compute_effective_handoff_limit(model, provider),
+        "pricing_cliff": llm.peek_pricing_cliff(model, provider),
+    }
+
+
+async def _broadcast_context_length(session_id: str, model: str, provider: str = ""):
     length = await asyncio.to_thread(llm.load_context_length, model)
     if length is not None:
         await broadcast_to_frontend({
@@ -184,14 +194,17 @@ async def _broadcast_context_length(session_id: str, model: str):
             "session_id": session_id,
             "model": model,
             "context_length": length,
+            "handoff_limit": compute_effective_handoff_limit(model, provider),
+            "pricing_cliff": llm.peek_pricing_cliff(model, provider),
         })
 
 
 def _warm_context_length(session: Session):
     """快照里的 context_length 只读缓存；缓存未热时后台拉取，拿到后另行广播，绝不阻塞会话加载"""
     model = session.meta.get("model", "")
+    provider = session.meta.get("provider", "")
     if llm.context_length_pending(model):
-        task = asyncio.create_task(_broadcast_context_length(session.id, model))
+        task = asyncio.create_task(_broadcast_context_length(session.id, model, provider))
         _catalog_tasks.add(task)
         task.add_done_callback(_catalog_tasks.discard)
 
@@ -323,7 +336,10 @@ async def ws_handler(websocket):
                     "draft_seq": draft_seq,
                     "retry": kernel.get_retry(session_id),
                     "queue": queue.list_items(session_id),
-                    "context_length": llm.peek_context_length(session.meta.get("model", "")),
+                    **_model_context_meta(
+                        session.meta.get("model", ""),
+                        session.meta.get("provider", ""),
+                    ),
                 })
                 _warm_context_length(session)
 
@@ -443,7 +459,10 @@ async def ws_handler(websocket):
                     "session_id": session_id,
                     "meta": session.meta,
                     "sessions": list_sessions(),
-                    "context_length": llm.peek_context_length(session.meta.get("model", "")),
+                    **_model_context_meta(
+                        session.meta.get("model", ""),
+                        session.meta.get("provider", ""),
+                    ),
                 })
                 _warm_context_length(session)
 
@@ -480,7 +499,10 @@ async def ws_handler(websocket):
                         "draft_seq": 0,
                         "retry": None,
                         "queue": [],
-                        "context_length": llm.peek_context_length(session.meta.get("model", "")),
+                        **_model_context_meta(
+                            session.meta.get("model", ""),
+                            session.meta.get("provider", ""),
+                        ),
                     })
                     _warm_context_length(session)
                     session_id = session.id
@@ -541,7 +563,14 @@ async def ws_handler(websocket):
 
                 session = Session.load(session_id)
                 if not continue_chat(session):
-                    await send_error(msg_type, "当前会话未处于中断状态且没有排队消息，无法继续")
+                    interrupt = session.get_interrupt()
+                    if interrupt and interrupt.get("reason") == "handoff":
+                        await send_error(
+                            msg_type,
+                            "当前会话已完成上下文自动交接，请切换至接力新会话，或直接发送新消息在本会话继续追问",
+                        )
+                    else:
+                        await send_error(msg_type, "当前会话未处于中断状态且没有排队消息，无法继续")
 
             elif msg_type == "rewind_session":
                 session_id = data.get("session_id")

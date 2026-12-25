@@ -219,6 +219,22 @@ class Session:
         self.ui_messages.append({"role": "assistant", "blocks": []})
         self.save_messages()
 
+    def seed_closed_turn(self, user_text: str, assistant_text: str):
+        """向双轨写入一轮已闭合的静态 user + assistant 上下文并原子落盘（不发起 LLM 请求）"""
+        rewind_to = len(self.api_messages)
+        self._append_user(user_text, [], rewind_to)
+        self.api_messages.append({
+            "role": "assistant",
+            "content": assistant_text,
+        })
+        self.ui_messages.append({
+            "role": "assistant",
+            "blocks": [
+                {"type": "text", "content": assistant_text},
+            ],
+        })
+        self.save_messages()
+
     def add_queued_messages(self, items: list[dict]) -> dict:
         """按序写入一批队列项，末尾仅追加一个 assistant 占位并返回它"""
         self.pop_interrupt()

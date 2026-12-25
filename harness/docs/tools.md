@@ -61,7 +61,7 @@ async def pwsh(command: str, timeout: int = 30) -> str:
   - `read` / `write` / `edit`：所有 `错误：…` 分支（`read` 对不支持图像模型的 `提示：…` 不算失败）；
   - `pwsh` / `bash`：启动失败、超时、前台命令 `exit_code != 0`（文本格式不变）、`bash` 后台启动失败；
   - `web_search` / `web_fetch`：配置缺失、不支持的 provider、HTTP / 网络错误、抓取失败；
-  - `subagent`：所有前置校验拒绝，以及回执 `status: error`（查阅手册、`completed`、`async_launched`、`queued`、`running`、`stopped`、`max_steps` 不算失败）。
+  - `subagent`：所有前置校验拒绝，以及回执 `status: error`（查阅手册、`completed`、`handoff`、`async_launched`、`queued`、`running`、`stopped`、`max_steps` 不算失败）。
 - **配置缺失或编排边界不确定（第一人称沟通引导）**：针对个人项目唯一开发者兼使用者的定位，当遇到用户配置缺失（如 `subagents.yaml` 为空、`skills_dir` 目录不存在）或编排决策模糊（如 `subagent` 模型未配置、环境冲突）时，提示语采用第一人称（“我”指代用户本人），明确引导主 Agent 先查手册或**直接停止硬凑、停下来与“我”讨论汇报**。
 - **非预期的代码异常（`kernel.py` 兜底捕获）**：若工具函数内部抛出未捕获异常，`kernel.py` 捕获完整 Traceback 回传给模型，指示其区分传参错误（修正重试）与 Harness 自身 Python 代码 Bug（立即停止并向“我”汇报）。
 
@@ -138,16 +138,16 @@ async def pwsh(command: str, timeout: int = 30) -> str:
    - 自定义 `note` 与精简后的官方 `description`（去 Markdown / URL 噪音，截断在 160 字符以内）；
    - 若处于离线环境或非 OpenRouter 渠道，100% 优雅回退为基础展示，绝不报错或阻塞主事件循环；同时输出 `format_tools_doc()` 提取的 8 工具职责清单、终端互斥与文件系统跟随规则、**跨环境工作区相对路径交接铁律**以及调用模式与前后台速查。
 3. **四分支路由、独立容器隔离与类 HTTP 报文回传**：
-   - 根据入参路由为：**查阅手册**（全空参）、**新建会话**（`session_id` 空 + `prompt` + `model`）、**多轮追问**（已有 `session_id` + 非空 `prompt`）或**中断续跑**（已有 `session_id` + 空 `prompt`；对已正常完成、队列为空且无未结后台子任务的会话则直接返回最终结果，无任何写入；否则继续运行以消费队列或等待子任务汇总）。
+   - 根据入参路由为：**查阅手册**（全空参）、**新建会话**（`session_id` 空 + `prompt` + `model`）、**多轮追问**（已有 `session_id` + 非空 `prompt`）或**中断续跑**（已有 `session_id` + 空 `prompt`；对已正常完成且无排队/后台子任务的会话，以及停在 `reason="handoff"` 的已交接原会话，均直接幂等返回结果、无任何写入；其余中断则继续运行以恢复或消费队列）。
    - 子会话拥有独立的 `child_session_id` 与专属容器 `msh-{child_session_id}`，与主会话环境互不干扰；多轮唤醒时若移除了 `"bash"` 或工作区变更，自动调用 `stop_container(child_session_id)` 回收闲置容器。
-   - 执行完毕后统一按 **`session_id: <id>\nstatus: <completed|max_steps|error|stopped|async_launched|queued|running>\n\n<body>`** 格式回传，正常完成时仅提纯最后一轮最后一个 `text` 正文块带回主对话。
+   - 执行完毕后统一按 **`session_id: <id>\nstatus: <completed|handoff|max_steps|error|stopped|async_launched|queued|running>\n\n<body>`** 格式回传：正常完成时提纯最后一轮最后一个 `text` 正文块；触发 `handoff` 时保留并回传交接总结正文、接力新会话 `next_session_id` 及直接唤醒接力新会话的调用指引。
 4. **前台 / 后台与只读查询**（`run_in_background`、`status_only`，均默认 `False`；调度细节见 [内核契约](./kernel.md) §3.4）：
 
    | 调用 | 目标状态 | 行为 |
    | --- | --- | --- |
    | 任意带 `session_id` 的执行调用 | 自身，或沿同步等待链 / 后台归属链的祖先 | 拒绝（防环路与死锁） |
    | `status_only=True` | 任意（须已存在） | 只读：运行中返回 `running` + 正在生成参数的工具名 / 草稿 / 当前工具 / 最近正文摘要；空闲返回真实状态与结论。忽略其他参数，不启动、不弹中断、不改归属 |
-   | 空 `prompt` | 空闲、无中断、队列空且无后台子任务 | 直接返回最终结果 |
+   | 空 `prompt` | 空闲且已完结（无中断+无队列+无后台子任务，或停在 `handoff` 中断） | 幂等直接返回结果（`handoff` 提示唤醒 `next_session_id` 或传非空 `prompt`） |
    | `run_in_background=True` | 空闲（新建 / 追问 / 续跑） | 先用 `build_request` 校验（失败则不落盘、不启动），再启动并返回 `async_launched` |
    | `run_in_background=True` + `prompt` | 忙碌 | `prompt` 以 `kind="user"` 入子会话队列，归属改挂当前会话，返回 `queued`；`tools` / `system_prompt` / `title` 不生效 |
    | `run_in_background=True` 无 `prompt` | 忙碌 | 仅返回 `running` 提示 |
