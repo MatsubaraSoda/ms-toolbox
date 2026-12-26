@@ -15,7 +15,6 @@ from websockets.asyncio.client import connect as ws_connect
 from ms_harness import config, kernel, llm, queue, webui
 from ms_harness.session import Session, list_sessions, make_default_title
 from ms_harness.tools import bash as bash_tools
-from ms_harness.tools import web
 from ms_harness.tools.pwsh import create_pwsh_tool
 from ms_harness.tools.utils import ToolError
 
@@ -270,26 +269,6 @@ def test_stream_with_finish_reason_or_error_is_not_reported_as_truncated(monkeyp
     monkeypatch.setattr(llm.requests, "post", _sse_post(lines, {}))
     result = asyncio.run(llm._fetch_stream("http://x", {}, {}))
     assert "choices" in result or result["error"]["message"] == "upstream 502"
-
-
-# ---------- 联网工具 ----------
-
-def test_web_tools_report_clear_errors(monkeypatch):
-    cfg = {"web_provider": "tavily", "web_api_key": None}
-    monkeypatch.setattr(web, "get_harness_config", lambda: cfg)
-
-    def timeout_post(url, **kwargs):
-        assert kwargs["timeout"] == 30
-        raise web.requests.Timeout("slow")
-
-    monkeypatch.setattr(web.requests, "post", timeout_post)
-    for call in (lambda: web.web_search("q"), lambda: web.web_fetch("https://e.com")):
-        cfg.update(web_provider="tavily", web_api_key=None)
-        assert isinstance(call(), ToolError) and "web_api_key" in call()
-        cfg.update(web_provider="other", web_api_key="k")
-        assert isinstance(call(), ToolError) and "不受支持" in call()
-        cfg.update(web_provider="tavily")
-        assert isinstance(call(), ToolError) and "Timeout" in call()
 
 
 # ---------- ToolError -> UI 状态 ----------

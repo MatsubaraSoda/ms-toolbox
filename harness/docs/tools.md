@@ -1,6 +1,6 @@
 # Harness 工具开发与接入契约
 
-本文档记录 Harness 内置工具的扁平化架构边界、同步/异步双模函数签名、Google Docstring 自动 Schema 解析规则、`ToolResult` 双字段返回契约，以及文件系统三原语（`read` / `write` / `edit`）、双轨互斥终端（`pwsh` / `bash`）、联网检索（`web_search` / `web_fetch`）、子会话编排（`subagent`）与插件插槽（`skill`）的实现规范。
+本文档记录 Harness 内置工具的扁平化架构边界、同步/异步双模函数签名、Google Docstring 自动 Schema 解析规则、`ToolResult` 双字段返回契约，以及文件系统三原语（`read` / `write` / `edit`）、双轨互斥终端（`pwsh` / `bash`）、子会话编排（`subagent`）与插件插槽（`skill`）的实现规范。
 
 ---
 
@@ -8,13 +8,13 @@
 
 ### 1.1 全面扁平化与扩展边界铁律
 
-受 **Pi Agent** 与 **FreeHand** 启发，Harness 彻底取消“工具组（Tool Group）”概念，内置工具为独立一等原语（`BUILTIN_TOOLS`，当前过渡期含 `web_search` / `web_fetch` 共 **9 个**）：
+受 **Pi Agent** 与 **FreeHand** 启发，Harness 彻底取消“工具组（Tool Group）”概念，内置工具为独立一等原语（`BUILTIN_TOOLS`，共 **7 个**）：
 
 1. **环境自适应的文件系统三原语**：`read`、`write`、`edit`
 2. **互斥的双轨终端原语**：`pwsh`（Windows 宿主机）、`bash`（Linux Docker 容器）
-3. **环境无关的网络、编排与扩展原语**：`web_search`、`web_fetch`、`subagent`、`skill`
+3. **环境无关的编排与扩展原语**：`subagent`、`skill`
 
-- **独立挂载与无包袱忽略**：每个工具在 `agents.yaml`、Web UI 右侧边栏及 `subagent(..., tools=[...])` 中逐一独立开关；`build_tools()` 遇到不在 `BUILTIN_TOOLS` 中的未知或旧配置名称（如历史上的 `base`、`image`、`powershell`）直接静默忽略并保持去重顺序。
+- **独立挂载与无包袱忽略**：每个工具在 `agents.yaml`、Web UI 右侧边栏及 `subagent(..., tools=[...])` 中逐一独立开关；`build_tools()` 遇到不在 `BUILTIN_TOOLS` 中的未知或旧配置名称（如历史上的 `base`、`image`、`powershell`、`web_search`、`web_fetch`）直接静默忽略并保持去重顺序。
 - **扩展边界**：内置工具表不再扩充垂直领域工具；未来任何新增垂直能力一律通过 **`skill`** 插槽（外部 Skill / CLI 桥接）接入。
 
 ### 1.2 同步 / 异步双模与上下文闭包注入
@@ -63,7 +63,6 @@ async def pwsh(command: str, timeout: int = 30) -> str:
 - **预期内的业务错误（返回 `ToolError`）**：`ToolError` 是 `str` 子类（定义于 `tools/utils.py`），模型收到的文本不变，内核据此把 UI 工具块标为 `failed`。除 `pwsh` / `bash` 非零退出报文（`exit_code: N\noutput:\n...`）与 `subagent` 状态报文（`session_id: ...\nstatus: error\n\n...`）保留既有键值结构外，其余内置工具与 `loop.py` 未知工具的失败文案统一使用 `ERROR_PREFIX`（`错误：`）开头。失败分支须显式返回：
   - `read` / `write` / `edit`：所有 `错误：…` 分支（`read` 对不支持图像模型的 `[图片已省略：…]` 提示不算失败）；
   - `pwsh` / `bash`：启动失败、超时、前台命令 `exit_code != 0`（文本格式不变）、`bash` 后台启动失败；
-  - `web_search` / `web_fetch`：配置缺失、不支持的 provider、HTTP / 网络错误、抓取失败；
   - `skill`：`skills_dir` 未配置或不存在、非法技能名（路径穿越 / 非单纯一级子目录名）、目标技能缺失（附可用清单提示）、`SKILL.md` 读取失败或路径越界；
   - `subagent`：所有前置校验拒绝（统一剥离内层重复 `错误：` 后输出 `错误：子会话未启动（前置校验未通过）：…`），以及回执 `status: error`（查阅手册、`completed`、`handoff`、`async_launched`、`queued`、`running`、`stopped`、`max_steps` 不算失败）。
 - **系统元提示统一采用半角方括号 `[...]`**：模态省略（`[图片已省略：…]`）、附件溯源与读取失败降级（`[附件: …]`、`[附件读取失败: …]`）、分页与正文截断以及子会话状态说明均统一使用 `[...]` 包裹。
@@ -125,11 +124,7 @@ async def pwsh(command: str, timeout: int = 30) -> str:
    - 超长输出以宿主机 `sessions/<id>/bash_outputs/00001.txt` 的自增序号为准留档，并同步写入容器 `/tmp/bash_outputs/00001.txt`（向容器内模型返回容器侧路径）；
    - 通过镜像构建约定 `COPY Dockerfile /etc/Dockerfile` 与简短 Docstring，零常驻 Token 引导模型按需自省环境配方并利用容器原生 `/tmp` 加速高频小文件 I/O。
 
-### 3.3 独立联网工具契约（`tools/web.py`）
-
-`web_search(query)` 与 `web_fetch(url)` 作为两个完全独立的扁平工具暴露（分别返回 JSON 数组摘要与 Markdown 网页正文），直接运行在 Harness 宿主进程中调用底层提供商接口（当前支持 Tavily），不受当前会话终端环境（`pwsh` / `bash`）影响。请求超时 30 秒，任何失败（含正文为空）都返回 `ToolError("错误：…")` 而不抛异常。`web_fetch` 正文超过 50,000 字符时截断并注明总长度。
-
-### 3.4 `subagent` 空参懒加载手册与跨环境编排契约（`tools/subagent.py`）
+### 3.3 `subagent` 空参懒加载手册与跨环境编排契约（`tools/subagent.py`）
 
 `subagent` 赋予主 Agent 创建、配置和驱动独立子会话的能力，采用**“两阶段按需懒加载”**设计：
 
@@ -150,7 +145,7 @@ async def pwsh(command: str, timeout: int = 30) -> str:
    | 调用 | 目标状态 | 行为 |
    | --- | --- | --- |
    | 任意带 `session_id` 的执行调用 | 自身，或沿同步等待链 / 后台归属链的祖先 | 拒绝（防环路与死锁） |
-   | `status_only=True` | 任意（须已存在） | 只读：运行中返回 `running` + 正在生成参数的工具名 / 草稿 / 当前工具单行紧凑参数摘要（换行折叠且 120 字符安全截断：`read` 含 `path`/`offset`/`limit`、`write` 含 `path`/字符数、`edit` 含 `path`、`pwsh`/`bash` 含 `command`/`background`/`timeout`、`web_search` 含 `query`、`web_fetch` 含 `url`、`skill` 显示 `skill()` 或 `skill(<name>)`、`subagent` 含 `status_only`/`manual`/`session_id`/`title`/`prompt`/`model`/`bg=True`，格式为 `[正在执行工具] <name>: <summary>`）/ 最近正文摘要；空闲返回真实状态与结论。忽略其他参数，不启动、不弹中断、不改归属 |
+   | `status_only=True` | 任意（须已存在） | 只读：运行中返回 `running` + 正在生成参数的工具名 / 草稿 / 当前工具单行紧凑参数摘要（换行折叠且 120 字符安全截断：`read` 含 `path`/`offset`/`limit`、`write` 含 `path`/字符数、`edit` 含 `path`、`pwsh`/`bash` 含 `command`/`background`/`timeout`、`skill` 显示 `skill()` 或 `skill(<name>)`、`subagent` 含 `status_only`/`manual`/`session_id`/`title`/`prompt`/`model`/`bg=True`，格式为 `[正在执行工具] <name>: <summary>`）/ 最近正文摘要；空闲返回真实状态与结论。忽略其他参数，不启动、不弹中断、不改归属 |
    | 空 `prompt` | 空闲且已完结（无中断+无队列+无后台子任务，或停在 `handoff` 中断） | 幂等直接返回结果（`handoff` 提示唤醒 `next_session_id` 或传非空 `prompt`） |
    | `run_in_background=True` | 空闲（新建 / 追问 / 续跑） | 先用 `build_request` 校验（失败则不落盘、不启动），再启动并返回 `async_launched` |
    | `run_in_background=True` + `prompt` | 忙碌 | `prompt` 以 `kind="user"` 入子会话队列，归属改挂当前会话，返回 `queued`；`tools` / `system_prompt` / `title` 不生效 |
@@ -160,7 +155,7 @@ async def pwsh(command: str, timeout: int = 30) -> str:
 
    “忙碌”指运行中，或正被某调用方同步等待。
 
-### 3.5 `skill` 插件插槽工具契约（`tools/skill.py`）
+### 3.4 `skill` 插件插槽工具契约（`tools/skill.py`）
 
 `skill(name="")` 是面向外部技能扩展包的统一内置入口，采用**单一全局 `skills_dir` + 策略 B 静态范畴锚点 + 两跳渐进自省**设计（会话中途增删 Skill 热生效，且绝不动态改写工具 Schema 以 100% 保护 Prompt Cache）：
 

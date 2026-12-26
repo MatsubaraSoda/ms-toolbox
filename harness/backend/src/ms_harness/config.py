@@ -66,8 +66,6 @@ docker_image:
 skills_dir:
 api_key: sk-xx
 url: https://openrouter.ai/api/v1/chat/completions
-web_provider: tavily
-web_api_key:
 """
 
 TEXT_KEYS = ["effort", "workspace_dir", "model", "provider", "system_prompt"]

@@ -12,7 +12,7 @@ harness/
 └── frontend/        # 独立 Web 前端（Vite + TypeScript + Tailwind CSS v4）
 ```
 
-- **后端（`backend/`）**：基于 `uv` 与 `uv_build` 管理，按「存储层 `session.py` ➔ 内核层 `kernel.py` ➔ 外壳与 8 大内置工具 `webui.py` / `tools/`」分层。单端口同时托管静态构建产物 `src/ms_harness/webdist/`、会话附件与 WebSocket 通信。
+- **后端（`backend/`）**：基于 `uv` 与 `uv_build` 管理，按「存储层 `session.py` ➔ 内核层 `kernel.py` ➔ 外壳与 7 大内置工具 `webui.py` / `tools/`」分层。单端口同时托管静态构建产物 `src/ms_harness/webdist/`、会话附件与 WebSocket 通信。
 - **前端（`frontend/`）**：原生 DOM + Tailwind CSS v4 + Lucide + 本地离线 MathJax 4，构建产物直接输出至 `../backend/src/ms_harness/webdist/`（不入库，随 wheel 分发）。
 - **用户数据目录**：默认平铺存放于系统配置目录（Windows 下为 `%LOCALAPPDATA%\ms-harness\`，包含 `config.yaml`、`agents.yaml`、`subagents.yaml` 与 `sessions/`），支持通过环境变量 `MSH_HOME` 覆盖。
 
@@ -63,9 +63,9 @@ npx playwright test            # 全量单元测试 + 离线浏览器 E2E（需�
 
 | 文档 | 核心内容 |
 | --- | --- |
-| **[总览与配置说明](docs/overview.md)** | 产品特性、`config.yaml` / `agents.yaml` / `subagents.yaml` 配置规范、8 大内置原语与源码导读 |
+| **[总览与配置说明](docs/overview.md)** | 产品特性、`config.yaml` / `agents.yaml` / `subagents.yaml` 配置规范、7 大内置原语与源码导读 |
 | **[内核调度与执行循环契约](docs/kernel.md)** | LLM OS 四层边界、`build_request` 前置校验、ReAct 循环、瞬态重试、统一队列与后台子会话结算 |
 | **[会话存档与双轨消息契约](docs/session.md)** | `sessions/` 三件套文件布局、`meta.json` / `ui_messages.json` / `api_messages.json` 契约与 `rewind` 回溯 |
-| **[工具开发与接入契约](docs/tools.md)** | 8 原语扁平架构、Google Docstring Schema 解析、`ToolResult` / `ToolError` 与各类工具实现规范 |
+| **[工具开发与接入契约](docs/tools.md)** | 7 原语扁平架构、Google Docstring Schema 解析、`ToolResult` / `ToolError` 与各类工具实现规范 |
 | **[HTTP + WebSocket 通信协议契约](docs/protocol.md)** | `webui.py` 单端口静态托管、访问安全边界与前后端 WebSocket 全量消息类型定义 |
 | **[前端架构与视图规范](docs/frontend.md)** | `harness/frontend` 单向数据流、状态约定、流式渲染与设置面板规范、离线 E2E 验收体系 |

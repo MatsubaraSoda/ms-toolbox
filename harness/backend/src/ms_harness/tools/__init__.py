@@ -8,7 +8,6 @@ from ms_harness.tools.pwsh import create_pwsh_tool
 # 使用别名导入，避免顶层函数名覆盖 ms_harness.tools.skill 子模块属性
 from ms_harness.tools.skill import skill as _skill_tool
 from ms_harness.tools.utils import function_to_tool
-from ms_harness.tools.web import web_fetch, web_search
 
 BUILTIN_TOOLS = (
     "read",
@@ -16,8 +15,6 @@ BUILTIN_TOOLS = (
     "edit",
     "pwsh",
     "bash",
-    "web_search",
-    "web_fetch",
     "subagent",
     "skill",
 )
@@ -33,8 +30,6 @@ def format_tools_doc(subagent_func, indent: str = "") -> str:
         "edit": fs_tools["edit"],
         "pwsh": create_pwsh_tool(""),
         "bash": create_bash_tool("", ""),
-        "web_search": web_search,
-        "web_fetch": web_fetch,
         "subagent": subagent_func,
         "skill": _skill_tool,
     }
@@ -55,7 +50,7 @@ def build_tools(
     model_id: str = "",
     supports_image: bool = True,
 ) -> tuple[list[dict], dict]:
-    # 静默忽略不在内置工具表中的未知/旧配置名称（如原 base / web / image），并保持去重顺序
+    # 静默忽略不在内置工具表中的未知/旧配置名称（如原 base / web / web_search / web_fetch / image），并保持去重顺序
     selected = list(dict.fromkeys(t for t in tool_names if t in BUILTIN_TOOLS))
 
     active_shells = [t for t in selected if t in SHELL_TOOLS]
@@ -83,10 +78,6 @@ def build_tools(
             funcs.append(create_pwsh_tool(workspace_dir, outputs_dir=pwsh_outputs_dir))
         elif name == "bash":
             funcs.append(create_bash_tool(container_id, workspace_dir, outputs_dir=bash_outputs_dir))
-        elif name == "web_search":
-            funcs.append(web_search)
-        elif name == "web_fetch":
-            funcs.append(web_fetch)
         elif name == "subagent":
             funcs.append(create_subagent_tool(workspace_dir, session_id=container_id))
         elif name == "skill":

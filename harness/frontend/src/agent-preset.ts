@@ -8,8 +8,6 @@ export const DEFAULT_TOOLS = [
   "edit",
   "pwsh",
   "bash",
-  "web_search",
-  "web_fetch",
   "subagent",
   "skill",
 ];

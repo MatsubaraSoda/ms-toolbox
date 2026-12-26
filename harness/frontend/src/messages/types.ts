@@ -6,8 +6,6 @@ export type BuiltinToolName =
   | "edit"
   | "pwsh"
   | "bash"
-  | "web_search"
-  | "web_fetch"
   | "subagent"
   | "skill";
 

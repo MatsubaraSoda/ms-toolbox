@@ -242,8 +242,8 @@ def test_skill_blocks_path_traversal(
 
 def test_skill_registered_in_tools_and_subagent_summary(tmp_path: Path):
     assert "skill" in BUILTIN_TOOLS
-    assert "web_search" in BUILTIN_TOOLS
-    assert "web_fetch" in BUILTIN_TOOLS
+    assert "web_search" not in BUILTIN_TOOLS
+    assert "web_fetch" not in BUILTIN_TOOLS
 
     sub = create_subagent_tool(str(tmp_path))
     tools_doc = format_tools_doc(sub)
@@ -258,6 +258,17 @@ def test_skill_registered_in_tools_and_subagent_summary(tmp_path: Path):
     )
     assert [s["function"]["name"] for s in schemas] == ["skill"]
     assert tool_map["skill"] is skill_mod.skill
+
+    # 已移除的历史内置工具名在 build_tools 中静默忽略
+    compat_schemas, compat_map = build_tools(
+        ["read", "web_search", "web_fetch"],
+        container_id="test_cid",
+        pwsh_outputs_dir=tmp_path / "pwsh",
+        bash_outputs_dir=tmp_path / "bash",
+        workspace_dir=str(tmp_path),
+    )
+    assert [s["function"]["name"] for s in compat_schemas] == ["read"]
+    assert list(compat_map.keys()) == ["read"]
 
     assert _summarize_running_tool("skill", {}) == "skill()"
     assert _summarize_running_tool("skill", {"name": ""}) == "skill()"

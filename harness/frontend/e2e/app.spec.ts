@@ -387,7 +387,7 @@ async function expectAligned(...locators: Locator[]): Promise<void> {
 test("#draft：标题、工具、自定义下拉与 Enter 发送", async ({ page }) => {
   await openDraft(page);
   await field(page, "title").fill("收官验收对话");
-  await checkbox(page, "web_search").check();
+  await checkbox(page, "skill").check();
   await checkbox(page, "read").uncheck();
 
   await expectAligned(field(page, "title"), combo(page, "agent"), page.getByTitle("导入预设"));
@@ -445,7 +445,7 @@ test("#draft：标题、工具、自定义下拉与 Enter 发送", async ({ page
   await page.getByRole("button", { name: "新建对话" }).click();
   await expect(field(page, "title")).toHaveValue("收官验收对话");
   await expect(combo(page, "effort")).toHaveText("high");
-  await expect(checkbox(page, "web_search")).toBeChecked();
+  await expect(checkbox(page, "skill")).toBeChecked();
 
   await composer(page).fill("带标题的首条消息");
   await composer(page).press("Enter");
@@ -454,7 +454,7 @@ test("#draft：标题、工具、自定义下拉与 Enter 发送", async ({ page
   await expect(headerTitle(page)).toHaveText("收官验收对话");
   const meta = readMeta(sessionId(page));
   expect(meta).toMatchObject({ title: "收官验收对话", effort: "high", baseline_effort: "high" });
-  expect([...meta.tools].sort()).toEqual(["pwsh", "subagent", "web_search"]);
+  expect([...meta.tools].sort()).toEqual(["pwsh", "skill", "subagent"]);
 
   // 指定过档位的会话不可改回 default
   await page.getByTitle("当前对话设置").click();
@@ -676,8 +676,8 @@ test("窄屏布局不溢出", async ({ page }) => {
 test("新建对话：工具勾选、取消与终端互斥随首条消息提交", async ({ page }) => {
   await openDraft(page);
   const tool = (name: string) => page.getByRole("checkbox", { name, exact: true });
-  await tool("web_search").check();
-  await expect(tool("web_search")).toBeChecked();
+  await tool("skill").check();
+  await expect(tool("skill")).toBeChecked();
   await tool("read").uncheck();
   await expect(tool("read")).not.toBeChecked();
   await tool("bash").check();
@@ -689,7 +689,7 @@ test("新建对话：工具勾选、取消与终端互斥随首条消息提交",
   await expect(main(page).getByText("已处理：勾选工具")).toBeVisible();
   const id = decodeURIComponent(page.url().split("#session/")[1]);
   const meta = fs.readFileSync(path.join(harness.home, "sessions", id, "meta.json"), "utf-8");
-  expect([...JSON.parse(meta).tools].sort()).toEqual(["pwsh", "subagent", "web_search"]);
+  expect([...JSON.parse(meta).tools].sort()).toEqual(["pwsh", "skill", "subagent"]);
 });
 
 test("Enter 发送、Shift+Enter 换行、输入法组字不发送；用户气泡渲染 Markdown", async ({ page }) => {

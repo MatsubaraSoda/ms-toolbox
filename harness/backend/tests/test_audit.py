@@ -13,7 +13,6 @@ from ms_harness import config, kernel, llm, queue, webui
 from ms_harness.session import Session, list_sessions
 from ms_harness.tools import bash as bash_tools
 from ms_harness.tools import fs as fs_tools
-from ms_harness.tools import web as web_tools
 from ms_harness.tools.subagent import create_subagent_tool
 from ms_harness.tools.utils import ToolError
 
@@ -291,28 +290,6 @@ def test_container_fs_timeout_is_tool_error(tmp_path, monkeypatch):
 
     for result in (tools["read"]("a"), tools["write"]("a", "b")):
         assert isinstance(result, ToolError) and "超时" in result
-
-
-@pytest.mark.parametrize(
-    ("payload", "expected"),
-    [
-        ({"results": [], "failed_results": []}, "未提取到网页正文"),
-        ({"results": [{"raw_content": None}]}, "内容为空"),
-        ({"results": [{"raw_content": "a" * 60000}]}, "超出 50000 字符上限"),
-    ],
-)
-def test_web_fetch_edges(monkeypatch, payload, expected):
-    class Response:
-        ok = True
-
-        def json(self):
-            return payload
-
-    monkeypatch.setattr(web_tools.requests, "post", lambda *a, **k: Response())
-    result = web_tools.fetch("tavily", "key", "https://example.com")
-
-    assert expected in result
-    assert len(result) < 50200
 
 
 def test_non_stream_non_json_success_page(monkeypatch):

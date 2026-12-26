@@ -75,12 +75,6 @@ def _summarize_running_tool(name: str, args: object) -> str:
             extras.append(f"timeout={timeout}s")
         return f"{cmd} ({', '.join(extras)})" if (cmd and extras) else cmd
 
-    if name == "web_search":
-        return _compact_inline(args.get("query", ""))
-
-    if name == "web_fetch":
-        return _compact_inline(args.get("url", ""))
-
     if name == "skill":
         target = _compact_inline(args.get("name", ""))
         return f"skill({target})" if target else "skill()"

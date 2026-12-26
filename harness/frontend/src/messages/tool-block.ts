@@ -5,10 +5,8 @@ import {
   FilePenLine,
   FilePlus2,
   FileText,
-  Globe,
   LoaderCircle,
   Puzzle,
-  Search,
   SquareTerminal,
   Terminal,
   Wrench,
@@ -35,8 +33,6 @@ const BUILTIN_TOOLS: Record<BuiltinToolName, ToolMeta> = {
   edit: { icon: FilePenLine, verb: "编辑文件", drafting: "正在准备编辑文件" },
   pwsh: { icon: Terminal, verb: "运行命令", drafting: "正在构建命令", displayName: "PowerShell" },
   bash: { icon: SquareTerminal, verb: "运行命令", drafting: "正在构建命令", displayName: "Bash" },
-  web_search: { icon: Search, verb: "搜索", drafting: "正在生成搜索词" },
-  web_fetch: { icon: Globe, verb: "获取网页", drafting: "正在解析目标网页" },
   subagent: { icon: Bot, verb: "委派任务", drafting: "正在撰写委派指令" },
   skill: { icon: Puzzle, verb: "查阅技能", drafting: "正在准备查阅技能" },
 };
@@ -125,8 +121,6 @@ const TARGET_KEYS: Record<BuiltinToolName, string[]> = {
   edit: ["path"],
   pwsh: ["command"],
   bash: ["command"],
-  web_search: ["query"],
-  web_fetch: ["url"],
   subagent: ["title", "prompt", "session_id"],
   skill: ["name"],
 };

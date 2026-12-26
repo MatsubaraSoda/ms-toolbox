@@ -55,12 +55,14 @@ test("新建会话：回执后清空 #draft，保留发送后的新输入", () =
   expect(created.pending[0].sessionId).toBe("a");
 });
 
-test("内置工具的摘要键", () => {
+test("内置工具的摘要键与历史旧工具兜底", () => {
   const cases: [string, Record<string, unknown>, string][] = [
     ["read", { path: "p" }, "p"], ["write", { path: "p", content: "c" }, "p"], ["edit", { path: "p" }, "p"],
-    ["pwsh", { command: "c" }, "c"], ["bash", { command: "c" }, "c"], ["web_search", { query: "q" }, "q"],
-    ["web_fetch", { url: "u" }, "u"], ["subagent", { prompt: "do", title: "t" }, "t"], ["subagent", { session_id: "s" }, "s"],
+    ["pwsh", { command: "c" }, "c"], ["bash", { command: "c" }, "c"],
+    ["subagent", { prompt: "do", title: "t" }, "t"], ["subagent", { session_id: "s" }, "s"],
     ["skill", { name: "tavily" }, "tavily"], ["skill", { name: "" }, ""], ["skill", { name: "   " }, ""], ["skill", {}, ""],
+    // 已移除的历史工具名走 FALLBACK_TARGET_KEYS，仍能提取 query / url
+    ["web_search", { query: "q" }, "q"], ["web_fetch", { url: "u" }, "u"],
   ];
   for (const [name, args, target] of cases) {
     expect(getToolTarget({ type: "tool", name, args, status: "completed" })).toBe(target);
