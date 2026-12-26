@@ -2,9 +2,8 @@ from pathlib import Path
 
 from docstring_parser import parse
 
-from ms_harness.tools.bash import create_bash_tool
-from ms_harness.tools.fs import ContainerFS, HostFS, create_fs_tools
-from ms_harness.tools.pwsh import create_pwsh_tool
+from ms_harness.tools.fs import HostFS, create_fs_tools
+from ms_harness.tools.shell import create_shell_tool
 # 使用别名导入，避免顶层函数名覆盖 ms_harness.tools.skill 子模块属性
 from ms_harness.tools.skill import skill as _skill_tool
 from ms_harness.tools.utils import function_to_tool
@@ -13,12 +12,22 @@ BUILTIN_TOOLS = (
     "read",
     "write",
     "edit",
-    "pwsh",
-    "bash",
+    "shell",
     "subagent",
     "skill",
 )
-SHELL_TOOLS = ("pwsh", "bash")
+LEGACY_SHELL_ALIASES = {"pwsh": "shell"}
+LEGACY_IGNORED_TOOLS = frozenset({"bash"})
+
+
+def normalize_tool_names(tool_names: list[str]) -> list[str]:
+    """归一化工具名：旧名 pwsh 映射为 shell，旧名 bash 静默忽略，保序去重"""
+    mapped = [
+        LEGACY_SHELL_ALIASES.get(t, t)
+        for t in tool_names
+        if t not in LEGACY_IGNORED_TOOLS
+    ]
+    return list(dict.fromkeys(mapped))
 
 
 def format_tools_doc(subagent_func, indent: str = "") -> str:
@@ -28,8 +37,7 @@ def format_tools_doc(subagent_func, indent: str = "") -> str:
         "read": fs_tools["read"],
         "write": fs_tools["write"],
         "edit": fs_tools["edit"],
-        "pwsh": create_pwsh_tool(""),
-        "bash": create_bash_tool("", ""),
+        "shell": create_shell_tool(""),
         "subagent": subagent_func,
         "skill": _skill_tool,
     }
@@ -43,43 +51,33 @@ def format_tools_doc(subagent_func, indent: str = "") -> str:
 
 def build_tools(
     tool_names: list[str],
-    container_id: str,
-    pwsh_outputs_dir: Path,
-    bash_outputs_dir: Path,
+    session_id: str,
+    shell_outputs_dir: Path,
     workspace_dir: str,
     model_id: str = "",
     supports_image: bool = True,
 ) -> tuple[list[dict], dict]:
-    # 静默忽略不在内置工具表中的未知/旧配置名称（如原 base / web / web_search / web_fetch / image），并保持去重顺序
-    selected = list(dict.fromkeys(t for t in tool_names if t in BUILTIN_TOOLS))
-
-    active_shells = [t for t in selected if t in SHELL_TOOLS]
-    if len(active_shells) > 1:
-        raise ValueError(
-            f"同一会话不可同时启用多个终端工具（已选: {', '.join(active_shells)}），请仅保留其一。"
-        )
+    # 先归一化旧终端名（pwsh -> shell、bash 静默丢弃），再静默忽略不在内置表中的未知/历史工具名
+    selected = [t for t in normalize_tool_names(tool_names) if t in BUILTIN_TOOLS]
 
     from ms_harness.tools.subagent import create_subagent_tool
 
     fs_tools = None
     if any(t in ("read", "write", "edit") for t in selected):
-        fs = (
-            ContainerFS(container_id, workspace_dir)
-            if "bash" in selected
-            else HostFS(workspace_dir)
+        fs_tools = create_fs_tools(
+            HostFS(workspace_dir),
+            model_id=model_id,
+            supports_image=supports_image,
         )
-        fs_tools = create_fs_tools(fs, model_id=model_id, supports_image=supports_image)
 
     funcs = []
     for name in selected:
         if name in ("read", "write", "edit"):
             funcs.append(fs_tools[name])
-        elif name == "pwsh":
-            funcs.append(create_pwsh_tool(workspace_dir, outputs_dir=pwsh_outputs_dir))
-        elif name == "bash":
-            funcs.append(create_bash_tool(container_id, workspace_dir, outputs_dir=bash_outputs_dir))
+        elif name == "shell":
+            funcs.append(create_shell_tool(workspace_dir, outputs_dir=shell_outputs_dir))
         elif name == "subagent":
-            funcs.append(create_subagent_tool(workspace_dir, session_id=container_id))
+            funcs.append(create_subagent_tool(workspace_dir, session_id=session_id))
         elif name == "skill":
             funcs.append(_skill_tool)
 

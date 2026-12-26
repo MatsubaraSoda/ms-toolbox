@@ -4,7 +4,12 @@ from pathlib import Path
 
 import pytest
 
-from ms_harness.tools import BUILTIN_TOOLS, build_tools, format_tools_doc
+from ms_harness.tools import (
+    BUILTIN_TOOLS,
+    build_tools,
+    format_tools_doc,
+    normalize_tool_names,
+)
 import ms_harness.tools.skill as skill_mod
 from ms_harness.tools.subagent import _summarize_running_tool, create_subagent_tool
 from ms_harness.tools.utils import ERROR_PREFIX, ToolError, function_to_tool
@@ -241,34 +246,53 @@ def test_skill_blocks_path_traversal(
 
 
 def test_skill_registered_in_tools_and_subagent_summary(tmp_path: Path):
-    assert "skill" in BUILTIN_TOOLS
+    assert BUILTIN_TOOLS == ("read", "write", "edit", "shell", "subagent", "skill")
+    assert len(BUILTIN_TOOLS) == 6
+    assert "shell" in BUILTIN_TOOLS
+    assert "pwsh" not in BUILTIN_TOOLS
+    assert "bash" not in BUILTIN_TOOLS
     assert "web_search" not in BUILTIN_TOOLS
     assert "web_fetch" not in BUILTIN_TOOLS
 
     sub = create_subagent_tool(str(tmp_path))
     tools_doc = format_tools_doc(sub)
     assert '`"skill"`: 发现并加载外部技能扩展包' in tools_doc
+    assert '`"shell"`: ' in tools_doc
+    assert '`"pwsh"`' not in tools_doc
+    assert '`"bash"`' not in tools_doc
 
     schemas, tool_map = build_tools(
         ["skill"],
-        container_id="test_cid",
-        pwsh_outputs_dir=tmp_path / "pwsh",
-        bash_outputs_dir=tmp_path / "bash",
+        session_id="test_sid",
+        shell_outputs_dir=tmp_path / "shell_outputs",
         workspace_dir=str(tmp_path),
     )
     assert [s["function"]["name"] for s in schemas] == ["skill"]
     assert tool_map["skill"] is skill_mod.skill
 
-    # 已移除的历史内置工具名在 build_tools 中静默忽略
+    # 归一化与旧工具名兼容矩阵：pwsh -> shell、bash 静默忽略、保序去重、未知历史名静默忽略
+    assert normalize_tool_names(["read", "pwsh", "bash", "subagent"]) == ["read", "shell", "subagent"]
+    assert normalize_tool_names(["pwsh", "shell"]) == ["shell"]
+    assert normalize_tool_names(["shell", "pwsh", "bash"]) == ["shell"]
+    assert normalize_tool_names(["bash"]) == []
+
     compat_schemas, compat_map = build_tools(
-        ["read", "web_search", "web_fetch"],
-        container_id="test_cid",
-        pwsh_outputs_dir=tmp_path / "pwsh",
-        bash_outputs_dir=tmp_path / "bash",
+        ["read", "pwsh", "bash", "web_search", "web_fetch"],
+        session_id="test_sid",
+        shell_outputs_dir=tmp_path / "shell_outputs",
         workspace_dir=str(tmp_path),
     )
-    assert [s["function"]["name"] for s in compat_schemas] == ["read"]
-    assert list(compat_map.keys()) == ["read"]
+    assert [s["function"]["name"] for s in compat_schemas] == ["read", "shell"]
+    assert list(compat_map.keys()) == ["read", "shell"]
+
+    four_schemas, four_map = build_tools(
+        ["read", "write", "edit", "shell"],
+        session_id="test_sid",
+        shell_outputs_dir=tmp_path / "shell_outputs",
+        workspace_dir=str(tmp_path),
+    )
+    assert [s["function"]["name"] for s in four_schemas] == ["read", "write", "edit", "shell"]
+    assert list(four_map.keys()) == ["read", "write", "edit", "shell"]
 
     assert _summarize_running_tool("skill", {}) == "skill()"
     assert _summarize_running_tool("skill", {"name": ""}) == "skill()"

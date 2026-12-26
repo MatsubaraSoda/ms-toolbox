@@ -165,7 +165,7 @@ def test_extract_file_operations_filters_cancelled_invalid_and_caps_at_40():
                 # 未捕获异常回执 -> 排除
                 {"id": "c12", "type": "function", "function": {"name": "edit", "arguments": '{"path": "src/crash.py"}'}},
                 # 其他工具 -> 忽略
-                {"id": "c11", "type": "function", "function": {"name": "pwsh", "arguments": '{"path": "ignored.py"}'}},
+                {"id": "c11", "type": "function", "function": {"name": "shell", "arguments": '{"path": "ignored.py"}'}},
             ],
         },
         {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"result": "content"})},

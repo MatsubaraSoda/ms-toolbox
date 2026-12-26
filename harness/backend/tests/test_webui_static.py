@@ -24,8 +24,15 @@ def session_dir(tmp_path, monkeypatch):
     session = sessions / "s1"
     (session / "assets").mkdir(parents=True)
     (session / "http_logs").mkdir()
+    (session / "shell_outputs").mkdir()
     (session / "pwsh_outputs").mkdir()
-    for name in ("meta.json", "api_messages.json", "http_logs/00001.json", "pwsh_outputs/00001.txt"):
+    for name in (
+        "meta.json",
+        "api_messages.json",
+        "http_logs/00001.json",
+        "shell_outputs/00001.txt",
+        "pwsh_outputs/00001.txt",
+    ):
         (session / name).write_text("secret", encoding="utf-8")
     (session / "assets" / "图 1.png").write_bytes(b"png")
     monkeypatch.setattr(webui, "get_sessions_dir", lambda: sessions)
@@ -83,6 +90,7 @@ def test_session_asset_allowed(session_dir):
     "/sessions/s1/meta.json",
     "/sessions/s1/api_messages.json",
     "/sessions/s1/http_logs/00001.json",
+    "/sessions/s1/shell_outputs/00001.txt",
     "/sessions/s1/pwsh_outputs/00001.txt",
     "/sessions/s1/assets/../meta.json",
     "/sessions/s1/assets/%2e%2e%2fmeta.json",

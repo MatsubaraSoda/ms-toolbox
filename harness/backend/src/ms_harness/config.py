@@ -62,7 +62,6 @@ max_steps: 5
 handoff_tokens: 256000
 stream: true
 shell_max_output_chars: 50000
-docker_image:
 skills_dir:
 api_key: sk-xx
 url: https://openrouter.ai/api/v1/chat/completions

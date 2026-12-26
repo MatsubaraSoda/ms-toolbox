@@ -1,9 +1,7 @@
-"""后端审计问题的回归测试：忙碌锁定、存档健壮性、回溯清理、配置容错、容器回收、工具保护与后台结算。"""
+"""后端审计问题的回归测试：忙碌锁定、存档健壮性、回溯清理、配置容错、工具保护与后台结算。"""
 
 import asyncio
 import json
-import subprocess
-from pathlib import Path
 
 import pytest
 from websockets.asyncio.client import connect as ws_connect
@@ -11,13 +9,9 @@ from websockets.asyncio.server import serve as ws_serve
 
 from ms_harness import config, kernel, llm, queue, webui
 from ms_harness.session import Session, list_sessions
-from ms_harness.tools import bash as bash_tools
 from ms_harness.tools import fs as fs_tools
 from ms_harness.tools.subagent import create_subagent_tool
 from ms_harness.tools.utils import ToolError
-
-# 导入期捕获真实实现（autouse 夹具只替换外壳模块里的引用）
-_real_stop_container = bash_tools.stop_container
 
 
 async def _until(predicate, timeout: float = 3.0):
@@ -221,29 +215,11 @@ def test_subagents_yaml_must_be_a_list(isolated_msh_home):
         config.get_subagents()
 
 
-# ---------- 容器回收 ----------
+# ---------- 配置更新与删除 ----------
 
 
-def test_stop_container_does_not_depend_on_memory(monkeypatch):
-    commands = []
-
-    def fake_run(cmd, **_):
-        commands.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(bash_tools, "active_containers", set())
-    monkeypatch.setattr(bash_tools.subprocess, "run", fake_run)
-    _real_stop_container("sid")
-
-    assert commands == [["docker", "rm", "-f", "msh-sid"]]
-    assert bash_tools.needs_container_cleanup("sid", ["bash"], [], False)
-    assert bash_tools.needs_container_cleanup("sid", ["bash"], ["bash"], True)
-    assert not bash_tools.needs_container_cleanup("sid", ["bash"], ["bash"], False)
-    assert not bash_tools.needs_container_cleanup("sid", [], [], False)
-
-
-def test_workspace_change_and_delete_remove_container(make_session, stopped_containers, tmp_path):
-    session = make_session(tools=["bash"])
+def test_workspace_change_and_delete_session(make_session, tmp_path):
+    session = make_session(tools=["shell"])
     moved = tmp_path / "moved"
     moved.mkdir()
 
@@ -253,14 +229,14 @@ def test_workspace_change_and_delete_remove_container(make_session, stopped_cont
             await _recv_type(other, "init_state")
             await _send(
                 ws, type="update_config", session_id=session.id,
-                config={"workspace_dir": str(moved), "tools": ["bash"]},
+                config={"workspace_dir": str(moved), "tools": ["shell"]},
             )
-            await _recv_type(other, "config_updated")
-            assert stopped_containers == [session.id]
+            updated = await _recv_type(other, "config_updated")
+            assert updated["meta"]["workspace_dir"] == str(moved)
 
             await _send(ws, type="delete_session", session_id=session.id)
-            await _recv_type(other, "session_deleted")
-            assert stopped_containers == [session.id] * 2
+            deleted = await _recv_type(other, "session_deleted")
+            assert deleted["session_id"] == session.id
 
     _run_ws(case)
 
@@ -278,18 +254,6 @@ def test_read_rejects_oversized_text_but_not_images(tmp_path, monkeypatch):
     assert isinstance(result, ToolError) and "超过" in result
     # 图片放行到解码阶段（此处内容是假的，报损坏而非超限）
     assert "损坏" in read("big.png")
-
-
-def test_container_fs_timeout_is_tool_error(tmp_path, monkeypatch):
-    def hang(cmd, **kwargs):
-        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
-
-    monkeypatch.setattr(fs_tools.ContainerFS, "_ensure_running", lambda self: None)
-    monkeypatch.setattr(fs_tools.subprocess, "run", hang)
-    tools = fs_tools.create_fs_tools(fs_tools.ContainerFS("sid", str(tmp_path)))
-
-    for result in (tools["read"]("a"), tools["write"]("a", "b")):
-        assert isinstance(result, ToolError) and "超时" in result
 
 
 def test_non_stream_non_json_success_page(monkeypatch):

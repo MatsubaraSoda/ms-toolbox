@@ -2,7 +2,7 @@ import { el } from "./dom";
 import { iconButton } from "./ui";
 import { ArrowDownToLine, Check, Pencil, X } from "lucide";
 import { createSelect } from "./select";
-import { applyPreset, DEFAULT_TOOLS, exclusiveShell } from "./agent-preset";
+import { applyPreset, DEFAULT_TOOLS, normalizeTools } from "./agent-preset";
 import type { AgentPreset, Effort, SessionConfig, SessionMeta } from "./protocol";
 
 export interface SessionSettingsOptions {
@@ -162,7 +162,7 @@ export function createSessionSettings({
     toolInput.addEventListener("input", () => {
       const next = selectedTools.filter((name) => name !== tool);
       if (toolInput.checked) next.push(tool);
-      setSelectedTools(exclusiveShell(next, tool));
+      setSelectedTools(next);
     });
     toolCheckboxes.push(toolInput);
 
@@ -175,7 +175,7 @@ export function createSessionSettings({
   }
 
   function setSelectedTools(tools: string[]) {
-    selectedTools = [...tools];
+    selectedTools = normalizeTools(tools);
     for (const box of toolCheckboxes) box.checked = selectedTools.includes(box.value);
   }
 

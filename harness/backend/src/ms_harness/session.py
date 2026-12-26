@@ -102,8 +102,7 @@ class Session:
         self.meta["total_cost"] = self.total_cost
 
         self.assets_dir = self.session_dir / "assets"
-        self.pwsh_outputs_dir = self.session_dir / "pwsh_outputs"
-        self.bash_outputs_dir = self.session_dir / "bash_outputs"
+        self.shell_outputs_dir = self.session_dir / "shell_outputs"
         self.http_dir = self.session_dir / "http_logs"
         self.http_dir.mkdir(parents=True, exist_ok=True)
         self.http_count = len(list(self.http_dir.glob("*.json")))

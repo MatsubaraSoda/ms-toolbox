@@ -19,11 +19,6 @@ from ms_harness.config import (
 from ms_harness.handoff import compute_effective_handoff_limit
 from ms_harness.session import Session, list_sessions, make_default_title
 from ms_harness.tools import BUILTIN_TOOLS
-from ms_harness.tools.bash import (
-    needs_container_cleanup,
-    stop_all_containers,
-    stop_container,
-)
 
 # 前端构建产物目录：在 harness/frontend 执行 `npm run build` 生成（不入库，随 wheel 分发）
 WEBDIST_DIR = (Path(__file__).parent / "webdist").resolve()
@@ -399,15 +394,6 @@ async def ws_handler(websocket):
                     await send_error(msg_type, "会话正在运行中，无法删除")
                     continue
 
-                await asyncio.to_thread(stop_container, session_id)
-                # 停容器期间可能有新消息唤醒了会话，或另一标签页已删除它
-                if kernel.is_busy(session_id):
-                    await send_error(msg_type, "会话正在运行中，无法删除")
-                    continue
-                if not _session_exists(session_id):
-                    await send_error(msg_type, f"会话不存在: {session_id}")
-                    continue
-
                 Session.delete(session_id)
                 kernel.clear_session_state(session_id)
                 await broadcast_to_frontend({
@@ -443,18 +429,10 @@ async def ws_handler(websocket):
                 cfg["workspace_dir"] = workspace_dir
                 title = _pop_title(data, cfg)
                 session = Session.load(session_id)
-                old_workspace = session.meta["workspace_dir"]
-                old_tools = list(session.meta["tools"])
                 session.update_config(cfg)
                 if title is not None:
                     # 传空串即恢复默认标题
                     session.rename(title or make_default_title(session_id))
-
-                workspace_changed = Path(old_workspace).resolve() != Path(workspace_dir).resolve()
-                if needs_container_cleanup(
-                    session_id, old_tools, session.meta["tools"], workspace_changed
-                ):
-                    await asyncio.to_thread(stop_container, session_id)
 
                 await broadcast_to_frontend({
                     "type": "config_updated",
@@ -643,12 +621,9 @@ async def ws_handler(websocket):
 
 
 async def _serve_webui(port: int):
-    try:
-        async with serve(ws_handler, "localhost", port, process_request=serve_site, max_size=None):
-            print(f"服务 {port} 启动成功: http://localhost:{port}")
-            await asyncio.Future()
-    finally:
-        stop_all_containers()
+    async with serve(ws_handler, "localhost", port, process_request=serve_site, max_size=None):
+        print(f"服务 {port} 启动成功: http://localhost:{port}")
+        await asyncio.Future()
 
 
 def start_webui(port: int):

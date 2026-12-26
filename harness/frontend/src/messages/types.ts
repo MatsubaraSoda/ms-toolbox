@@ -4,10 +4,12 @@ export type BuiltinToolName =
   | "read"
   | "write"
   | "edit"
-  | "pwsh"
-  | "bash"
+  | "shell"
   | "subagent"
-  | "skill";
+  | "skill"
+  /** 旧存档工具块兼容名 */
+  | "pwsh"
+  | "bash";
 
 /** streaming：模型仍在生成参数，尚未开始执行 */
 export type ToolStatus = "streaming" | "running" | "completed" | "failed" | "cancelled";

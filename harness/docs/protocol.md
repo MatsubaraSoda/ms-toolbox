@@ -26,7 +26,7 @@ HTTP 请求路径先剥离 `?query` 再做百分号解码，`Content-Type` 取�
 | --- | --- | --- |
 | `/`、`/<file>` | 包内 `webdist/`（`harness/frontend` 的 `npm run build` 产物） | 越出目录或文件不存在回 `404`；`index.html` 未构建时，`/` 与 `/index.html` 回 `200` 构建引导页 |
 | `/sessions/{session_id}/assets/{filename}` | 会话附件目录 | 唯一放行的会话内容；响应带 `Content-Security-Policy: sandbox`，附件中的脚本不会以本站身份执行 |
-| 其余 `/sessions/...` | 无 | `meta.json`、`api_messages.json`、`http_logs/`、`pwsh_outputs/` 等一律 `403`；目录穿越回 `403` 或 `404` |
+| 其余 `/sessions/...` | 无 | `meta.json`、`api_messages.json`、`http_logs/`、`shell_outputs/` 等一律 `403`；目录穿越回 `403` 或 `404` |
 
 ---
 
@@ -69,7 +69,7 @@ HTTP 请求路径先剥离 `?query` 再做百分号解码，`Content-Type` 取�
 | `withdraw_queued` | 撤回尚未被吸纳的排队消息 | `session_id`, `item_id` | `queue_withdrawn`（成功时另广播 `queue_state`） |
 | `stop_chat` | 运行中点击 `⏹` 停止按钮 | `session_id` | 调用 `kernel.stop()`，触发 `messages` 与 `running_state` |
 | `continue_chat` | 点击中断提示框的「继续执行 / 点击重试」 | `session_id` | 弹出末尾中断块（或在无中断但队列非空时）启动内核，触发 `running_state`、`messages`、`stream_delta`；停在 `handoff` 且空队列时返回 `error` 提示切换至接力新会话或发新消息追问 |
-| `update_config` | 右侧边栏编辑当前会话配置后点击保存 | `session_id`, `config`, `title`（可选；也接受 `config.title`，顶层优先；传空串恢复默认标题，缺省不改） | `config_updated`（目录不存在回 `workspace_error`；若变更工作区或取消勾选 `bash` 则自动销毁容器） |
+| `update_config` | 右侧边栏编辑当前会话配置后点击保存 | `session_id`, `config`, `title`（可选；也接受 `config.title`，顶层优先；传空串恢复默认标题，缺省不改） | `config_updated`（目录不存在回 `workspace_error`） |
 | `open_app_dir` | 打开应用目录（`config.yaml` 等所在处） | 无 | 无（系统资源管理器打开；失败回 `error`） |
 | `reload_agents` | 浏览器窗口重新获得焦点（`focus` 事件） | 无 | `agents_updated` |
 
@@ -85,7 +85,7 @@ HTTP 请求路径先剥离 `?query` 再做百分号解码，`Content-Type` 取�
 | `queue_withdrawn` | 处理 `withdraw_queued` 后 | `session_id`, `item_id`, `ok`（已消费或不存在为 `false`）, `item`（仅成功时，含原文与附件） |
 | `session_copied` | `copy_session` 复制会话目录并生成新标题后 | `sessions` |
 | `session_renamed` | `rename_session` 更新会话标题并落盘后 | `sessions` |
-| `session_deleted` | `delete_session` 清理容器与本地会话目录后 | `session_id`, `sessions` |
+| `session_deleted` | `delete_session` 清理本地会话目录后 | `session_id`, `sessions` |
 | `session_rewound` | `rewind_session` 截断双轨历史并落盘后（随后广播空 `queue_state`） | `session_id`, `messages`, `total_cost`（回溯不回退）, `content`（回填输入框的原文本）, `assets`（原附件）, `meta`, `sessions`；发给其他连接的副本中 `content` 为 `""`、`assets` 为 `[]` |
 | `config_updated` | `update_config` 校验通过并保存配置后 | `session_id`, `meta`, `total_cost`, `sessions`, `context_length`, `handoff_limit`, `pricing_cliff` |
 | `agents_updated` | `reload_agents` 重新读取 Agent 预设列表后 | `agents` |

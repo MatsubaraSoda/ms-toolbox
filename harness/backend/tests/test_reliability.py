@@ -3,8 +3,6 @@
 import asyncio
 import json
 import shutil
-import subprocess
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -14,13 +12,20 @@ from websockets.asyncio.client import connect as ws_connect
 
 from ms_harness import config, kernel, llm, queue, webui
 from ms_harness.session import Session, list_sessions, make_default_title
-from ms_harness.tools import bash as bash_tools
-from ms_harness.tools.pwsh import create_pwsh_tool
-from ms_harness.tools.utils import ToolError
+from ms_harness.tools import shell as shell_tools
+from ms_harness.tools.shell import create_shell_tool
+from ms_harness.tools.utils import ToolError, function_to_tool
 
 from test_protocol import _recv_until, _register_webui_listeners, _start_ws_server
 
-needs_pwsh = pytest.mark.skipif(shutil.which("pwsh") is None, reason="需要 PowerShell 7")
+needs_pwsh = pytest.mark.skipif(
+    not shell_tools.IS_WIN or shutil.which("pwsh") is None,
+    reason="需要 Windows PowerShell 7",
+)
+needs_bash = pytest.mark.skipif(
+    not shell_tools.IS_LINUX or shutil.which("bash") is None,
+    reason="需要 Linux Bash",
+)
 
 
 def _tool_blocks(session_id: str) -> list[dict]:
@@ -93,13 +98,13 @@ def test_broken_config_at_run_time_becomes_error_interrupt(isolated_msh_home, ma
 # ---------- 停止真杀进程 ----------
 
 @needs_pwsh
-def test_stop_kills_pwsh_process_tree(fake_llm, make_session):
+def test_stop_kills_shell_process_tree_win(fake_llm, make_session):
     async def case():
-        session = make_session(prompt="跑命令", tools=["pwsh"])
+        session = make_session(prompt="跑命令", tools=["shell"])
         workspace = Path(session.meta["workspace_dir"])
         started, marker = workspace / "started.txt", workspace / "marker.txt"
         # 再套一层子 pwsh，验证整棵进程树而非仅直接子进程被杀
-        fake_llm.push_tool_call("pwsh", {"command": (
+        fake_llm.push_tool_call("shell", {"command": (
             "Set-Content started.txt 1; "
             "pwsh -NoProfile -Command 'Start-Sleep 3; Set-Content marker.txt x'"
         )})
@@ -126,89 +131,129 @@ def test_stop_kills_pwsh_process_tree(fake_llm, make_session):
 
 
 @needs_pwsh
-def test_pwsh_timeout_and_exit_code_are_tool_errors(tmp_path):
+def test_shell_win_timeout_exit_code_and_output_dump(tmp_path):
     async def case():
-        pwsh = create_pwsh_tool(str(tmp_path))
-        ok = await pwsh("Write-Output hi")
+        outputs_dir = tmp_path / "shell_outputs"
+        shell = create_shell_tool(str(tmp_path), outputs_dir=outputs_dir)
+        ok = await shell("Write-Output hi")
         assert not isinstance(ok, ToolError) and ok.startswith("exit_code: 0\noutput:\n")
-        failed = await pwsh("exit 3")
+        assert "hi" in ok
+
+        failed = await shell("exit 3")
         assert isinstance(failed, ToolError) and failed.startswith("exit_code: 3\noutput:\n")
-        slow = await pwsh("Write-Output before; Start-Sleep 30", timeout=4)
+
+        slow = await shell("Write-Output before; Start-Sleep 30", timeout=4)
         assert isinstance(slow, ToolError) and "超时" in slow and "before" in slow
 
+        big = await shell_tools.exec_shell(
+            "Write-Output ('A' * 300)",
+            str(tmp_path),
+            outputs_dir=outputs_dir,
+            max_chars=80,
+        )
+        assert not isinstance(big, ToolError)
+        saved_file = (outputs_dir / "00001.txt").resolve()
+        assert saved_file.is_file()
+        assert str(saved_file) in big
+        assert "A" * 300 in saved_file.read_text(encoding="utf-8")
+
     asyncio.run(case())
 
 
-class _HangingProc:
-    """模拟挂起的 docker exec 客户端进程"""
-
-    def __init__(self):
-        self.entered = threading.Event()
-        self.killed = threading.Event()
-        self.returncode = None
-
-    def communicate(self):
-        self.entered.set()
-        self.killed.wait(5)
-        return b"", None
-
-    def kill(self):
-        self.killed.set()
-
-
-def test_bash_cancel_kills_client_and_container_processes(monkeypatch, tmp_path):
-    proc, launched, cleanups = _HangingProc(), {}, []
-
-    def fake_popen(cmd, **kwargs):
-        launched.update(cmd=cmd, env=kwargs["env"])
-        return proc
-
-    monkeypatch.setattr(bash_tools, "is_container_running", lambda _id: True)
-    monkeypatch.setattr(bash_tools, "active_containers", set())
-    monkeypatch.setattr(bash_tools.subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(bash_tools, "kill_exec_processes", lambda *args: cleanups.append(args))
-
+@needs_bash
+def test_shell_linux_exec_utf8_exit_and_output_dump(tmp_path):
     async def case():
-        bash = bash_tools.create_bash_tool("sid", str(tmp_path))
-        task = asyncio.create_task(bash("sleep 60"))
-        await asyncio.to_thread(proc.entered.wait, 3)
-        task.cancel()
+        outputs_dir = tmp_path / "shell_outputs"
+        shell = create_shell_tool(str(tmp_path), outputs_dir=outputs_dir)
+
+        ok = await shell('echo "你好 Linux"; echo "msh=${MSH_CMD:-unset}"')
+        assert not isinstance(ok, ToolError)
+        assert ok.startswith("exit_code: 0\noutput:\n")
+        assert "你好 Linux" in ok
+        assert "msh=unset" in ok
+
+        failed = await shell('echo "err-msg" >&2; exit 3')
+        assert isinstance(failed, ToolError)
+        assert failed.startswith("exit_code: 3\noutput:\n")
+        assert "err-msg" in failed
+
+        big = await shell_tools.exec_shell(
+            "python3 -c 'print(\"你\" * 300)'",
+            str(tmp_path),
+            outputs_dir=outputs_dir,
+            max_chars=80,
+        )
+        assert not isinstance(big, ToolError)
+        saved_file = (outputs_dir / "00001.txt").resolve()
+        assert saved_file.is_file()
+        assert str(saved_file) in big
+        assert "你" * 300 in saved_file.read_text(encoding="utf-8")
+
+    asyncio.run(case())
+
+
+@needs_bash
+def test_shell_linux_timeout_kills_process_group(tmp_path):
+    async def case():
+        marker = tmp_path / "marker.txt"
+        shell = create_shell_tool(str(tmp_path))
+        slow = await shell(
+            "echo before; bash -c 'sleep 2; printf x > marker.txt' & wait",
+            timeout=1,
+        )
+        assert isinstance(slow, ToolError) and "超时" in slow and "before" in slow
+        await asyncio.sleep(2.5)
+        assert not marker.exists()
+
+    asyncio.run(case())
+
+
+@needs_bash
+def test_stop_kills_shell_process_group_linux(fake_llm, make_session):
+    async def case():
+        session = make_session(prompt="跑命令", tools=["shell"])
+        workspace = Path(session.meta["workspace_dir"])
+        started, marker = workspace / "started.txt", workspace / "marker.txt"
+        # 再套一层子 bash，验证整组子进程被 os.killpg 终止
+        fake_llm.push_tool_call("shell", {"command": (
+            "printf 1 > started.txt; "
+            "bash -c 'sleep 3; printf x > marker.txt'"
+        )})
+        task = kernel.start(session)
+
+        async def wait_started():
+            while not started.exists():
+                await asyncio.sleep(0.02)
+
+        await asyncio.wait_for(wait_started(), timeout=10)
+        await asyncio.sleep(0.2)
+        t0 = time.monotonic()
+        kernel.stop(session.id)
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=2)
+            await asyncio.wait_for(task, timeout=2.5)
+        assert time.monotonic() - t0 < 2.0
+
+        await asyncio.sleep(3.5)
+        assert not marker.exists()
+        (block,) = _tool_blocks(session.id)
+        assert block["status"] == "cancelled"
 
     asyncio.run(case())
-    exec_id = launched["env"]["MSH_EXEC_ID"]
-    assert "MSH_EXEC_ID" in launched["cmd"]
-    assert proc.killed.is_set()
-    assert cleanups == [("msh-sid", exec_id)]
 
 
-@pytest.mark.parametrize("background", [False, True])
-def test_bash_failures_are_tool_errors(monkeypatch, tmp_path, background):
-    class FailedProc:
-        returncode = 2
+def test_shell_schema_and_unsupported_platform(monkeypatch, tmp_path):
+    for doc in (shell_tools._WIN_DOC, shell_tools._LINUX_DOC, shell_tools._UNSUPPORTED_DOC):
+        fn = create_shell_tool(str(tmp_path))
+        fn.__doc__ = doc
+        schema = function_to_tool(fn)["function"]
+        assert schema["name"] == "shell"
+        assert schema["parameters"]["required"] == ["command"]
+        assert set(schema["parameters"]["properties"].keys()) == {"command", "timeout"}
 
-        def communicate(self):
-            return b"boom", None
-
-    monkeypatch.setattr(bash_tools, "is_container_running", lambda _id: True)
-    monkeypatch.setattr(bash_tools, "active_containers", set())
-    monkeypatch.setattr(bash_tools.subprocess, "Popen", lambda cmd, **_: FailedProc())
-    monkeypatch.setattr(
-        bash_tools.subprocess, "run",
-        lambda cmd, **_: subprocess.CompletedProcess(cmd, 1, stdout=b"no such container"),
-    )
-
-    async def case():
-        bash = bash_tools.create_bash_tool("sid", str(tmp_path))
-        result = await bash("false", background=background)
-        assert isinstance(result, ToolError)
-        if background:
-            assert "启动失败" in result and "no such container" in result
-        else:
-            assert result == "exit_code: 2\noutput:\nboom"
-
-    asyncio.run(case())
+    monkeypatch.setattr(shell_tools, "IS_WIN", False)
+    monkeypatch.setattr(shell_tools, "IS_LINUX", False)
+    res = asyncio.run(create_shell_tool(str(tmp_path))("echo hi"))
+    assert isinstance(res, ToolError) and "不支持 shell 工具" in res
 
 
 # ---------- 流式完整性 ----------
@@ -283,15 +328,15 @@ def test_business_errors_mark_tool_blocks_failed(isolated_msh_home, fake_llm, ma
         ("write", {"path": "a.txt", "content": "错误：这只是文件内容"}, "completed"),
         ("read", {"path": "a.txt"}, "completed"),
     ]
-    if shutil.which("pwsh"):
-        commands.append(("pwsh", {"command": "exit 3"}, "failed"))
+    if (shell_tools.IS_WIN and shutil.which("pwsh")) or (shell_tools.IS_LINUX and shutil.which("bash")):
+        commands.append(("shell", {"command": "exit 3"}, "failed"))
 
     async def case():
         for i, (name, args, _) in enumerate(commands):
             fake_llm.push_tool_call(name, args, call_id=f"c{i}")
         fake_llm.push_text("结束")
         (isolated_msh_home / "config.yaml").write_text("max_steps: 0\n", encoding="utf-8")
-        session = make_session(prompt="测", tools=["read", "write", "edit", "pwsh", "subagent"])
+        session = make_session(prompt="测", tools=["read", "write", "edit", "shell", "subagent"])
         await kernel.run(session)
 
         blocks = _tool_blocks(session.id)

@@ -28,8 +28,7 @@
 | `api_messages.json` | `save_messages()`（每次消息或状态变更覆盖保存） | **模型协议轨**：纯历史消息列表（`list[dict]`），供内核组装 `chat/completions` 请求 |
 | `queue.json` | 由 `queue.py` 原子覆盖；队列为空时删除 | 尚未被模型吸纳的排队消息（见 kernel.md §3.3）；`copy` 的副本不继承，`delete` 随目录移除 |
 | `assets/` | 首次上传或粘贴图片附件时创建 | 存放当前会话独立的图片附件文件，统一重命名为 `{uuid4}.{ext}`，通过 HTTP `/sessions/{session_id}/assets/{filename}` 暴露预览 |
-| `pwsh_outputs/` | `pwsh` 工具单次输出超过 `shell_max_output_chars`（默认 `50000`）触发截断时懒创建 | 按五位递增序号存放未截断的宿主机完整命令输出（如 `00001.txt`，UTF-8 无 BOM），并在截断提示中向模型返回该宿主机文件绝对路径 |
-| `bash_outputs/` | `bash` 工具单次输出超过 `shell_max_output_chars`（默认 `50000`）触发截断时懒创建 | 按宿主机侧五位递增序号留档完整命令输出（如 `00001.txt`），同时按相同序号同步写入容器内 `/tmp/bash_outputs/00001.txt`（截断提示中向模型返回容器侧路径以便直接回读） |
+| `shell_outputs/` | `shell` 工具单次输出超过 `shell_max_output_chars`（默认 `50000`）触发截断时懒创建 | 按五位递增序号存放未截断的宿主机完整命令输出（如 `00001.txt`，UTF-8 无 BOM），并在截断提示中向模型返回该宿主机文件绝对路径（历史旧存档的 `pwsh_outputs/` 保留原样不迁移，可按原路径直接 `read`） |
 | `http_logs/` | `save_http()`（每次收到大模型响应后按序写入） | 存放五位序号文件（如 `00001.json`），记录当次完整 `{"request": ..., "response": ...}` 原始流水 |
 | `error.txt` | `save_error()`（前置校验、请求或解析响应报错时覆盖写入） | 保存最近一次异常的完整 Python 堆栈信息，便于排查报错现场 |
 
@@ -49,7 +48,7 @@
   "workspace_dir": "D:/path/to/project",
   "model": "google/gemini-4-carbon",
   "provider": "google-ai-studio/flex",
-  "tools": ["read", "write", "edit", "pwsh", "subagent"],
+  "tools": ["read", "write", "edit", "shell", "subagent"],
   "system_prompt": "你是一位助手..."
 }
 ```

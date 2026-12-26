@@ -3,7 +3,7 @@
 启动后向 stdout 打印监听端口。关键词：
   [showcase]   思考 → read 工具 → 代码块与公式总结
   [math] [markdown] [overflow]   回放 fixtures/<name>.md
-  [tool]       调用 pwsh（耗时 2 秒，用于观察 running → completed）
+  [tool]       调用 shell（耗时 2 秒，用于观察 running → completed）
   [slow:NAME]  吐出半截正文后阻塞，直到 POST /control/release?name=NAME
   [wait:NAME]  首个增量前阻塞（模拟弹性队列排队），放行后按其余关键词继续
   [bg]         后台派生 subagent；子会话 [child] 阻塞在闸门 child
@@ -11,8 +11,8 @@
   [recover]    调用 read；工具返回后依次经过闸门 recover1（首字前）、recover2（半截后断流）、
                recover3（自动重试的请求首字前）
   [exhaust]    始终返回 502，自动重试耗尽
-  [dollar]     pwsh 命令含 $ 且非零退出（工具块 failed）
-  [stream:NAME] 分片生成三个工具调用（write、pwsh、read），依次停在闸门 NAME_head（仅 id / name）、
+  [dollar]     shell 命令含 $ 且非零退出（工具块 failed）
+  [stream:NAME] 分片生成三个工具调用（write、shell、read），依次停在闸门 NAME_head（仅 id / name）、
                NAME_path（path 写到一半）、NAME_body（content 写到一半）
   [ctx:NN]     可叠加：本次请求的上下文占用为窗口的 NN%
 
@@ -22,6 +22,7 @@
 
 import json
 import re
+import sys
 import threading
 import time
 from collections import defaultdict
@@ -32,6 +33,7 @@ from urllib.parse import parse_qs, urlsplit
 FIXTURES = Path(__file__).parent / "fixtures"
 CONTEXT_LENGTH = 200_000
 PROVIDER = "FakeProvider"
+IS_WIN = sys.platform == "win32"
 
 
 def usage_of(prompt: str, after_tool: bool, messages: list[dict] | None = None) -> dict:
@@ -235,8 +237,13 @@ class Handler(BaseHTTPRequestHandler):
         self._stream_args(0, write[head:middle])
         self._wait(f"{gate}_body")
         self._stream_args(0, write[middle:])
+        stream_shell_cmd = (
+            "Start-Sleep -Seconds 3; Write-Output second-done"
+            if IS_WIN
+            else "sleep 3; echo second-done"
+        )
         for index, call_id, name, args in (
-            (1, "call_s_pwsh", "pwsh", {"command": "Start-Sleep -Seconds 3; Write-Output second-done"}),
+            (1, "call_s_shell", "shell", {"command": stream_shell_cmd}),
             (2, "call_s_read", "read", {"path": "notes.txt"}),
         ):
             self._call_delta(index, "", call_id, name)
@@ -340,13 +347,23 @@ class Handler(BaseHTTPRequestHandler):
             if after_tool:
                 self._stream("content", "命令失败了。")
             else:
-                self._tool_call("call_dollar", "pwsh", {"command": '$env:E2E_HOME = "$PWD/tmp"; exit 3'})
+                dollar_cmd = (
+                    '$env:E2E_HOME = "$PWD/tmp"; exit 3'
+                    if IS_WIN
+                    else 'E2E_HOME="$PWD/tmp"; echo "$E2E_HOME"; exit 3'
+                )
+                self._tool_call("call_dollar", "shell", {"command": dollar_cmd})
                 finish = "tool_calls"
         elif "[tool]" in prompt:
             if after_tool:
                 self._stream("content", "命令执行完毕。")
             else:
-                self._tool_call("call_pwsh", "pwsh", {"command": "Start-Sleep -Seconds 2; Write-Output e2e-tool-done"})
+                tool_cmd = (
+                    "Start-Sleep -Seconds 2; Write-Output e2e-tool-done"
+                    if IS_WIN
+                    else "sleep 2; echo e2e-tool-done"
+                )
+                self._tool_call("call_shell", "shell", {"command": tool_cmd})
                 finish = "tool_calls"
         elif slow:
             self._stream("reasoning", "慢速任务开始分析。")

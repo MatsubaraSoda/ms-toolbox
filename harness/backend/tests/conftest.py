@@ -191,15 +191,3 @@ def make_session(tmp_path: Path):
         return session
 
     return _factory
-
-
-@pytest.fixture(autouse=True)
-def stopped_containers(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """外壳层的容器销毁一律替换为记录器，测试不触碰真实 Docker。"""
-    from ms_harness import webui
-    from ms_harness.tools import subagent
-
-    stopped: list[str] = []
-    monkeypatch.setattr(webui, "stop_container", stopped.append)
-    monkeypatch.setattr(subagent, "stop_container", stopped.append)
-    return stopped

@@ -1,15 +1,8 @@
-import os
 import struct
-import subprocess
 from pathlib import Path
 
 from PIL import UnidentifiedImageError
 
-from ms_harness.tools.bash import (
-    active_containers,
-    is_container_running,
-    start_container,
-)
 from ms_harness.tools.utils import (
     ToolError,
     ToolResult,
@@ -23,7 +16,6 @@ READ_MAX_CHARS = 50000
 READ_MAX_BYTES = 20 * 1024 * 1024
 # 嗅探图片魔数所需的文件头长度
 _HEADER_BYTES = 32
-_CONTAINER_TIMEOUT = 30
 
 
 def _too_large(path: str) -> RuntimeError:
@@ -65,86 +57,6 @@ class HostFS:
         p.write_bytes(data)
 
 
-class ContainerFS:
-    """Docker 容器文件系统后端：所有读写均在隔离容器内部完成，相对路径锚定 /workspace"""
-
-    def __init__(self, session_id: str, workspace_dir: str):
-        self.session_id = session_id
-        self.workspace_dir = workspace_dir
-        self.container_name = f"msh-{session_id}"
-
-    def _ensure_running(self) -> None:
-        if not is_container_running(self.session_id):
-            err = start_container(self.session_id, self.workspace_dir)
-            if err:
-                raise RuntimeError(err)
-        else:
-            active_containers.add(self.session_id)
-
-    def _exec(self, path: str, script: str, action: str, data: bytes | None = None):
-        env = os.environ.copy()
-        env["MSH_PATH"] = path
-        prelude = (
-            'p=$MSH_PATH; unset MSH_PATH; '
-            'case "$p" in "~") p="$HOME" ;; "~/"*) p="$HOME/${p#~/}" ;; esac; '
-        )
-        interactive = [] if data is None else ["-i"]
-        stdin = {"stdin": subprocess.DEVNULL} if data is None else {"input": data}
-        try:
-            return subprocess.run(
-                ["docker", "exec", *interactive, "-e", "MSH_PATH",
-                 self.container_name, "sh", "-c", prelude + script],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=_CONTAINER_TIMEOUT,
-                **stdin,
-            )
-        except subprocess.TimeoutExpired:
-            raise RuntimeError(f"错误：{action}文件 '{path}' 超时（{_CONTAINER_TIMEOUT} 秒）。") from None
-
-    def read_bytes(self, path: str) -> bytes:
-        self._ensure_running()
-        check = (
-            'if [ ! -e "$p" ]; then exit 44; fi; '
-            'if [ -d "$p" ]; then exit 45; fi; '
-            'if [ ! -f "$p" ]; then exit 46; fi; '
-        )
-        # 超限时只回传文件头，确认是图片后再整体读取
-        limited = (
-            f'if [ "$(stat -L -c %s "$p" 2>/dev/null || echo 0)" -gt {READ_MAX_BYTES} ]; '
-            f'then head -c {_HEADER_BYTES} "$p"; exit 47; fi; '
-        )
-        res = self._exec(path, check + limited + 'cat -- "$p"', "读取")
-        if res.returncode == 47:
-            if detect_image_mime(res.stdout) is None:
-                raise _too_large(path)
-            res = self._exec(path, check + 'cat -- "$p"', "读取")
-        if res.returncode == 46:
-            raise RuntimeError(f"错误：'{path}' 不是普通文件。")
-        if res.returncode == 44:
-            raise FileNotFoundError(f"错误：文件 '{path}' 不存在。")
-        if res.returncode == 45:
-            raise IsADirectoryError(f"错误：'{path}' 是目录而不是文件。")
-        if res.returncode != 0:
-            err_msg = res.stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"错误：读取文件 '{path}' 失败：{err_msg}")
-        return res.stdout
-
-    def write_bytes(self, path: str, data: bytes) -> None:
-        self._ensure_running()
-        script = (
-            'if [ -d "$p" ]; then exit 45; fi; '
-            'mkdir -p -- "$(dirname -- "$p")" && cat > "$p"'
-        )
-        res = self._exec(path, script, "写入", data=data)
-        if res.returncode == 45:
-            raise IsADirectoryError(f"错误：'{path}' 是目录而不是文件。")
-        if res.returncode != 0:
-            err_msg = res.stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"错误：写入文件 '{path}' 失败：{err_msg}")
-
-
 def _is_valid_bmp(data: bytes) -> bool:
     """校验 BMP DIB 文件头结构，防止以 'BM' 开头的普通英文纯文本被误判为图片"""
     if len(data) < 26:
@@ -179,7 +91,7 @@ def detect_image_mime(data: bytes) -> str | None:
 
 
 def create_fs_tools(
-    fs: HostFS | ContainerFS,
+    fs: HostFS,
     model_id: str = "",
     supports_image: bool = True,
 ) -> dict:

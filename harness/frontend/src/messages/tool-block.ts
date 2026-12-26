@@ -31,10 +31,12 @@ const BUILTIN_TOOLS: Record<BuiltinToolName, ToolMeta> = {
   read: { icon: FileText, verb: "读取文件", drafting: "正在准备读取文件" },
   write: { icon: FilePlus2, verb: "写入文件", drafting: "正在撰写文件" },
   edit: { icon: FilePenLine, verb: "编辑文件", drafting: "正在准备编辑文件" },
-  pwsh: { icon: Terminal, verb: "运行命令", drafting: "正在构建命令", displayName: "PowerShell" },
-  bash: { icon: SquareTerminal, verb: "运行命令", drafting: "正在构建命令", displayName: "Bash" },
+  shell: { icon: Terminal, verb: "运行命令", drafting: "正在构建命令", displayName: "Shell" },
   subagent: { icon: Bot, verb: "委派任务", drafting: "正在撰写委派指令" },
   skill: { icon: Puzzle, verb: "查阅技能", drafting: "正在准备查阅技能" },
+  // 旧存档工具块兼容项：保留终端图标与原展示名，不退化为通用扳手
+  pwsh: { icon: Terminal, verb: "运行命令", drafting: "正在构建命令", displayName: "PowerShell" },
+  bash: { icon: SquareTerminal, verb: "运行命令", drafting: "正在构建命令", displayName: "Bash" },
 };
 
 const FALLBACK_TOOL: ToolMeta = {
@@ -119,10 +121,11 @@ const TARGET_KEYS: Record<BuiltinToolName, string[]> = {
   read: ["path"],
   write: ["path"],
   edit: ["path"],
-  pwsh: ["command"],
-  bash: ["command"],
+  shell: ["command"],
   subagent: ["title", "prompt", "session_id"],
   skill: ["name"],
+  pwsh: ["command"],
+  bash: ["command"],
 };
 
 const FALLBACK_TARGET_KEYS = ["path", "command", "query", "url"];

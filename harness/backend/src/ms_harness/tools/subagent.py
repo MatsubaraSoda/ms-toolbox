@@ -1,14 +1,12 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
-from pathlib import Path
 import re
 
 from ms_harness import catalog, kernel, queue
 from ms_harness.config import get_sessions_dir, get_subagents
 from ms_harness.session import Session
-from ms_harness.tools import BUILTIN_TOOLS, SHELL_TOOLS, format_tools_doc
-from ms_harness.tools.bash import needs_container_cleanup, stop_container
+from ms_harness.tools import BUILTIN_TOOLS, format_tools_doc, normalize_tool_names
 from ms_harness.tools.utils import ERROR_PREFIX, ToolError
 
 _MODALITY_ORDER = ("text", "image", "audio", "video", "file")
@@ -65,10 +63,10 @@ def _summarize_running_tool(name: str, args: object) -> str:
     if name == "edit":
         return _compact_inline(args.get("path", ""))
 
-    if name in ("pwsh", "bash"):
+    if name in ("shell", "pwsh", "bash"):
         cmd = _compact_inline(args.get("command", ""))
         extras = []
-        if name == "bash" and args.get("background") is True:
+        if args.get("background") is True:
             extras.append("background=True")
         timeout = args.get("timeout")
         if isinstance(timeout, int) and not isinstance(timeout, bool) and timeout != 30:
@@ -241,13 +239,12 @@ def build_subagent_manual(subagent_func) -> str:
         "# Subagent 委派手册\n\n"
         "## 1. 可用 `model` 清单\n"
         f"{models_section}\n\n"
-        "## 2. 可选 `tools` 与环境隔离规则\n"
+        "## 2. 可选 `tools` 与本地环境规则\n"
         f"{tools_doc}\n\n"
-        "- **终端互斥与文件系统跟随**：`pwsh`（Windows 宿主机）与 `bash`（Linux 隔离容器）不可同时启用。"
-        "启用 `\"bash\"` 时，同配的 `read` / `write` / `edit` 自动作用于该子会话专属容器内部（挂载工作区至 `/workspace`）；"
-        "未启用 `\"bash\"` 时作用于宿主机。\n"
+        "- **本地宿主机执行**：`shell` 在宿主机当前工作区内执行（Windows 为 PowerShell 7，Linux 为 Bash）；"
+        "`read` / `write` / `edit` 恒定作用于宿主机工作区。\n"
         "- **文件交接与并发写集**：跨会话交接产物须保存在工作区内并使用**工作区相对路径**（如 `\"out/plot.png\"`），"
-        "勿遗留在容器私有 `/tmp` 或传递宿主机盘符绝对路径；并行派发多个写操作子会话时须划分互不重叠的文件修改范围。\n\n"
+        "勿遗留在系统临时目录；并行派发多个写操作子会话时须划分互不重叠的文件修改范围。\n\n"
         "## 3. 委派纪律与调用模式\n"
         "- **上下文隔离**：新建子会话看不到当前对话历史，`prompt` 须自包含（明确目标范围、输入路径与期望输出）；"
         "能用 `read` 或终端单步直接确认的简单操作勿过度委派。\n"
@@ -422,7 +419,7 @@ def _launch(session: Session, caller_id: str) -> str:
 
 
 async def _preflight(session: Session) -> str | None:
-    """后台启动前校验模型模态与终端互斥，避免刚启动就只能靠通知报错"""
+    """后台启动前校验模型模态，避免刚启动就只能靠通知报错"""
     try:
         await asyncio.to_thread(kernel.build_request, session)
     except Exception as e:
@@ -471,7 +468,7 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
             session_id (str, optional): 目标子会话 ID；新建子会话或查阅手册时留空。
             title (str, optional): 子会话简短标题。
             system_prompt (str, optional): 子会话系统提示词（新建默认空；唤醒不传则保持不变）。
-            tools (list[str], optional): 启用的内置工具列表（`pwsh` 与 `bash` 互斥；新建默认无工具；唤醒不传则保持不变）。
+            tools (list[str], optional): 启用的内置工具列表（旧名 `pwsh` 自动映射为 `shell`、旧名 `bash` 静默忽略；新建默认无工具；唤醒不传则保持不变）。
             model (str, optional): 模型 ID（新建必填，仅新建时生效）。
             run_in_background (bool, optional): 后台异步运行，默认 False（同步阻塞等待）。为 True 时立即返回，静默后系统自动投递通知唤醒当前会话；目标忙碌时将 `prompt` 入队追加。
             status_only (bool, optional): 为 True 时零副作用只读查询 `session_id` 当前进度或结论。
@@ -498,12 +495,10 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
             return ToolError(f"{ERROR_PREFIX}新建子会话时 prompt 不能为空（查阅手册请空参调用 subagent()）。")
 
         if tools is not None:
+            tools = normalize_tool_names(tools)
             invalid = [t for t in tools if t not in BUILTIN_TOOLS]
             if invalid:
                 return ToolError(f"{ERROR_PREFIX}tools 包含未知工具名 {invalid}（可用内置工具：{list(BUILTIN_TOOLS)}）。")
-            active_shells = [t for t in dict.fromkeys(tools) if t in SHELL_TOOLS]
-            if len(active_shells) > 1:
-                return ToolError(f"{ERROR_PREFIX}同一子会话不可同时启用 pwsh 与 bash，请仅保留其一。")
 
         if not session_id:
             subagent_map = get_subagents()
@@ -550,14 +545,8 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
         if system_prompt is not None:
             updates["system_prompt"] = system_prompt
         if tools is not None:
-            updates["tools"] = list(tools)
+            updates["tools"] = normalize_tool_names(tools)
 
-        workspace_changed = (
-            Path(session.meta["workspace_dir"]).resolve() != Path(workspace_dir).resolve()
-        )
-        new_tools = updates.get("tools", session.meta["tools"])
-        if needs_container_cleanup(target_id, session.meta["tools"], new_tools, workspace_changed):
-            await asyncio.to_thread(stop_container, target_id)
         if run_in_background:
             # 仅在内存中套用新配置做校验，通过后才落盘
             session.meta.update(updates)

@@ -64,6 +64,7 @@ test("subagent 按已到达的参数细分动词与摘要", () => {
 
 test("其他工具的摘要字段与兜底", () => {
   expect(getToolTarget(drafting("write", '{"path": "a.md", "content": "长'))).toBe("a.md");
+  expect(getToolTarget(drafting("shell", '{"command": "ls -'))).toBe("ls -");
   expect(getToolTarget(drafting("bash", '{"command": "ls -'))).toBe("ls -");
   expect(getToolTarget(drafting("skill", '{"name": "tav'))).toBe("tav");
   expect(getToolTarget(drafting("skill", '{"name": ""}'))).toBe("");
@@ -89,13 +90,13 @@ test("增量按 index 归位，未变化的块保持引用", () => {
   const first = run(
     running, loaded,
     { type: "stream_delta", session_id: "a", block_type: "text", delta: "好", seq: 1 },
-    call(2, 1, "", "pwsh"),
+    call(2, 1, "", "shell"),
     call(3, 0, '{"pa'),
   );
   expect(reply(first).blocks).toMatchObject([
     { type: "text", streaming: false },
     { name: "read", callId: "c0", argsText: '{"pa', status: "streaming" },
-    { name: "pwsh", callId: "c1", argsText: "" },
+    { name: "shell", callId: "c1", argsText: "" },
   ]);
   const second = reduce(first, call(4, 0, "th"));
   expect(reply(second).blocks[0]).toBe(reply(first).blocks[0]);

@@ -101,11 +101,11 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     "- name: 通用助手",
     "  model: test/mock-model",
     `  workspace_dir: '${workspace}'`,
-    "  tools: [read, pwsh, subagent]",
+    "  tools: [read, shell, subagent]",
     "  system_prompt: 你是端到端验收助手。",
-    "- name: 容器预设",
-    "  tools: [bash, read]",
-    "  system_prompt: 你在隔离容器中工作。",
+    "- name: 精简预设",
+    "  tools: [write, read]",
+    "  system_prompt: 你在精简模式下工作。",
   ]);
   write("subagents.yaml", ["- model: test/sub-model"]);
 

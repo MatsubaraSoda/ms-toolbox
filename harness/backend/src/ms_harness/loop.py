@@ -125,9 +125,8 @@ def build_request(session: Session) -> tuple[dict, dict, bool]:
 
     tools, tool_map = build_tools(
         tool_names=meta["tools"],
-        container_id=session.id,
-        pwsh_outputs_dir=session.pwsh_outputs_dir,
-        bash_outputs_dir=session.bash_outputs_dir,
+        session_id=session.id,
+        shell_outputs_dir=session.shell_outputs_dir,
         workspace_dir=meta["workspace_dir"],
         model_id=model_id,
         supports_image=supports_image,
@@ -522,7 +521,7 @@ async def run_agent_loop(
                 return
             ui_assistant = session.ui_messages[-1]
 
-        # 进入主循环与发送网络请求前先校验模型与工具表（如 OpenRouter 模型名存在性、pwsh 与 bash 互斥）；
+        # 进入主循环与发送网络请求前先校验模型与工具表（如 OpenRouter 模型名存在性）；
         # 校验不通过则直接记录 error 中断并提前返回，不浪费 API 请求
         try:
             raw_steps = get_harness_config().get("max_steps")

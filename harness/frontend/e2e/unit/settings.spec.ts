@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { applyPreset, exclusiveShell, initialConfig } from "../../src/agent-preset";
+import { applyPreset, DEFAULT_TOOLS, initialConfig, normalizeTools } from "../../src/agent-preset";
 import type { ServerMessage, SessionConfig } from "../../src/protocol";
 import { findCopiedSession, initialState, reduce, type Action, type State } from "../../src/store";
 
@@ -13,12 +13,15 @@ const run = (state: State, ...actions: Action[]) => actions.reduce(reduce, state
 const inA = run(initialState, { type: "select", id: "a" }, loaded);
 const failed: ServerMessage = { type: "workspace_error", message: "文件夹不存在" };
 
-test("预设只覆盖已声明字段，遵守 effort 锁定与终端互斥", () => {
+test("预设只覆盖已声明字段，遵守 effort 锁定与旧终端名归一化", () => {
+  expect(DEFAULT_TOOLS).toEqual(["read", "write", "edit", "shell", "subagent", "skill"]);
   expect(applyPreset(config, { name: "x", model: "n", provider: "" })).toEqual({ ...config, model: "n", provider: "" });
   expect(applyPreset(config, { name: "x", effort: "high" }, { locked: true }).effort).toBe("low");
   expect(applyPreset(config, { name: "x", effort: "" }, { forbidDefault: true }).effort).toBe("low");
-  expect(applyPreset(config, { name: "x", tools: ["pwsh", "bash"] }).tools).toEqual(["pwsh"]);
-  expect(exclusiveShell(["pwsh", "bash"], "bash")).toEqual(["bash"]);
+  expect(applyPreset(config, { name: "x", tools: ["pwsh", "bash"] }).tools).toEqual(["shell"]);
+  expect(normalizeTools(["read", "pwsh", "bash"])).toEqual(["read", "shell"]);
+  expect(normalizeTools(["pwsh", "shell", "read", "pwsh"])).toEqual(["shell", "read"]);
+  expect(normalizeTools(["bash"])).toEqual([]);
   expect(initialConfig([{ name: "1", model: "first" }, { name: "2", model: "second" }]).model).toBe("first");
 });
 
@@ -48,7 +51,8 @@ test("workspace_error 归属发起方，不丢草稿", () => {
 });
 
 test("预设局部覆盖不引入未声明字段（含 title）", () => {
-  expect(applyPreset(config, { name: "x", tools: ["bash"] })).toEqual({ ...config, tools: ["bash"] });
+  expect(applyPreset(config, { name: "x", tools: ["pwsh"] })).toEqual({ ...config, tools: ["shell"] });
+  expect(applyPreset(config, { name: "x", tools: ["bash"] })).toEqual({ ...config, tools: [] });
 });
 
 test("#draft 标题独立于配置保存，建会话后清空", () => {

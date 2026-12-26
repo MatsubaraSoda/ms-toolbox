@@ -58,7 +58,7 @@ test("新建会话：回执后清空 #draft，保留发送后的新输入", () =
 test("内置工具的摘要键与历史旧工具兜底", () => {
   const cases: [string, Record<string, unknown>, string][] = [
     ["read", { path: "p" }, "p"], ["write", { path: "p", content: "c" }, "p"], ["edit", { path: "p" }, "p"],
-    ["pwsh", { command: "c" }, "c"], ["bash", { command: "c" }, "c"],
+    ["shell", { command: "c" }, "c"], ["pwsh", { command: "c" }, "c"], ["bash", { command: "c" }, "c"],
     ["subagent", { prompt: "do", title: "t" }, "t"], ["subagent", { session_id: "s" }, "s"],
     ["skill", { name: "tavily" }, "tavily"], ["skill", { name: "" }, ""], ["skill", { name: "   " }, ""], ["skill", {}, ""],
     // 已移除的历史工具名走 FALLBACK_TARGET_KEYS，仍能提取 query / url
@@ -66,6 +66,10 @@ test("内置工具的摘要键与历史旧工具兜底", () => {
   ];
   for (const [name, args, target] of cases) {
     expect(getToolTarget({ type: "tool", name, args, status: "completed" })).toBe(target);
+  }
+  // shell 与旧存档 pwsh / bash 卡片均保持「运行命令」动词
+  for (const name of ["shell", "pwsh", "bash"]) {
+    expect(getToolVerb({ type: "tool", name, args: { command: "echo hi" }, status: "completed" })).toBe("运行命令");
   }
 });
 const subagent = (args: Record<string, unknown>, result?: string): ToolBlock => ({

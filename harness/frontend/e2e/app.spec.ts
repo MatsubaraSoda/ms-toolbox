@@ -435,9 +435,9 @@ test("#draft：标题、工具、自定义下拉与 Enter 发送", async ({ page
 
   await combo(page, "agent").click();
   await shot(page, "13-agent-open");
-  await option(page, "容器预设").click();
+  await option(page, "精简预设").click();
   // 仅选中不导入
-  await expect(checkbox(page, "bash")).not.toBeChecked();
+  await expect(checkbox(page, "write")).not.toBeChecked();
 
   // 切走再切回，草稿标题与设置保留
   await sidebarItems(page).first().locator("button").first().click();
@@ -454,7 +454,7 @@ test("#draft：标题、工具、自定义下拉与 Enter 发送", async ({ page
   await expect(headerTitle(page)).toHaveText("收官验收对话");
   const meta = readMeta(sessionId(page));
   expect(meta).toMatchObject({ title: "收官验收对话", effort: "high", baseline_effort: "high" });
-  expect([...meta.tools].sort()).toEqual(["pwsh", "skill", "subagent"]);
+  expect([...meta.tools].sort()).toEqual(["shell", "skill", "subagent"]);
 
   // 指定过档位的会话不可改回 default
   await page.getByTitle("当前对话设置").click();
@@ -467,7 +467,7 @@ test("#draft：标题、工具、自定义下拉与 Enter 发送", async ({ page
   await expect(field(page, "title")).toHaveValue("");
 });
 
-test("设置面板：改标题、预设局部覆盖、终端互斥与保存", async ({ page }) => {
+test("设置面板：改标题、预设局部覆盖、工具勾选与保存", async ({ page }) => {
   await openDraft(page);
   const workspace = field(page, "workspace_dir");
   await workspace.fill(path.join(harness.workspace, "missing"));
@@ -492,11 +492,11 @@ test("设置面板：改标题、预设局部覆盖、终端互斥与保存", as
   // 创建时未开启 effort：永久锁定
   await expect(combo(page, "effort")).toBeDisabled();
 
-  await expect(checkbox(page, "pwsh")).toBeChecked();
-  await checkbox(page, "bash").check();
-  await expect(checkbox(page, "pwsh")).not.toBeChecked();
-  await checkbox(page, "pwsh").check();
-  await expect(checkbox(page, "bash")).not.toBeChecked();
+  await expect(checkbox(page, "shell")).toBeChecked();
+  await checkbox(page, "shell").uncheck();
+  await expect(checkbox(page, "shell")).not.toBeChecked();
+  await checkbox(page, "shell").check();
+  await expect(checkbox(page, "shell")).toBeChecked();
 
   await title.fill("尚未保存的标题");
   await model.fill("test/sub-model");
@@ -509,14 +509,14 @@ test("设置面板：改标题、预设局部覆盖、终端互斥与保存", as
 
   await title.fill("设置面板演示");
   await combo(page, "agent").click();
-  await option(page, "容器预设").click();
+  await option(page, "精简预设").click();
   await page.getByTitle("导入预设").click();
   await expect(model).toHaveValue("test/sub-model"); // 预设未声明 model，保持原值
   await expect(title).toHaveValue("设置面板演示");
   await expect(workspace).toHaveValue(harness.workspace);
-  await expect(checkbox(page, "bash")).toBeChecked();
-  await expect(checkbox(page, "pwsh")).not.toBeChecked();
-  await expect(field(page, "system_prompt")).toHaveValue("你在隔离容器中工作。");
+  await expect(checkbox(page, "write")).toBeChecked();
+  await expect(checkbox(page, "shell")).not.toBeChecked();
+  await expect(field(page, "system_prompt")).toHaveValue("你在精简模式下工作。");
 
   await page.getByTitle("确认").click();
   await expect(page.getByTitle("编辑")).toBeVisible();
@@ -528,7 +528,8 @@ test("设置面板：改标题、预设局部覆盖、终端互斥与保存", as
   await page.getByTitle("当前对话设置").click();
   await expect(title).toHaveValue("设置面板演示");
   await expect(model).toHaveValue("test/sub-model");
-  await expect(checkbox(page, "bash")).toBeChecked();
+  await expect(checkbox(page, "write")).toBeChecked();
+  await expect(checkbox(page, "shell")).not.toBeChecked();
   await expectNoOverflow(page);
   await shot(page, "03-settings");
 });
@@ -638,7 +639,7 @@ test("消息流全貌：System Prompt、Markdown 气泡、失败工具与后台�
   await release("child");
   await openDraft(page);
   await field(page, "title").fill("消息流总览");
-  await send(page, "**验收清单** [dollar]\n\n- 检查 `pwsh` 退出码\n- 检查折叠条配色\n\n> 失败时默认收起");
+  await send(page, "**验收清单** [dollar]\n\n- 检查 `shell` 退出码\n- 检查折叠条配色\n\n> 失败时默认收起");
   await expect(main(page).getByText("命令失败了。")).toBeVisible();
   await expect(stopButton(page)).toBeHidden();
   await send(page, "[bg] 后台调研缓存命中率");
@@ -673,23 +674,23 @@ test("窄屏布局不溢出", async ({ page }) => {
   await shot(page, "19-narrow-draft");
 });
 
-test("新建对话：工具勾选、取消与终端互斥随首条消息提交", async ({ page }) => {
+test("新建对话：工具勾选与取消随首条消息提交", async ({ page }) => {
   await openDraft(page);
   const tool = (name: string) => page.getByRole("checkbox", { name, exact: true });
   await tool("skill").check();
   await expect(tool("skill")).toBeChecked();
   await tool("read").uncheck();
   await expect(tool("read")).not.toBeChecked();
-  await tool("bash").check();
-  await expect(tool("pwsh")).not.toBeChecked();
-  await tool("pwsh").check();
-  await expect(tool("bash")).not.toBeChecked();
+  await tool("shell").uncheck();
+  await expect(tool("shell")).not.toBeChecked();
+  await tool("shell").check();
+  await expect(tool("shell")).toBeChecked();
 
   await send(page, "勾选工具");
   await expect(main(page).getByText("已处理：勾选工具")).toBeVisible();
   const id = decodeURIComponent(page.url().split("#session/")[1]);
   const meta = fs.readFileSync(path.join(harness.home, "sessions", id, "meta.json"), "utf-8");
-  expect([...JSON.parse(meta).tools].sort()).toEqual(["pwsh", "skill", "subagent"]);
+  expect([...JSON.parse(meta).tools].sort()).toEqual(["shell", "skill", "subagent"]);
 });
 
 test("Enter 发送、Shift+Enter 换行、输入法组字不发送；用户气泡渲染 Markdown", async ({ page }) => {
@@ -728,7 +729,9 @@ test("失败工具块默认折叠，MathJax 晚到也不排版标题里的 $", a
   await page.waitForFunction(() => Boolean((window as any).MathJax?.startup?.promise));
   await page.evaluate(() => (window as any).MathJax.startup.promise);
   await page.waitForTimeout(500);
-  await expect(summary).toContainText('$env:E2E_HOME = "$PWD/tmp"');
+  await expect(summary).toContainText(
+    process.platform === "win32" ? '$env:E2E_HOME = "$PWD/tmp"' : 'E2E_HOME="$PWD/tmp"'
+  );
   await expect(main(page).locator("mjx-container")).toHaveCount(0);
   await shot(page, "09-failed-tool");
 });
@@ -951,7 +954,7 @@ test("工具参数流式上屏：首帧即现、标题渐进、展开看原文�
 
   await release("live_body");
   // 第二个工具执行期间，排在后面的第三个不得消失
-  await expect(card("call_s_pwsh").locator("[data-tool-status]")).toHaveText("正在运行命令");
+  await expect(card("call_s_shell").locator("[data-tool-status]")).toHaveText("正在运行命令");
   await expect(card("call_s_read").locator("[data-tool-status]")).toHaveText("正在准备读取文件");
   await expect(card("call_s_read")).not.toHaveAttribute("open");
   await expect(label).toHaveText("已写入文件");
@@ -966,7 +969,7 @@ test("工具参数流式上屏：首帧即现、标题渐进、展开看原文�
   await expect(write).toHaveAttribute("open");
   expect(await args.evaluate((e) => e.scrollTop)).toBe(60);
   await expect(card("call_s_read").locator("[data-tool-status]")).toHaveText("已读取文件");
-  await expect(card("call_s_pwsh")).not.toHaveAttribute("open");
+  await expect(card("call_s_shell")).not.toHaveAttribute("open");
   await expect(main(page).locator("details[data-call-id]")).toHaveCount(3);
 });
 test("用户气泡与 System Prompt 中的 $ 变量原样显示，模型回复照常排版公式", async ({ page }) => {
