@@ -16,7 +16,7 @@ const inA = run(initialState, { type: "select", id: "a" }, loaded(), { type: "co
 const typed = (text: string): Action => ({ type: "draft_text", key: "a", text });
 
 test("通知剥离外壳并转为通知卡片", () => {
-  const content = '<subagent_notification session_id="c" status="error">\n[系统自动投递的后台子会话完工通知，非用户发言]\n\n**结论**\n</subagent_notification>';
+  const content = '<subagent_notification session_id="c" title="子任务" status="error">\n[系统自动投递的后台子会话状态通知]\n\n**结论**\n</subagent_notification>';
   expect(stripNotification(content)).toBe("**结论**");
   const [message] = toViewMessages("a", [{ role: "user", content, kind: "subagent_notification", child_session_id: "c", status: "error" }], null, false);
   expect(message).toEqual({ role: "notification", childSessionId: "c", status: "error", content: "**结论**" });
@@ -117,7 +117,7 @@ test("handoff 中断块与 handoff 后台通知正确适配", () => {
         child_session_id: "child-1",
         child_title: "调研员",
         status: "handoff",
-        content: '<subagent_notification session_id="child-1" status="handoff">\n[系统自动投递的后台子会话完工通知，非用户发言]\n\n已交接至 next-2\n</subagent_notification>',
+        content: '<subagent_notification session_id="child-1" title="调研员" status="handoff">\n[系统自动投递的后台子会话状态通知]\n\n已交接至 next-2\n</subagent_notification>',
       },
     ],
     null,

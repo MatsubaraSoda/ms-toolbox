@@ -1,15 +1,105 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
+import re
 
 from ms_harness import catalog, kernel, queue
 from ms_harness.config import get_sessions_dir, get_subagents
 from ms_harness.session import Session
 from ms_harness.tools import BUILTIN_TOOLS, SHELL_TOOLS, format_tools_doc
 from ms_harness.tools.bash import needs_container_cleanup, stop_container
-from ms_harness.tools.utils import ToolError
+from ms_harness.tools.utils import ERROR_PREFIX, ToolError
 
 _MODALITY_ORDER = ("text", "image", "audio", "video", "file")
+_SUMMARY_MAX_CHARS = 120
+BACKGROUND_DISPATCH_STATUSES = frozenset({"async_launched", "queued"})
+
+
+def parse_subagent_report_header(text: str) -> tuple[str, str] | None:
+    """解析 subagent 报文头，返回 (session_id, status)；非标准报文头返回 None。"""
+    if not isinstance(text, str):
+        return None
+    lines = text.split("\n", 2)
+    if len(lines) < 2:
+        return None
+    if not lines[0].startswith("session_id: ") or not lines[1].startswith("status: "):
+        return None
+    sid = lines[0].removeprefix("session_id: ").strip()
+    st = lines[1].removeprefix("status: ").strip()
+    return (sid, st) if sid and st else None
+
+
+def _compact_inline(value: object, max_chars: int = _SUMMARY_MAX_CHARS) -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    if len(text) <= max_chars:
+        return text
+    return f"{text[:max_chars]}…"
+
+
+def _summarize_running_tool(name: str, args: object) -> str:
+    if not isinstance(args, dict) or not args:
+        return "manual" if name == "subagent" else ""
+
+    if name == "read":
+        path = _compact_inline(args.get("path", ""))
+        extras = []
+        offset, limit = args.get("offset"), args.get("limit")
+        if isinstance(offset, int) and not isinstance(offset, bool) and offset > 1:
+            extras.append(f"offset={offset}")
+        if isinstance(limit, int) and not isinstance(limit, bool) and limit != 2000:
+            extras.append(f"limit={limit}")
+        return f"{path} ({', '.join(extras)})" if (path and extras) else path
+
+    if name == "write":
+        path = _compact_inline(args.get("path", ""))
+        content = args.get("content")
+        if path and isinstance(content, str):
+            return f"{path} ({len(content)} chars)"
+        return path
+
+    if name == "edit":
+        return _compact_inline(args.get("path", ""))
+
+    if name in ("pwsh", "bash"):
+        cmd = _compact_inline(args.get("command", ""))
+        extras = []
+        if name == "bash" and args.get("background") is True:
+            extras.append("background=True")
+        timeout = args.get("timeout")
+        if isinstance(timeout, int) and not isinstance(timeout, bool) and timeout != 30:
+            extras.append(f"timeout={timeout}s")
+        return f"{cmd} ({', '.join(extras)})" if (cmd and extras) else cmd
+
+    if name == "web_search":
+        return _compact_inline(args.get("query", ""))
+
+    if name == "web_fetch":
+        return _compact_inline(args.get("url", ""))
+
+    if name == "subagent":
+        sid = _compact_inline(args.get("session_id", ""), 48)
+        if args.get("status_only") is True:
+            return f"status_only session_id={sid}" if sid else "status_only"
+        parts = []
+        if sid:
+            parts.append(f"session_id={sid}")
+        title = _compact_inline(args.get("title", ""), 48)
+        prompt = _compact_inline(args.get("prompt", ""), 50)
+        if title:
+            parts.append(f'title="{title}"')
+        elif prompt:
+            parts.append(f'prompt="{prompt}"')
+        elif sid:
+            parts.append("resume")
+        model = _compact_inline(args.get("model", ""), 48)
+        if model:
+            parts.append(f'model="{model}"')
+        if args.get("run_in_background") is True:
+            parts.append("bg=True")
+        return _compact_inline(" | ".join(parts)) if parts else "manual"
+
+    return _compact_inline(json.dumps(args, ensure_ascii=False))
 
 
 def _format_tokens(count: int) -> str:
@@ -100,7 +190,7 @@ def _format_model_entry(model_id: str, entry: dict, *, catalog_ready: bool) -> s
         header += f" — {' | '.join(head_parts)}"
     if modalities is None:
         reason = "目录未收录该模型" if catalog_ready else "目录暂不可用"
-        header += f"（{reason}，未获取到模态与定价）"
+        header += f"（{reason}）"
 
     sub_lines: list[str] = []
     pricing_line = _format_pricing_line(effective)
@@ -122,10 +212,7 @@ def build_subagent_manual(subagent_func) -> str:
     """动态组装 Subagent 完整使用手册（空参调用 subagent() 时在工作线程中按需返回）"""
     subagent_map = get_subagents()
     if not subagent_map:
-        models_section = (
-            "（我的 `subagents.yaml` 目前还是空的，尚未配置可用模型。"
-            "请不要尝试新建子会话，直接停下来提醒我去配置 `subagents.yaml`。）"
-        )
+        models_section = "[subagents.yaml 当前未配置可用模型，无法新建子会话]"
     else:
         catalog_ready = catalog.ensure_model_catalog(list(subagent_map))
         if catalog_ready:
@@ -149,33 +236,30 @@ def build_subagent_manual(subagent_func) -> str:
     tools_doc = format_tools_doc(subagent_func)
 
     return (
-        "# Subagent 使用手册\n\n"
-        "## 1. 当前可用 `model` 列表\n"
+        "# Subagent 委派手册\n\n"
+        "## 1. 可用 `model` 清单\n"
         f"{models_section}\n\n"
-        "## 2. 可选 `tools` 清单与环境规则\n"
+        "## 2. 可选 `tools` 与环境隔离规则\n"
         f"{tools_doc}\n\n"
-        "**终端互斥与文件系统跟随规则**：\n"
-        "- `pwsh`（Windows 宿主机环境）与 `bash`（Linux 隔离容器环境）**不可同时传入** `tools`。\n"
-        "- 当 `tools` 包含 `\"bash\"` 时，同配的 `read` / `write` / `edit` 将自动作用于该子会话专属的隔离容器内部"
-        "（可安全组合分配 `[\"read\", \"write\", \"edit\", \"bash\"]`）；未包含 `\"bash\"` 时则作用于宿主机文件系统。\n\n"
-        "## 3. 跨环境文件交接规范\n"
-        "- 主会话与子会话可运行在不同环境中（例如主会话使用宿主机 `pwsh`，子会话使用隔离容器 `bash`），"
-        "双方仅共享同一个工作区目录（宿主机工作区 <-> 容器 `/workspace`）。\n"
-        "- **交接铁律**：跨会话交接代码、文档或渲染出的图片时，**必须将最终产物保存在工作区内，"
-        "并在 `prompt` 与返回结论中统一使用工作区相对路径**（例如 `\"out/plot.png\"`）；"
-        "切勿将需交接的最终文件遗留在容器私有的 `/tmp` 目录中，也不要向容器子会话传递宿主机盘符绝对路径。\n\n"
-        "## 4. 调用模式速查\n"
-        "1. **新建会话**：`session_id` 留空，传入 `prompt` 与 `model`，并按需显式指定 `tools`（不传默认为空列表无工具）、`system_prompt` 与 `title`。\n"
-        "2. **多轮追问**：传入已有 `session_id` 与新 `prompt`，在同一会话上下文中继续追问或布置下一步（`tools` / `system_prompt` 不传则保持原配置，传入则覆盖更新）。\n"
-        "3. **中断续跑**：当子会话返回 `status: max_steps` 或 `status: error` 时，传入 `session_id` 且将 `prompt` 留空，即可原地继续执行或重试。对已正常完成的会话传空 `prompt` 会直接返回其最终结果。\n"
-        "4. **自动交接（`status: handoff`）**：当子会话达到上下文水位上限时，系统会自动提纯交接总结并静态创建已预装现场的接力新会话 `next_session_id`；请直接传入 `session_id=\"<next_session_id>\"` 与非空 `prompt` 唤醒接力新会话继续推进（无需重复传 `model` / `tools` / `system_prompt`）。\n\n"
-        "## 5. 前台同步与后台异步\n"
-        "- **前台同步（默认）**：阻塞等待子会话完成并直接返回结论；我停止当前会话时子会话一并停止。目标正在运行时拒绝调用。\n"
-        "- **后台异步（`run_in_background=True`）**：立即返回 `status: async_launched`，子会话独立运行，停止当前会话不影响它。"
-        "完工（或中断）后系统会**自动通知**当前会话，**无需轮询**；可以继续做别的事，或直接结束本轮等待通知。\n"
-        "- **对运行中的后台子会话追加指令**：传 `session_id`、`prompt` 与 `run_in_background=True`，消息入队并返回 "
-        "`status: queued`（此时 `tools` / `system_prompt` / `title` 不生效）。\n"
-        "- **查看进度（`status_only=True`）**：传 `session_id` 只读返回当前状态与进度或结论，无任何副作用（不启动、不续跑）。仅在确有需要时使用。"
+        "- **终端互斥与文件系统跟随**：`pwsh`（Windows 宿主机）与 `bash`（Linux 隔离容器）不可同时启用。"
+        "启用 `\"bash\"` 时，同配的 `read` / `write` / `edit` 自动作用于该子会话专属容器内部（挂载工作区至 `/workspace`）；"
+        "未启用 `\"bash\"` 时作用于宿主机。\n"
+        "- **文件交接与并发写集**：跨会话交接产物须保存在工作区内并使用**工作区相对路径**（如 `\"out/plot.png\"`），"
+        "勿遗留在容器私有 `/tmp` 或传递宿主机盘符绝对路径；并行派发多个写操作子会话时须划分互不重叠的文件修改范围。\n\n"
+        "## 3. 委派纪律与调用模式\n"
+        "- **上下文隔离**：新建子会话看不到当前对话历史，`prompt` 须自包含（明确目标范围、输入路径与期望输出）；"
+        "能用 `read` 或终端单步直接确认的简单操作勿过度委派。\n"
+        "- **调用模式**：\n"
+        "  1. **新建**：`session_id` 留空，必传 `prompt` 与 `model`，按需传 `tools`（默认空列表）、`system_prompt`、`title`。\n"
+        "  2. **追问**：传已有 `session_id` 与新 `prompt`（`tools` / `system_prompt` 不传则沿用原配置）。\n"
+        "  3. **续跑**：返回 `status: max_steps` 或瞬态 `status: error` 时，传 `session_id` 且 `prompt` 留空原地续跑；对已完结会话传空 `prompt` 幂等返回原结论。\n"
+        "  4. **接力（`status: handoff`）**：子会话达上下文水位后自动静态创建预装现场的接力会话 `next_session_id`，传 `session_id=\"<next_session_id>\"` 与非空 `prompt` 继续推进。\n\n"
+        "## 4. 同步等待与后台异步\n"
+        "- **前台同步（默认 `run_in_background=False`）**：阻塞等待子会话静默后返回结论；当前会话被中止时取消信号同步穿透至子会话。\n"
+        "- **后台异步（`run_in_background=True`）**：立即返回 `status: async_launched`，子会话独立运行（不受当前会话中止影响），"
+        "静默后系统自动投递 `<subagent_notification>` 唤醒当前会话，**无需轮询**——派发后请处理其他不重叠工作或直接结束当前回合等待通知。\n"
+        "- **运行中追加与只读诊断**：对忙碌子会话传 `prompt` + `run_in_background=True` 将指令入队（返回 `status: queued`，配置项不变更）；"
+        "`status_only=True` 零副作用只读查询实时状态（仅用于诊断，勿用于轮询等待）。"
     )
 
 
@@ -190,45 +274,44 @@ def describe_result(session: Session) -> tuple[str, str]:
     interrupt = session.get_interrupt()
 
     if interrupt is None:
-        body = _extract_last_text(session) or "（子会话已完成执行，但未输出正文内容。）"
+        body = _extract_last_text(session) or "[子会话已执行完毕，未输出正文内容]"
         if queue.list_items(session.id):
             return "max_steps", (
-                "队列中仍有未汇总的子任务通知或消息（通常是自动唤醒次数已达上限），任务尚未完成。\n"
-                f'如需汇总，请调用 subagent(session_id="{session.id}") 并将 prompt 留空。'
-                f"以下是处理这些消息之前的中间结论：\n\n{body}"
+                "[队列中有待消费消息或子任务通知（连续自动唤醒已达上限），子会话尚未收尾]\n"
+                f'如需继续汇总，请调用 subagent(session_id="{session.id}")（prompt 留空）。'
+                f"以下为暂停前的阶段性输出：\n\n{body}"
             )
         return "completed", body
 
     reason = interrupt["reason"]
     if reason == "handoff":
         next_id = interrupt.get("next_session_id", "")
-        summary = _extract_last_text(session) or "（该子会话未输出文字交接摘要，请结合工作区文件或接力新会话核实当前现场。）"
+        summary = _extract_last_text(session) or "[该子会话未输出文字交接摘要，请结合工作区文件或接力会话核实当前现场]"
         if next_id:
             guide = (
-                f"该子会话已达到上下文水位上限，系统已自动整理交接总结并静态创建接力新会话 "
-                f"`{next_id}`（已预装交接上下文与文件足迹，尚未启动）。\n"
+                f"[子会话已达上下文水位上限，已静态创建接力会话 `{next_id}`（预装交接摘要与文件足迹，尚未启动）]\n"
                 f"next_session_id: {next_id}\n"
-                f'如需继续推进剩余工作，请调用 subagent(session_id="{next_id}", prompt="...", run_in_background=True)'
-                "（前台同步可省略 run_in_background）；若确需在原会话补问，请传入非空 prompt。"
+                f'继续推进剩余工作请调用 subagent(session_id="{next_id}", prompt="...")'
+                "（后台异步可加 run_in_background=True）；若仅需在原会话补充提问，可对原 session_id 传非空 prompt。"
             )
         else:
-            guide = "该子会话已达到上下文水位上限并输出交接总结。"
+            guide = "[子会话已达上下文水位上限并输出交接总结]"
         body = f"{guide}\n\n---\n\n{summary}"
     elif reason == "max_steps":
         body = (
-            "已达到单次最大步数上限，任务尚未完成。\n"
-            f'如需接着当前进度继续执行，请调用 subagent(session_id="{session.id}") 并将 prompt 留空；'
-            "也可传入新 prompt 调整方向，或停下来和我讨论。"
+            "[已达单次最大步数上限，子会话暂停]\n"
+            f'原地续跑请调用 subagent(session_id="{session.id}")（prompt 留空）；'
+            "如需调整方向可传入新 prompt，或结合当前进展向调用方反馈。"
         )
     elif reason == "error":
         detail = interrupt.get("detail", "")
         body = (
-            f"请求或配置异常：{detail}\n"
-            f'如果是临时网络波动，可调用 subagent(session_id="{session.id}") 并将 prompt 留空原地重试；'
-            "如果是模型配置或参数问题，请停下来向我汇报。"
+            f"[子会话请求或配置异常] {detail}\n"
+            f'若属瞬态故障，可调用 subagent(session_id="{session.id}")（prompt 留空）原地重试；'
+            "若属确定性配置或参数错误，请勿盲目重试，改用其他可行方案或向调用方上报异常。"
         )
     else:
-        body = "我手动停止了该子会话。请不要擅自重跑，结合当前进度停下来向我确认下一步安排。"
+        body = "[子会话已被外部中止] 请勿擅自自动重跑该子会话；请结合当前进展向调用方确认后续安排。"
 
     return reason, body
 
@@ -261,10 +344,11 @@ def _describe_progress(session: Session) -> str:
 
     for block in reversed(last.get("blocks", [])):
         if block["type"] == "tool" and block.get("status") == "running":
-            return f"[正在执行工具] {block['name']}"
+            summary = _summarize_running_tool(block["name"], block.get("args"))
+            return f"[正在执行工具] {block['name']}: {summary}" if summary else f"[正在执行工具] {block['name']}"
         if block["type"] == "text" and block.get("content"):
             return f"[最近正文] {_tail(block['content'])}"
-    return "（暂无可展示的输出。）"
+    return "[暂无可展示的输出]"
 
 
 def _find_session_id(session_id: str) -> str | None:
@@ -288,13 +372,13 @@ def _is_finished(session: Session) -> bool:
 
 
 def _not_found(session_id: str) -> str:
-    return ToolError(f"未找到子会话 '{session_id}'，请核对 session_id 是否正确，或停下来向我确认。")
+    return ToolError(f"{ERROR_PREFIX}未找到子会话 '{session_id}'，请核对 session_id。")
 
 
 def _read_status(session_id: str) -> str:
     """status_only：纯只读，不启动、不弹中断、不改归属"""
     if not session_id:
-        return ToolError("status_only=True 需要传入已存在的 session_id。")
+        return ToolError(f"{ERROR_PREFIX}status_only=True 需要传入已存在的 session_id。")
     target_id = _find_session_id(session_id)
     if target_id is None:
         return _not_found(session_id)
@@ -303,7 +387,7 @@ def _read_status(session_id: str) -> str:
         return _report(target_id, "running", _describe_progress(session))
     status, body = describe_result(session)
     if kernel.has_pending_jobs(target_id):
-        body += "\n\n（注意：该子会话仍有后台子任务未完成，上述结论可能还会更新。）"
+        body += "\n\n[提示：该子会话仍有后台后代任务运行中，最终结论可能更新]"
     return _report(target_id, status, body)
 
 
@@ -311,24 +395,28 @@ def _follow_up_busy(target_id: str, caller_id: str, prompt: str, run_in_backgrou
     """目标忙碌时：后台追问只入队，其余拒绝"""
     if not run_in_background:
         return ToolError(
-            f"目标会话 '{target_id}' 当前正在运行中，无法并发调用或调用自身。"
-            "如需追加指令请使用 run_in_background=True，查看进度请使用 status_only=True。"
+            f"{ERROR_PREFIX}目标会话 '{target_id}' 正在运行中，无法同步并发调用；"
+            "追加指令请传 run_in_background=True，只读查看进度请传 status_only=True。"
         )
     if not prompt:
-        return _report(target_id, "running", "该子会话已在运行中，无需续跑。完工后如归属当前会话会自动通知。")
+        return _report(target_id, "running", "该子会话正在运行中，无需重复启动；静默后若归属当前会话将自动投递通知。")
     if caller_id:
         kernel.register_background_job(target_id, caller_id)
     kernel.submit(target_id, {"kind": "user", "content": prompt})
     return _report(
         target_id,
         "queued",
-        "消息已排入运行中子会话的队列（本次仅入队消息，tools / system_prompt / title 不生效）。无需轮询，完成后会自动通知当前会话。",
+        "指令已排入运行中子会话的待处理队列（本次仅入队消息，tools / system_prompt / title 不变更）。子会话静默后将自动投递通知，请勿轮询。",
     )
 
 
 def _launch(session: Session, caller_id: str) -> str:
     kernel.launch_background(session, caller_id)
-    return _report(session.id, "async_launched", "子会话已在后台启动。无需轮询，完成后会自动通知当前会话。")
+    return _report(
+        session.id,
+        "async_launched",
+        "子会话已在后台启动，静默后系统将自动投递 <subagent_notification> 唤醒当前会话。请勿轮询或重复执行该子任务，可继续处理其他不重叠工作或直接结束当前回合等待通知。",
+    )
 
 
 async def _preflight(session: Session) -> str | None:
@@ -336,7 +424,8 @@ async def _preflight(session: Session) -> str | None:
     try:
         await asyncio.to_thread(kernel.build_request, session)
     except Exception as e:
-        return ToolError(f"后台启动前置校验失败，子会话未启动：{e}")
+        msg = str(e).removeprefix(ERROR_PREFIX)
+        return ToolError(f"{ERROR_PREFIX}子会话未启动（前置校验未通过）：{msg}")
     return None
 
 
@@ -371,19 +460,19 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
         run_in_background: bool = False,
         status_only: bool = False,
     ) -> str:
-        """创建或唤醒独立子会话（Subagent）执行子任务，仅将最终结论带回当前对话。
+        """创建或驱动独立子会话（Subagent）执行子任务，仅回传最终状态与结论。
 
-        重要提示：首次调用前若不清楚当前可用的 model（及其多模态能力、上下文窗口、定价与简介）、可选 tools 清单（含终端互斥规则）或新建/追问/续跑/后台运行的传参规范，请先不传任何参数调用 subagent() 获取完整使用手册。
+        子会话拥有独立上下文，看不到当前对话历史。首次委派前若未知可用 `model`、`tools` 环境规则或调用模式，请先空参调用 `subagent()` 获取手册。
 
         Args:
-            prompt (str, optional): 发送给子会话的任务指令或追问内容；查阅手册或中断续跑时留空。
+            prompt (str, optional): 任务指令或追问内容；查阅手册或中断续跑时留空。
             session_id (str, optional): 目标子会话 ID；新建子会话或查阅手册时留空。
-            title (str, optional): 子会话标题，便于在会话列表中识别子任务用途。
-            system_prompt (str, optional): 子会话的系统提示词（新建默认为空；唤醒时不传则保持原配置不变）。
-            tools (list[str], optional): 为子会话启用的内置工具名称列表（pwsh 与 bash 互斥；新建默认无工具；唤醒时不传则保持原配置不变）。
-            model (str, optional): 子会话模型名称（新建子会话时必填；仅在新建时生效）。
-            run_in_background (bool, optional): 是否后台异步运行，默认 False（同步等待结果）。为 True 时立即返回，完工后自动通知当前会话，无需轮询；对运行中的子会话则将 prompt 排队追加。
-            status_only (bool, optional): 为 True 时只读查询 session_id 的当前状态与结论，无任何副作用。
+            title (str, optional): 子会话简短标题。
+            system_prompt (str, optional): 子会话系统提示词（新建默认空；唤醒不传则保持不变）。
+            tools (list[str], optional): 启用的内置工具列表（`pwsh` 与 `bash` 互斥；新建默认无工具；唤醒不传则保持不变）。
+            model (str, optional): 模型 ID（新建必填，仅新建时生效）。
+            run_in_background (bool, optional): 后台异步运行，默认 False（同步阻塞等待）。为 True 时立即返回，静默后系统自动投递通知唤醒当前会话；目标忙碌时将 `prompt` 入队追加。
+            status_only (bool, optional): 为 True 时零副作用只读查询 `session_id` 当前进度或结论。
         """
         session_id = session_id.strip()
         model = model.strip()
@@ -404,25 +493,24 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
             return await asyncio.to_thread(build_subagent_manual, subagent)
 
         if not session_id and not prompt:
-            return ToolError("新建子会话时 prompt 不能为空（若想查阅使用手册，请不传任何参数调用 subagent()）。")
+            return ToolError(f"{ERROR_PREFIX}新建子会话时 prompt 不能为空（查阅手册请空参调用 subagent()）。")
 
         if tools is not None:
             invalid = [t for t in tools if t not in BUILTIN_TOOLS]
             if invalid:
-                return ToolError(f"包含不存在的工具名称 {invalid}。请空参调用 subagent() 核对可用 tools 清单，或停下来向我确认。")
+                return ToolError(f"{ERROR_PREFIX}tools 包含未知工具名 {invalid}（可用内置工具：{list(BUILTIN_TOOLS)}）。")
             active_shells = [t for t in dict.fromkeys(tools) if t in SHELL_TOOLS]
             if len(active_shells) > 1:
-                return ToolError("同一子会话不能同时启用 pwsh 与 bash，请只保留其一；若不确定子任务该跑在宿主机还是容器环境，请停下来和我讨论。")
+                return ToolError(f"{ERROR_PREFIX}同一子会话不可同时启用 pwsh 与 bash，请仅保留其一。")
 
         if not session_id:
             subagent_map = get_subagents()
             if not subagent_map:
-                return ToolError("我的 subagents.yaml 目前还是空的，尚未配置可用模型。请不要重试，直接停下来提醒我去配置 subagents.yaml（配好后无需重启即可生效）。")
+                return ToolError(f"{ERROR_PREFIX}subagents.yaml 未配置任何可用模型，无法创建子会话（配置保存后无需重启即可生效）。")
             if model not in subagent_map:
                 return ToolError(
-                    f"无法创建子会话：未传入已配置的 model（当前传入: {model!r}）。"
-                    "如果你还没查阅过手册，请先空参调用 subagent() 查看可用 model 列表；"
-                    "如果现有模型都不合适或你不确定该选哪个，请不要硬凑，直接停下来和我讨论。"
+                    f"{ERROR_PREFIX}model={model!r} 未在 subagents.yaml 中配置（当前可用：{list(subagent_map)}）；"
+                    "如需查看各模型模态、上下文窗口与定价详情，请空参调用 subagent()。"
                 )
 
             cfg = {
@@ -446,7 +534,7 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
         if target_id is None:
             return _not_found(session_id)
         if caller_id and kernel.is_ancestor(target_id, caller_id):
-            return ToolError(f"目标会话 '{target_id}' 是当前会话自身或正在等待本会话结果的祖先会话，无法调用（会形成环路）。")
+            return ToolError(f"{ERROR_PREFIX}目标会话 '{target_id}' 为当前会话自身或上游等待链中的祖先会话，拒绝调用（防止环路死锁）。")
         if kernel.is_busy(target_id):
             return _follow_up_busy(target_id, caller_id, prompt, run_in_background)
 

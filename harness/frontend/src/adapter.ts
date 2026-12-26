@@ -2,7 +2,7 @@
 import type { Block, Message, NotificationStatus } from "./messages/types";
 import type { Draft, StoredBlock, StoredMessage } from "./protocol";
 
-const STOPPED_RESULT = "用户手动停止了工具执行";
+const STOPPED_RESULT = "工具执行已中止。";
 
 function toBlock(block: StoredBlock, running: boolean): Block {
   switch (block.type) {

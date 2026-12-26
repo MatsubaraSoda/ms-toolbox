@@ -176,7 +176,7 @@ test("自动交接全链路：交接水位圆环、涨价悬崖提示、跳转�
   await expect(activeItem(page)).toContainText("M9 核心交接验收 (2)");
   await expect(headerTitle(page)).toHaveText("M9 核心交接验收 (2)");
   await expect(
-    main(page).getByText("已接收上一棒会话的交接上下文与文件现场，请指示下一步任务。")
+    main(page).getByText("交接上下文与工作区文件足迹已就绪，请指示下一步任务。")
   ).toBeVisible();
   await expect(main(page).getByText("完成 M9 同构自动交接前后端验收与界面视觉自审")).toBeVisible();
   // 绝不误发 continue_chat

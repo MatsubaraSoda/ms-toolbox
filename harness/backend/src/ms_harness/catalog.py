@@ -449,6 +449,6 @@ def get_model_modalities(model_id: str) -> set[str]:
             _refresh_openrouter_models()
         if model_id not in MODEL_MODALITIES:
             raise ValueError(
-                f"未在 OpenRouter 模型列表中找到模型 '{model_id}'，请检查模型名称是否正确。"
+                f"OpenRouter 模型目录中未找到 '{model_id}'，请检查配置中的模型 ID 是否有效。"
             )
         return MODEL_MODALITIES[model_id]

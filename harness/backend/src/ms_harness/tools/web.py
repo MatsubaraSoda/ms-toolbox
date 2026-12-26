@@ -4,7 +4,7 @@ import requests
 
 from ms_harness.config import get_harness_config
 from ms_harness.tools.fs import READ_MAX_CHARS
-from ms_harness.tools.utils import ToolError
+from ms_harness.tools.utils import ERROR_PREFIX, ToolError
 
 WEB_TIMEOUT = 30
 PROVIDERS = ("tavily",)
@@ -21,12 +21,14 @@ def _call_provider(tool_name: str, action):
         cfg = get_harness_config()
         provider, api_key = cfg.get("web_provider"), cfg.get("web_api_key")
         if provider not in PROVIDERS:
-            return ToolError(f"错误：不支持的 web_provider: {provider!r}（目前仅支持 tavily），请停下来提醒我修改 config.yaml。")
+            return ToolError(
+                f"{ERROR_PREFIX}config.yaml 中的 web_provider={provider!r} 不受支持（当前仅支持 'tavily'），联网工具不可用。"
+            )
         if not api_key:
-            return ToolError("错误：config.yaml 中的 web_api_key 为空，请停下来提醒我填写。")
+            return ToolError(f"{ERROR_PREFIX}config.yaml 未配置 web_api_key，联网工具不可用。")
         return action(provider, api_key)
     except Exception as e:
-        return ToolError(f"错误：{tool_name} 请求失败：{type(e).__name__}: {e}")
+        return ToolError(f"{ERROR_PREFIX}{tool_name} 请求失败：{type(e).__name__}: {e}")
 
 
 def search(provider: str, api_key: str, query: str) -> list[dict]:
@@ -64,20 +66,20 @@ def fetch(provider: str, api_key: str, url: str) -> str:
         results = data.get("results")
         if not results:
             failed = data.get("failed_results") or [{}]
-            return ToolError(f"错误：{failed[0].get('error') or '未提取到网页正文'}")
+            return ToolError(f"{ERROR_PREFIX}{failed[0].get('error') or '未提取到网页正文'}")
         content = results[0].get("raw_content")
         if not content:
-            return ToolError("错误：未提取到网页正文（返回内容为空）。")
+            return ToolError(f"{ERROR_PREFIX}未提取到网页正文（返回内容为空）。")
         if len(content) <= READ_MAX_CHARS:
             return content
         return (
             f"{content[:READ_MAX_CHARS]}\n\n"
-            f"[正文共 {len(content)} 字符，超出单次 {READ_MAX_CHARS} 字符上限，仅展示前 {READ_MAX_CHARS} 字符。]"
+            f"[正文共 {len(content)} 字符，超出 {READ_MAX_CHARS} 字符上限，仅展示前 {READ_MAX_CHARS} 字符]"
         )
 
 
 def web_search(query: str) -> str:
-    """在互联网上搜索信息，返回相关网页的标题、链接和摘要（JSON 数组格式）。
+    """执行互联网搜索，返回相关网页的标题、链接与摘要（JSON 数组）。
 
     Args:
         query (str): 搜索关键词。
@@ -89,9 +91,9 @@ def web_search(query: str) -> str:
 
 
 def web_fetch(url: str) -> str:
-    """读取指定 URL 网页的正文内容（Markdown 格式）。
+    """抓取指定 URL 网页正文（Markdown 格式，上限 50000 字符）。
 
     Args:
-        url (str): 目标网页的完整链接（以 http:// 或 https:// 开头）。
+        url (str): 完整网页链接（http:// 或 https://）。
     """
     return _call_provider("web_fetch", lambda provider, api_key: fetch(provider, api_key, url))

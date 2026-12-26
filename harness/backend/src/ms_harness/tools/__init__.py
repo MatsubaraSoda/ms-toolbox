@@ -57,7 +57,7 @@ def build_tools(
     active_shells = [t for t in selected if t in SHELL_TOOLS]
     if len(active_shells) > 1:
         raise ValueError(
-            f"同一会话不可同时启用多个终端工具（当前已选: {', '.join(active_shells)}），请只保留其一。"
+            f"同一会话不可同时启用多个终端工具（已选: {', '.join(active_shells)}），请仅保留其一。"
         )
 
     from ms_harness.tools.subagent import create_subagent_tool

@@ -5,6 +5,10 @@ from pathlib import Path
 from docstring_parser import parse
 from PIL import Image
 
+ERROR_PREFIX = "错误："
+TOOL_STOPPED_RESULT = "工具执行已中止。"
+UNCAUGHT_EXCEPTION_PREFIX = "[Harness 工具内部未捕获异常]"
+
 
 class ToolError(str):
     """工具业务失败返回字符串：模型侧文本不变，内核将 UI 工具块标记为 failed"""

@@ -31,7 +31,7 @@ def strip_unsupported_images(messages: list[dict], supports_image: bool) -> list
             isinstance(part, dict) and part.get("type") == "image_url" for part in content
         ):
             new_content = [
-                {"type": "text", "text": "(image omitted: model does not support images)"}
+                {"type": "text", "text": "[图片已省略：当前模型不支持图像输入]"}
                 if isinstance(part, dict) and part.get("type") == "image_url"
                 else part
                 for part in content

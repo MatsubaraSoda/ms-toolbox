@@ -55,15 +55,18 @@ async def pwsh(command: str, timeout: int = 30) -> str:
 
 工具函数支持返回普通字符串 `str` 或结构化的 `ToolResult` 实例（定义于 `tools/utils.py`）。
 
-### 2.1 错误反馈原则（个人自用 Harness 沟通风格）
+### 2.1 错误反馈与异常兜底契约（硅碳同构 / Caller-Agnostic）
 
-- **预期内的业务错误（返回 `ToolError`）**：`ToolError` 是 `str` 子类（定义于 `tools/utils.py`），模型收到的文本不变，内核据此把 UI 工具块标为 `failed`。不按文本前缀猜测，失败分支须显式返回：
-  - `read` / `write` / `edit`：所有 `错误：…` 分支（`read` 对不支持图像模型的 `提示：…` 不算失败）；
+所有工具文案、回执与错误提示一律保持**调用方中立（Caller-Agnostic）**，不使用第一人称 `"我"` 或假设上游必为人类用户，确保同一套文案在 `人类 ➔ 主 Agent` 与多层递归 `父 Agent ➔ Subagent` 调用链下语义均自洽。
+
+- **统一协议常量（`tools/utils.py`）**：导出 `ERROR_PREFIX = "错误："`、`TOOL_STOPPED_RESULT = "工具执行已中止。"` 与 `UNCAUGHT_EXCEPTION_PREFIX = "[Harness 工具内部未捕获异常]"` 作为单一事实来源，供 `loop.py`、`handoff.py` 与各工具模块共享引用（禁止硬编码复制）。
+- **预期内的业务错误（返回 `ToolError`）**：`ToolError` 是 `str` 子类（定义于 `tools/utils.py`），模型收到的文本不变，内核据此把 UI 工具块标为 `failed`。除 `pwsh` / `bash` 非零退出报文（`exit_code: N\noutput:\n...`）与 `subagent` 状态报文（`session_id: ...\nstatus: error\n\n...`）保留既有键值结构外，其余内置工具与 `loop.py` 未知工具的失败文案统一使用 `ERROR_PREFIX`（`错误：`）开头。失败分支须显式返回：
+  - `read` / `write` / `edit`：所有 `错误：…` 分支（`read` 对不支持图像模型的 `[图片已省略：…]` 提示不算失败）；
   - `pwsh` / `bash`：启动失败、超时、前台命令 `exit_code != 0`（文本格式不变）、`bash` 后台启动失败；
   - `web_search` / `web_fetch`：配置缺失、不支持的 provider、HTTP / 网络错误、抓取失败；
-  - `subagent`：所有前置校验拒绝，以及回执 `status: error`（查阅手册、`completed`、`handoff`、`async_launched`、`queued`、`running`、`stopped`、`max_steps` 不算失败）。
-- **配置缺失或编排边界不确定（第一人称沟通引导）**：针对个人项目唯一开发者兼使用者的定位，当遇到用户配置缺失（如 `subagents.yaml` 为空、`skills_dir` 目录不存在）或编排决策模糊（如 `subagent` 模型未配置、环境冲突）时，提示语采用第一人称（“我”指代用户本人），明确引导主 Agent 先查手册或**直接停止硬凑、停下来与“我”讨论汇报**。
-- **非预期的代码异常（`kernel.py` 兜底捕获）**：若工具函数内部抛出未捕获异常，`kernel.py` 捕获完整 Traceback 回传给模型，指示其区分传参错误（修正重试）与 Harness 自身 Python 代码 Bug（立即停止并向“我”汇报）。
+  - `subagent`：所有前置校验拒绝（统一剥离内层重复 `错误：` 后输出 `错误：子会话未启动（前置校验未通过）：…`），以及回执 `status: error`（查阅手册、`completed`、`handoff`、`async_launched`、`queued`、`running`、`stopped`、`max_steps` 不算失败）。
+- **系统元提示统一采用半角方括号 `[...]`**：模态省略（`[图片已省略：…]`）、附件溯源与读取失败降级（`[附件: …]`、`[附件读取失败: …]`）、分页与正文截断以及子会话状态说明均统一使用 `[...]` 包裹。
+- **非预期的代码异常（`loop.py` 兜底捕获）**：若工具函数内部抛出未捕获异常，`loop.py` 将完整堆栈落盘至 `session.save_error(full_tb)`（`error.txt`），同时经 `_format_compact_traceback()` 过滤最外层调度帧并裁剪中间栈帧（超过 6 帧仅留前 2 后 4、全文上限 2400 字符），以 `UNCAUGHT_EXCEPTION_PREFIX` 开头回传精简堆栈与弹性处理指引（区分参数错误与工具内部缺陷：不阻塞主线时可改用其他途径继续并在最终回复中附带说明，仅主线受阻时中止并向调用方上报摘要）。
 
 ### 2.2 `ToolResult` 双字段契约
 
@@ -72,7 +75,7 @@ async def pwsh(command: str, timeout: int = 30) -> str:
 | 字段 | 类型 | 作用范围 | 契约说明 |
 | --- | --- | --- | --- |
 | `result` | `str` | 模型轨 + 前端轨 | 基础文本结果：在 `api_messages` 中包裹为 `{"result": ...}` 发给模型，在 `ui_messages` 中写入 `tool` 块的 `result` 字段展示于 `<pre>` 内 |
-| `pending_user_content` | `list[dict]`（默认 `[]`） | 仅模型轨 | 存放 `chat/completions` 格式的多模态内容块（如 `image_url`）。待当前轮次所有 `tool_calls` 闭合后，由 `kernel.py` 统一借道追加一条 `role: "user"` 消息传给模型查看（如 `read` 读取光栅图片） |
+| `pending_user_content` | `list[dict]`（默认 `[]`） | 仅模型轨 | 存放 `chat/completions` 格式的多模态内容块（`read` 加载图片时在 `image_url` 前置 `{"type": "text", "text": "[附件: <path> (<mime>, <w>x<h>)]"}` 以便多图并发时精确溯源）。待当前轮次所有 `tool_calls` 闭合后，由 `loop.py` 统一借道追加一条以 `TOOL_MULTIMODAL_HEADER`（`"[工具加载的多模态附件]"`）开头的 `role: "user"` 消息传给模型查看 |
 
 ---
 
@@ -89,7 +92,7 @@ async def pwsh(command: str, timeout: int = 30) -> str:
    - `read_bytes` 拒绝非普通文件；超过 `READ_MAX_BYTES`（20MB）且文件头不是光栅图的文件直接报错（`read` 与 `edit` 共用）。`ContainerFS` 的每次读写 `docker exec` 超时 30 秒。
 2. **`read(path, offset=1, limit=2000)` 多模态与分页契约**：
    - **只认二进制魔数，不信文件后缀**：嗅探文件头字节精确识别 5 种光栅图（`PNG`、`JPEG`、`GIF`、`WEBP` 以及带 DIB 头部合法性校验的 `BMP`），防止伪装成 `.png` 的 HTML 错误页混入多模态块触发上游 `400` 错误。
-   - **纯内存图片压缩与第一层模态降级**：命中光栅图时在内存中经 Pillow 统一色彩/调色板模式并等比缩放至 `1568x1568` 编码为 `WEBP` Base64 Data URL（`HostFS` 与 `ContainerFS` 共用同一纯内存管线）；若当前模型不支持 `"image"` 输入，不产出 `pending_user_content`，仅读取图片宽高并返回温和省略提示。
+   - **纯内存图片压缩与第一层模态降级**：命中光栅图时在内存中经 Pillow 统一色彩/调色板模式并等比缩放至 `1568x1568` 编码为 `WEBP` Base64 Data URL（`HostFS` 与 `ContainerFS` 共用同一纯内存管线），并在 `pending_user_content` 中前置 `[附件: {path} ({mime_type}, {width}x{height})]` 文本块便于多图并发溯源；若当前模型不支持 `"image"` 输入，不产出 `pending_user_content`，仅读取图片宽高并返回 `[图片已省略：'{path}' ({mime_type}, {width}x{height})，当前模型 '{model_id}' 不支持图像输入]`。
    - **未知二进制拦截与纯文本分页**：未命中光栅图但前 8KB 含 `NUL (\x00)` 字节或 UTF-8 解码失败时直接拦截报错；其余合法 UTF-8 文件（包括 `.svg` 源码）按 1-indexed 行号分页返回，受 `READ_MAX_LINES = 2000` 与 `READ_MAX_CHARS = 50000` 双重上限保护，未读完时在末尾附带明确的分页续读调用指引。
 3. **`write(path, content)` 与 `edit(path, old_str, new_str)` 纯文本契约**：
    - `write` 自动创建缺失父目录，统一将换行符规整为 `\n`（LF）并以 UTF-8 写入。
@@ -146,7 +149,7 @@ async def pwsh(command: str, timeout: int = 30) -> str:
    | 调用 | 目标状态 | 行为 |
    | --- | --- | --- |
    | 任意带 `session_id` 的执行调用 | 自身，或沿同步等待链 / 后台归属链的祖先 | 拒绝（防环路与死锁） |
-   | `status_only=True` | 任意（须已存在） | 只读：运行中返回 `running` + 正在生成参数的工具名 / 草稿 / 当前工具 / 最近正文摘要；空闲返回真实状态与结论。忽略其他参数，不启动、不弹中断、不改归属 |
+   | `status_only=True` | 任意（须已存在） | 只读：运行中返回 `running` + 正在生成参数的工具名 / 草稿 / 当前工具单行紧凑参数摘要（换行折叠且 120 字符安全截断：`read` 含 `path`/`offset`/`limit`、`write` 含 `path`/字符数、`edit` 含 `path`、`pwsh`/`bash` 含 `command`/`background`/`timeout`、`web_search` 含 `query`、`web_fetch` 含 `url`、`subagent` 含 `status_only`/`manual`/`session_id`/`title`/`prompt`/`model`/`bg=True`，格式为 `[正在执行工具] <name>: <summary>`）/ 最近正文摘要；空闲返回真实状态与结论。忽略其他参数，不启动、不弹中断、不改归属 |
    | 空 `prompt` | 空闲且已完结（无中断+无队列+无后台子任务，或停在 `handoff` 中断） | 幂等直接返回结果（`handoff` 提示唤醒 `next_session_id` 或传非空 `prompt`） |
    | `run_in_background=True` | 空闲（新建 / 追问 / 续跑） | 先用 `build_request` 校验（失败则不落盘、不启动），再启动并返回 `async_launched` |
    | `run_in_background=True` + `prompt` | 忙碌 | `prompt` 以 `kind="user"` 入子会话队列，归属改挂当前会话，返回 `queued`；`tools` / `system_prompt` / `title` 不生效 |

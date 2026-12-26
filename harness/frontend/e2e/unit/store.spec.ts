@@ -79,7 +79,7 @@ test("旧存档兼容：缺 status / seconds，残留 running，附件地址", (
       blocks: [
         { type: "thought", content: "t" },
         { type: "tool", name: "read", args: {}, result: "ok" },
-        { type: "tool", name: "pwsh", args: {}, result: "用户手动停止了工具执行" },
+        { type: "tool", name: "pwsh", args: {}, result: "工具执行已中止。" },
         { type: "tool", name: "pwsh", args: {}, status: "running" },
       ],
     },

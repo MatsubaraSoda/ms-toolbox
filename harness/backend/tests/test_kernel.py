@@ -10,6 +10,7 @@ from ms_harness import config as harness_config
 from ms_harness import catalog, kernel
 from ms_harness.config import get_harness_dir, get_sessions_dir
 from ms_harness.session import Session, list_sessions
+from ms_harness.tools.utils import TOOL_STOPPED_RESULT, UNCAUGHT_EXCEPTION_PREFIX
 
 
 def test_msh_home_isolation(
@@ -280,7 +281,48 @@ def test_parent_stop_cancels_sync_subagent(
         assert parent_reloaded.api_messages[-1]["role"] == "tool"
         assert parent_reloaded.api_messages[-1]["tool_call_id"] == "call_sub_1"
         closed_payload = json.loads(parent_reloaded.api_messages[-1]["content"])
-        assert closed_payload["result"] == "用户手动停止了工具执行"
+        assert closed_payload["result"] == TOOL_STOPPED_RESULT
+
+    asyncio.run(run_case())
+
+
+def test_uncaught_tool_exception_compacts_traceback_and_saves_error_txt(
+    fake_llm,
+    make_session,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from ms_harness.tools import fs as fs_tools
+
+    def deep_boom(depth: int):
+        if depth <= 0:
+            raise ValueError("deep internal failure")
+        return deep_boom(depth - 1)
+
+    def exploding_read_bytes(self, path: str):
+        deep_boom(8)
+
+    monkeypatch.setattr(fs_tools.HostFS, "read_bytes", exploding_read_bytes)
+
+    async def run_case():
+        fake_llm.push_tool_call("read", {"path": "x.txt"}, call_id="call_boom")
+        fake_llm.push_text("已处理异常")
+
+        session = make_session(prompt="触发深层异常", tools=["read"])
+        await kernel.run(session)
+
+        reloaded = Session.load(session.id)
+        tool_block = next(b for b in reloaded.ui_messages[-1]["blocks"] if b["type"] == "tool")
+        assert tool_block["status"] == "failed"
+        result_text = tool_block["result"]
+        assert result_text.startswith(f"{UNCAUGHT_EXCEPTION_PREFIX} 工具 'read' 抛出 ValueError:")
+        assert "[已省略中间" in result_text and "层栈帧]" in result_text
+        assert "deep internal failure" in result_text
+        assert "处理指引：" in result_text
+        assert "向我汇报" not in result_text
+
+        error_txt = (session.session_dir / "error.txt").read_text(encoding="utf-8")
+        assert "ValueError: deep internal failure" in error_txt
+        assert error_txt.count("deep_boom") >= 8
 
     asyncio.run(run_case())
 

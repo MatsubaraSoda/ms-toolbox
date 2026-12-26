@@ -306,7 +306,8 @@ test("后台 Subagent：指示灯、通知唤醒与跳转", async ({ page }) => 
   await expect(main(page).getByText("后台任务通知")).toBeVisible();
   await expect(main(page).getByText("已收到后台子会话的结论")).toBeVisible();
   await expect(page.locator('aside [aria-label="运行中"]')).toHaveCount(0);
-  await expect(main(page)).not.toContainText("<subagent_notification");
+  await expect(main(page)).not.toContainText("<subagent_notification session_id=");
+  await expect(main(page)).not.toContainText("[系统自动投递的后台子会话状态通知]");
 
   // 截图：通知卡片 + 排队条 + 运行指示灯同屏
   await send(page, "[slow:shot] 继续深挖尾延迟");

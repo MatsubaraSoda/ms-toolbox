@@ -298,7 +298,7 @@ def test_container_fs_timeout_is_tool_error(tmp_path, monkeypatch):
     [
         ({"results": [], "failed_results": []}, "未提取到网页正文"),
         ({"results": [{"raw_content": None}]}, "内容为空"),
-        ({"results": [{"raw_content": "a" * 60000}]}, "超出单次 50000 字符上限"),
+        ({"results": [{"raw_content": "a" * 60000}]}, "超出 50000 字符上限"),
     ],
 )
 def test_web_fetch_edges(monkeypatch, payload, expected):
@@ -373,7 +373,8 @@ def test_deleting_pending_child_does_not_fake_completion(make_session):
         kernel.clear_session_state(grandchild.id)
 
         [notice] = queue.list_items(parent.id)
-        assert notice["status"] == "stopped" and "已被我删除" in notice["content"]
+        assert notice["status"] == "stopped" and "已被移除" in notice["content"]
+        assert "已被我删除" not in notice["content"]
         assert kernel.background_jobs == {}
 
     asyncio.run(case())

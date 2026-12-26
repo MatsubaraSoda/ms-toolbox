@@ -24,8 +24,39 @@ from ms_harness.handoff import (
 )
 from ms_harness.session import Session
 from ms_harness.tool_stream import ToolCallThrottle
-from ms_harness.tools.utils import ToolError, ToolResult
+from ms_harness.tools.utils import (
+    ERROR_PREFIX,
+    TOOL_STOPPED_RESULT,
+    UNCAUGHT_EXCEPTION_PREFIX,
+    ToolError,
+    ToolResult,
+)
 from ms_harness.usage import accumulate_usage
+
+TOOL_MULTIMODAL_HEADER = "[工具加载的多模态附件]"
+_COMPACT_TB_MAX_FRAMES = 6
+_COMPACT_TB_MAX_CHARS = 2400
+
+
+def _format_compact_traceback(exc: BaseException) -> str:
+    tb_exc = traceback.TracebackException.from_exception(exc)
+    frames = list(tb_exc.stack)
+    if len(frames) > 1 and frames[0].filename == __file__:
+        frames = frames[1:]
+
+    if len(frames) > _COMPACT_TB_MAX_FRAMES:
+        omitted = len(frames) - _COMPACT_TB_MAX_FRAMES
+        head = traceback.StackSummary.from_list(frames[:2]).format()
+        tail = traceback.StackSummary.from_list(frames[-4:]).format()
+        frame_lines = [*head, f"  ... [已省略中间 {omitted} 层栈帧] ...\n", *tail]
+    else:
+        frame_lines = traceback.StackSummary.from_list(frames).format()
+
+    text = "".join(["Traceback (most recent call last):\n", *frame_lines, *tb_exc.format_exception_only()]).strip()
+    if len(text) > _COMPACT_TB_MAX_CHARS:
+        half = (_COMPACT_TB_MAX_CHARS - 40) // 2
+        text = f"{text[:half]}\n... [已省略超长异常文本] ...\n{text[-half:]}"
+    return text
 
 
 @dataclass
@@ -513,10 +544,9 @@ async def run_agent_loop(
 
                 tool_func = tool_map.get(func_name)
                 if tool_func is None:
-                    available = ", ".join(tool_map.keys()) or "（当前未启用任何工具）"
+                    available = ", ".join(tool_map.keys()) or "无"
                     tool_result = ToolResult(
-                        f"工具 '{func_name}' 不存在或未在当前会话中启用。"
-                        f"当前可用工具：{available}。请核对工具列表后使用合法工具或直接作答。"
+                        f"{ERROR_PREFIX}工具 '{func_name}' 不存在或未在当前会话中启用（当前已启用：{available}）。"
                     )
                     tool_status = "failed"
                 else:
@@ -527,14 +557,16 @@ async def run_agent_loop(
                             tool_result = await asyncio.to_thread(tool_func, **func_args)
                         raw = tool_result.result if isinstance(tool_result, ToolResult) else tool_result
                         tool_status = "failed" if isinstance(raw, ToolError) else "completed"
-                    except Exception:
-                        error_detail = traceback.format_exc()
+                    except Exception as e:
+                        full_tb = traceback.format_exc()
+                        session.save_error(full_tb)
+                        compact_tb = _format_compact_traceback(e)
                         tool_result = (
-                            f"工具执行报错了！详细堆栈如下：\n{error_detail}\n"
-                            "请分析原因：\n"
-                            "1. 如果是你的参数传错了，请修正参数后重试。\n"
-                            "2. 如果看起来是工具本身的 Python 代码写错了（即 Harness 存在 Bug），"
-                            "请不要重试，直接停止并向我汇报这个 Bug！"
+                            f"{UNCAUGHT_EXCEPTION_PREFIX} 工具 '{func_name}' 抛出 {type(e).__name__}:\n"
+                            f"{compact_tb}\n\n"
+                            "处理指引：若属调用参数名、类型或格式有误，请修正参数后重试（切勿原样重复调用）；"
+                            "若属工具内部实现缺陷，在不阻塞当前主线任务时可改用其他可行途径继续完成工作并在最终回复中附带说明该异常，"
+                            "仅当主线任务受阻无法推进时中止并向调用方上报异常摘要。"
                         )
                         tool_status = "failed"
 
@@ -568,7 +600,7 @@ async def run_agent_loop(
                     session.api_messages.append({
                         "role": "user",
                         "content": [
-                            {"type": "text", "text": "以下是工具加载的多模态附件内容："},
+                            {"type": "text", "text": TOOL_MULTIMODAL_HEADER},
                             *pending_user_content,
                         ],
                     })
@@ -600,7 +632,7 @@ async def run_agent_loop(
             hooks.clear_draft()
         if hooks.set_retry:
             await hooks.set_retry(None)
-        stop_msg = "用户手动停止了工具执行"
+        stop_msg = TOOL_STOPPED_RESULT
         for tool_call, func_args in pending_tool_calls:
             call_id = tool_call["id"]
             session.api_messages.append({
@@ -626,7 +658,7 @@ async def run_agent_loop(
             session.api_messages.append({
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": "以下是工具加载的多模态附件内容："},
+                    {"type": "text", "text": TOOL_MULTIMODAL_HEADER},
                     *pending_user_content,
                 ],
             })

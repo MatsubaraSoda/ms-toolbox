@@ -6,6 +6,7 @@
 
 import asyncio
 import functools
+import html
 import inspect
 import traceback
 
@@ -223,13 +224,18 @@ def rewind_session(session: Session, ui_index: int) -> tuple[str, list[dict]]:
     reset_auto_wakes(session.id)
 
     # 只有 async_launched / queued 回执代表一次后台派发
+    from ms_harness.tools.subagent import (
+        BACKGROUND_DISPATCH_STATUSES,
+        parse_subagent_report_header,
+    )
+
     dispatched = set()
     for message in session.ui_messages:
         for block in message.get("blocks", []):
             if block["type"] == "tool" and block["name"] == "subagent":
-                lines = str(block.get("result", "")).split("\n", 2)
-                if lines[1:2] in (["status: async_launched"], ["status: queued"]):
-                    dispatched.add(lines[0].removeprefix("session_id: "))
+                parsed = parse_subagent_report_header(str(block.get("result", "")))
+                if parsed and parsed[1] in BACKGROUND_DISPATCH_STATUSES:
+                    dispatched.add(parsed[0])
     for child_id, parent_id in list(background_jobs.items()):
         if parent_id == session.id and child_id not in dispatched:
             # 直接移除、不结算：回溯不应让本会话向它的上级投递通知
@@ -356,21 +362,27 @@ def _settle_background_job(child_id: str, crashed: bool = False, orphaned: bool 
 
         status, body = describe_result(child)
         if crashed and child.get_interrupt() is None:
-            status, body = "error", "子会话任务异常退出，结果不完整。请停下来向我汇报。"
+            status, body = (
+                "error",
+                "[子会话运行异常终止，未产出完整结果] 请勿盲目原样重跑，请结合当前任务判断是否调整后重试或向调用方上报异常。",
+            )
         elif orphaned and status == "completed":
             status = "stopped"
             body = (
-                "该会话等待的后台子任务已被我删除，未能汇总。请不要擅自重跑，"
-                f"结合以下中间结论停下来向我确认下一步安排。\n\n{body}"
+                "[子会话等待的后台后代任务已被移除，最终汇总未完成]\n"
+                "请勿自动重跑被移除的子任务；请结合以下阶段性输出评估后续动作或向调用方确认。\n\n"
+                f"{body}"
             )
+        child_title = child.meta.get("title") or make_default_title(child_id)
+        escaped_title = html.escape(child_title, quote=True)
         submit(parent_id, {
             "kind": "notification",
             "child_session_id": child_id,
-            "child_title": child.meta.get("title") or make_default_title(child_id),
+            "child_title": child_title,
             "status": status,
             "content": (
-                f'<subagent_notification session_id="{child_id}" status="{status}">\n'
-                "[系统自动投递的后台子会话完工通知，非用户发言]\n\n"
+                f'<subagent_notification session_id="{child_id}" title="{escaped_title}" status="{status}">\n'
+                "[系统自动投递的后台子会话状态通知]\n\n"
                 f"{body}\n"
                 "</subagent_notification>"
             ),

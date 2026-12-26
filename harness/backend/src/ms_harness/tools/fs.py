@@ -28,8 +28,8 @@ _CONTAINER_TIMEOUT = 30
 
 def _too_large(path: str) -> RuntimeError:
     return RuntimeError(
-        f"错误：文件 '{path}' 超过 {READ_MAX_BYTES // (1024 * 1024)}MB，read / edit 不支持整体读入。"
-        "请改用终端命令按需分段查看或处理。"
+        f"错误：文件 '{path}' 超过 {READ_MAX_BYTES // (1024 * 1024)}MB 上限，"
+        "read/edit 不支持整体读入；请改用终端工具分段处理。"
     )
 
 
@@ -184,15 +184,14 @@ def create_fs_tools(
     supports_image: bool = True,
 ) -> dict:
     def read(path: str, offset: int = 1, limit: int = 2000) -> ToolResult | str:
-        """读取指定文件的内容（支持纯文本文件与 PNG/JPEG/GIF/WEBP/BMP 光栅图片）。
+        """读取文件内容（支持 UTF-8 文本文件与 PNG/JPEG/GIF/WEBP/BMP 光栅图片）。
 
-        优先使用本工具读取文件而非终端 cat/Get-Content 命令。SVG 文件始终作为纯文本代码读取。
-        纯文本单次最多返回 2000 行或 50000 字符（先到为准），大文件请结合 offset 与 limit 分页续读。
+        SVG 按纯文本读取。文本单次上限 2000 行或 50000 字符（先到为准），大文件用 offset/limit 分页续读。
 
         Args:
-            path (str): 目标文件路径（相对路径或绝对路径）。
-            offset (int, optional): 起始行号（从 1 开始计数），默认为 1。
-            limit (int, optional): 单次最多读取的行数，默认为 2000。
+            path (str): 文件路径（相对或绝对路径）。
+            offset (int, optional): 起始行号（1-indexed），默认 1。
+            limit (int, optional): 最大读取行数，默认 2000。
         """
         if not path or not path.strip():
             return ToolError("错误：文件路径 path 不能为空。")
@@ -210,9 +209,8 @@ def create_fs_tools(
                 except (UnidentifiedImageError, OSError, ValueError):
                     return ToolError(f"错误：图片文件 '{path}' 已损坏或无法解析。")
                 return (
-                    f"提示：文件 '{path}' 是图片 ({mime_type}, {width}x{height})，"
-                    f"但当前模型 '{model_id}' 不支持图像输入，已省略图像画面"
-                    f"（tool image omitted: model does not support images）。"
+                    f"[图片已省略：'{path}' ({mime_type}, {width}x{height})，"
+                    f"当前模型 '{model_id}' 不支持图像输入]"
                 )
 
             try:
@@ -221,27 +219,28 @@ def create_fs_tools(
                 return ToolError(f"错误：图片文件 '{path}' 已损坏或无法解析。")
 
             return ToolResult(
-                result=f"已加载图片 '{path}' ({mime_type}, {width}x{height})，附在随后的用户消息中。",
+                result=f"已加载图片 '{path}' ({mime_type}, {width}x{height})，图像内容附于本轮工具回执后的附件消息中。",
                 pending_user_content=[
+                    {"type": "text", "text": f"[附件: {path} ({mime_type}, {width}x{height})]"},
                     {
                         "type": "image_url",
                         "image_url": {"url": data_url, "detail": "auto"},
-                    }
+                    },
                 ],
             )
 
         if b"\x00" in raw_bytes[:8192]:
             return ToolError(
-                f"错误：文件 '{path}' 为二进制文件，"
-                "当前 read 仅支持纯文本文件与光栅图片（PNG/JPEG/GIF/WEBP/BMP）。"
+                f"错误：文件 '{path}' 为二进制文件；"
+                "read 仅支持 UTF-8 文本与 PNG/JPEG/GIF/WEBP/BMP 图片。"
             )
 
         try:
             text = raw_bytes.decode("utf-8")
         except UnicodeDecodeError:
             return ToolError(
-                f"错误：文件 '{path}' 不是有效的 UTF-8 纯文本文件（或为不支持的二进制文件），"
-                "当前 read 仅支持 UTF-8 文本与光栅图片（PNG/JPEG/GIF/WEBP/BMP）。"
+                f"错误：文件 '{path}' 不是有效的 UTF-8 文本；"
+                "read 仅支持 UTF-8 文本与 PNG/JPEG/GIF/WEBP/BMP 图片。"
             )
 
         if limit < 1:
@@ -270,15 +269,11 @@ def create_fs_tools(
         first_line = lines[start_idx]
         if len(first_line) > READ_MAX_CHARS:
             preview = first_line[:READ_MAX_CHARS]
-            next_hint = (
-                f' 如需阅读下一行，请调用 read(path="{path}", offset={offset + 1})'
-                if offset < total_lines
-                else ""
-            )
+            next_hint = f"；续读下一行可传 offset={offset + 1}" if offset < total_lines else ""
             return (
                 f"{preview}\n\n"
-                f"[第 {offset} 行单行长度 {len(first_line)} 字符，超出单次 {READ_MAX_CHARS} 字符上限，"
-                f"仅展示该行前 {READ_MAX_CHARS} 字符（共 {total_lines} 行）。{next_hint}]"
+                f"[第 {offset}/{total_lines} 行共 {len(first_line)} 字符，超出 {READ_MAX_CHARS} 字符上限，"
+                f"仅展示前 {READ_MAX_CHARS} 字符{next_hint}]"
             )
 
         out_lines: list[str] = []
@@ -297,18 +292,18 @@ def create_fs_tools(
 
         if end_line < total_lines:
             output += (
-                f"\n\n[当前展示第 {start_line}-{end_line} 行（共 {total_lines} 行）。"
-                f'如需继续阅读，请调用 read(path="{path}", offset={end_line + 1})]'
+                f"\n\n[展示第 {start_line}-{end_line} 行 / 共 {total_lines} 行；"
+                f"续读请传 offset={end_line + 1}]"
             )
 
         return output
 
     def write(path: str, content: str) -> str:
-        """创建纯文本新文件或全量覆盖现有文件（自动创建父级目录，统一使用 UTF-8 编码与 LF 换行）。
+        """创建或全量覆盖 UTF-8 文本文件（自动创建父目录，统一写入 LF 换行）。
 
         Args:
-            path (str): 目标文件路径（相对路径或绝对路径）。
-            content (str): 要写入文件的完整文本内容。
+            path (str): 文件路径（相对或绝对路径）。
+            content (str): 完整文本内容。
         """
         if not path or not path.strip():
             return ToolError("错误：文件路径 path 不能为空。")
@@ -321,12 +316,12 @@ def create_fs_tools(
         return f"文件 '{path}' 写入成功。"
 
     def edit(path: str, old_str: str, new_str: str) -> str:
-        """通过精确查找并唯一替换文本，对现有纯文本文件进行局部修改（自动保留原文件 CRLF/LF 换行风格）。
+        """通过精确匹配与唯一替换对 UTF-8 文本文件做局部修改（保留原文件 CRLF/LF 换行风格）。
 
         Args:
-            path (str): 要修改的目标文件路径（相对路径或绝对路径）。
-            old_str (str): 要被替换的原始文本片段（请包含足够的上下文行，确保在文件中唯一命中 1 次）。
-            new_str (str): 替换后的新文本片段。
+            path (str): 目标文件路径（相对或绝对路径）。
+            old_str (str): 待替换的原始文本（须包含足够上下文以在文件中唯一命中 1 次）。
+            new_str (str): 替换后的新文本。
         """
         if not path or not path.strip():
             return ToolError("错误：文件路径 path 不能为空。")
@@ -353,9 +348,9 @@ def create_fs_tools(
 
         count = content.count(norm_old)
         if count == 0:
-            return ToolError("错误：未找到 old_str，请核对原文件内容后重写。")
+            return ToolError(f"错误：在 '{path}' 中未找到匹配的 old_str（须包含精确缩进与空白字符）。")
         if count > 1:
-            return ToolError(f"错误：old_str 在文件中命中了 {count} 次，无法确定修改位置。请补充前后上下文使其唯一后重写。")
+            return ToolError(f"错误：old_str 在 '{path}' 中命中 {count} 处；请补充前后上下文使其唯一。")
 
         updated = content.replace(norm_old, norm_new, 1)
         if line_ending == "\r\n":

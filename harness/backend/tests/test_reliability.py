@@ -287,7 +287,7 @@ def test_web_tools_report_clear_errors(monkeypatch):
         cfg.update(web_provider="tavily", web_api_key=None)
         assert isinstance(call(), ToolError) and "web_api_key" in call()
         cfg.update(web_provider="other", web_api_key="k")
-        assert isinstance(call(), ToolError) and "不支持" in call()
+        assert isinstance(call(), ToolError) and "不受支持" in call()
         cfg.update(web_provider="tavily")
         assert isinstance(call(), ToolError) and "Timeout" in call()
 
@@ -429,12 +429,12 @@ def test_background_notification_carries_child_title(make_session):
         kernel._settle_background_job(child.id)
         (item,) = queue.list_items(parent.id)
         assert item["child_title"] == "调研子任务"
-        assert "调研子任务" not in item["content"]
+        assert 'title="调研子任务"' in item["content"]
 
         session = Session.load(parent.id)
         note = session.add_queued_messages([item]) and session.ui_messages[-2]
         assert note["kind"] == "subagent_notification"
         assert note["child_title"] == "调研子任务"
-        assert "调研子任务" not in json.dumps(session.api_messages[-1], ensure_ascii=False)
+        assert 'title=\\"调研子任务\\"' in json.dumps(session.api_messages[-1], ensure_ascii=False)
 
     asyncio.run(case())

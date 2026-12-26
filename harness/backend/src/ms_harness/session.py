@@ -316,7 +316,7 @@ class Session:
                     # 损坏附件降级为文字说明，避免整批排队消息永远无法被吸纳
                     user_content.append({
                         "type": "text",
-                        "text": f"(附件读取失败: {asset['orig_name']})",
+                        "text": f"[附件读取失败: {asset['orig_name']}]",
                     })
                     continue
                 user_content.append({

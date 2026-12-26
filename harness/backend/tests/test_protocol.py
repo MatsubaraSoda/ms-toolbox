@@ -11,6 +11,7 @@ from websockets.exceptions import InvalidStatus
 from ms_harness import kernel, llm, webui
 from ms_harness.session import Session
 from ms_harness.tools import BUILTIN_TOOLS
+from ms_harness.tools.utils import TOOL_STOPPED_RESULT
 
 
 async def _recv_until(ws, predicate, timeout: float = 3.0) -> tuple[dict, list[dict]]:
@@ -264,7 +265,7 @@ def test_tool_cancel_updates_running_block_in_place_and_failed_statuses(
         assert len(tool_blocks) == 2
         assert [b["call_id"] for b in tool_blocks] == ["call_read_1", "call_write_2"]
         assert all(b["status"] == "cancelled" for b in tool_blocks)
-        assert all(b["result"] == "用户手动停止了工具执行" for b in tool_blocks)
+        assert all(b["result"] == TOOL_STOPPED_RESULT for b in tool_blocks)
         assert blocks[-1] == {"type": "interrupt", "reason": "stopped"}
 
         # api_messages 必须对两个 tool_call 均闭合

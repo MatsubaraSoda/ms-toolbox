@@ -5,7 +5,7 @@ import subprocess
 from pathlib import Path
 
 from ms_harness.config import get_shell_max_output_chars
-from ms_harness.tools.utils import ToolError, save_full_output
+from ms_harness.tools.utils import ERROR_PREFIX, ToolError, save_full_output
 
 RUNNER = (
     "$ProgressPreference = 'SilentlyContinue'; "
@@ -34,11 +34,11 @@ def truncate_output(
     saved_hint = ""
     if outputs_dir is not None:
         saved_path = save_full_output(text, outputs_dir)
-        saved_hint = f"；完整输出已保存至: {saved_path}"
+        saved_hint = f"；完整输出已存至 {saved_path}（可用 read 分页查阅）"
 
     return (
         f"{text[:head_chars]}\n"
-        f"... [中间已省略 {omitted_chars} 个字符（单次输出上限 {max_chars} 字符）{saved_hint}] ...\n"
+        f"... [已省略中间 {omitted_chars} 字符（上限 {max_chars}）{saved_hint}] ...\n"
         f"{text[-tail_chars:]}"
     )
 
@@ -78,7 +78,7 @@ async def exec_pwsh(
 ) -> str:
     pwsh_path = shutil.which("pwsh")
     if not pwsh_path:
-        return ToolError("error: 未在宿主机 PATH 中找到 pwsh (PowerShell 7)，请确认本机已安装 PowerShell 7。")
+        return ToolError(f"{ERROR_PREFIX}未在宿主机 PATH 中找到 pwsh (PowerShell 7)。")
 
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
@@ -130,8 +130,7 @@ async def exec_pwsh(
     )
     if timed_out:
         return ToolError(
-            f"error: 命令执行超时（超过 {timeout} 秒已被终止进程树）。"
-            f"耗时较长的任务可调大 timeout。\n"
+            f"{ERROR_PREFIX}命令执行超时（{timeout} 秒），已终止进程树。\n"
             f"output:\n{output}"
         )
 
@@ -146,9 +145,11 @@ def create_pwsh_tool(workspace_dir: str, outputs_dir: Path | None = None):
     async def pwsh(command: str, timeout: int = 30) -> str:
         """在当前工作区所在的 Windows 宿主机上执行 PowerShell 7 (pwsh) 命令。
 
+        工作目录为当前工作区根目录；单次输出超限时头尾截断并将完整输出落盘。常驻进程须以独立后台方式启动并立即返回。
+
         Args:
-            command (str): 要执行的 PowerShell 7 命令（工作目录已自动设为当前工作区根目录；如需启动 npm run dev 等长期常驻服务，请使用 Start-Process 在独立窗口中启动并立即返回）。
-            timeout (int, optional): 超时时间（秒），默认为 30。耗时较长的任务可调大此值，超时后将自动终止整棵子进程树。
+            command (str): PowerShell 7 命令。
+            timeout (int, optional): 超时秒数，默认 30；超时将终止整棵子进程树。
         """
         return await exec_pwsh(command, workspace_dir, timeout, outputs_dir=outputs_dir)
 

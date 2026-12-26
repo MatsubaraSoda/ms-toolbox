@@ -125,8 +125,11 @@ def test_background_returns_at_once_and_wakes_idle_parent(router, parent):
         await _quiet()
         (note,) = _notes(session.id)
         assert (note["child_session_id"], note["status"]) == (child, "completed")
-        assert note["content"].startswith(f'<subagent_notification session_id="{child}" status="completed">')
-        assert "非用户发言" in note["content"] and "子结论" in note["content"]
+        assert note["content"].startswith(
+            f'<subagent_notification session_id="{child}" title="{note["child_title"]}" status="completed">'
+        )
+        assert "[系统自动投递的后台子会话状态通知]" in note["content"]
+        assert "非用户发言" not in note["content"] and "子结论" in note["content"]
         assert Session.load(session.id).ui_messages[-1]["blocks"][-1]["content"] == "汇报完成"
         assert kernel.background_jobs == {}
 
@@ -431,5 +434,60 @@ def test_manual_and_schema_expose_background_params(router, parent):
             assert word in manual
         props = function_to_tool(tool)["function"]["parameters"]["properties"]
         assert props["run_in_background"]["type"] == props["status_only"]["type"] == "boolean"
+
+    asyncio.run(case())
+
+
+def test_status_only_summarizes_running_tool_args_with_fold_and_cap(router, parent):
+    async def case():
+        session = parent()
+        tool = _tool(session)
+        step, started, release = router.gate("done")
+        router.script("进度摘要子任务", step)
+        router.script("父任务", "好")
+        await tool(prompt="进度摘要子任务", model="test-subagent", run_in_background=True)
+        child_id = _id_of("进度摘要子任务")
+        await started.wait()
+
+        try:
+            async def check_summary(block: dict, expected: str):
+                child = Session.load(child_id)
+                child.ui_messages[-1]["blocks"] = [block]
+                child.save_messages()
+                report = await tool(session_id=child_id, status_only=True)
+                assert report == f"session_id: {child_id}\nstatus: running\n\n{expected}"
+
+            await check_summary(
+                {"type": "tool", "name": "read", "args": {"path": "src/ms_harness/loop.py", "offset": 201, "limit": 100}, "status": "running"},
+                "[正在执行工具] read: src/ms_harness/loop.py (offset=201, limit=100)",
+            )
+            await check_summary(
+                {"type": "tool", "name": "write", "args": {"path": "tmp/report.md", "content": "abcd"}, "status": "running"},
+                "[正在执行工具] write: tmp/report.md (4 chars)",
+            )
+            await check_summary(
+                {"type": "tool", "name": "pwsh", "args": {"command": "echo line1\n   echo line2\t\tline3", "timeout": 120}, "status": "running"},
+                "[正在执行工具] pwsh: echo line1 echo line2 line3 (timeout=120s)",
+            )
+            long_cmd = "x" * 150
+            await check_summary(
+                {"type": "tool", "name": "bash", "args": {"command": long_cmd, "background": True}, "status": "running"},
+                f"[正在执行工具] bash: {'x' * 120}… (background=True)",
+            )
+            await check_summary(
+                {"type": "tool", "name": "subagent", "args": {"title": "审计后端文案", "model": "anthropic/claude-opus-4.6", "run_in_background": True}, "status": "running"},
+                '[正在执行工具] subagent: title="审计后端文案" | model="anthropic/claude-opus-4.6" | bg=True',
+            )
+            await check_summary(
+                {"type": "tool", "name": "subagent", "args": {}, "status": "running"},
+                "[正在执行工具] subagent: manual",
+            )
+            await check_summary(
+                {"type": "tool", "name": "read", "args": {}, "status": "running"},
+                "[正在执行工具] read",
+            )
+        finally:
+            release.set()
+            await _quiet()
 
     asyncio.run(case())

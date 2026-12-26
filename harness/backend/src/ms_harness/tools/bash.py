@@ -5,7 +5,7 @@ import uuid
 from pathlib import Path
 
 from ms_harness.config import get_harness_config, get_shell_max_output_chars
-from ms_harness.tools.utils import ToolError, save_full_output
+from ms_harness.tools.utils import ERROR_PREFIX, ToolError, save_full_output
 
 # 记录本次进程启动过的容器（存 session_id），便于退出或删除会话时精准清理
 active_containers: set[str] = set()
@@ -63,11 +63,11 @@ def truncate_output(
         if container_name:
             container_path = save_container_output(container_name, host_file.name, text)
             if container_path:
-                saved_hint = f"；完整输出已保存至: {container_path}"
+                saved_hint = f"；完整输出已存至 {container_path}（可用 read 分页查阅）"
 
     return (
         f"{text[:head_chars]}\n"
-        f"... [中间已省略 {omitted_chars} 个字符（单次输出上限 {max_chars} 字符）{saved_hint}] ...\n"
+        f"... [已省略中间 {omitted_chars} 字符（上限 {max_chars}）{saved_hint}] ...\n"
         f"{text[-tail_chars:]}"
     )
 
@@ -90,7 +90,7 @@ def start_container(session_id: str, workspace_dir: str) -> str | None:
     cfg = get_harness_config()
     image = str(cfg.get("docker_image") or "").strip()
     if not image:
-        return "error: 未配置 docker_image，请在 config.yaml 中填写 Docker 镜像名称。"
+        return f"{ERROR_PREFIX}config.yaml 未配置 docker_image。"
 
     container_name = f"msh-{session_id}"
     abs_workspace = Path(workspace_dir).resolve()
@@ -101,8 +101,8 @@ def start_container(session_id: str, workspace_dir: str) -> str | None:
         skills_path = Path(skills_dir).expanduser()
         if not skills_path.is_dir():
             return (
-                f"error: config.yaml 中配置的 skills_dir 目录不存在: '{skills_dir}'。"
-                "这是宿主机配置问题，请停止重试并直接向用户汇报。"
+                f"{ERROR_PREFIX}config.yaml 配置的 skills_dir 目录不存在：'{skills_dir}'"
+                "（宿主机环境配置缺失，请勿盲目重试）。"
             )
         abs_skills = skills_path.resolve()
         volume_args.extend(["-v", f"{abs_skills}:/skills"])
@@ -121,11 +121,11 @@ def start_container(session_id: str, workspace_dir: str) -> str | None:
         subprocess.run(["docker", "rm", "-f", container_name], capture_output=True)
         result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
     except FileNotFoundError:
-        return "error: 未找到 docker 命令，请确认本机已安装 Docker。"
+        return f"{ERROR_PREFIX}宿主机未找到 docker 命令。"
 
     if result.returncode != 0:
         return (
-            f"error: 启动 Docker 容器失败（请确认 Docker 服务已启动且镜像 '{image}' 有效）。\n"
+            f"{ERROR_PREFIX}启动 Docker 容器失败（请确认 Docker 服务运行正常且镜像 '{image}' 可用）。\n"
             f"stderr:\n{result.stderr}"
         )
 
@@ -165,13 +165,13 @@ async def exec_in_container(
         )
         if result.returncode != 0:
             return ToolError(
-                f"error: 后台命令启动失败（docker exec 返回码 {result.returncode}）。\n"
+                f"{ERROR_PREFIX}后台命令启动失败（docker exec exit_code={result.returncode}）。\n"
                 f"output:\n{result.stdout.decode('utf-8', errors='replace')}"
             )
         return (
-            f"命令已在后台启动。\n"
+            f"后台命令已启动。\n"
             f"log_path: {log_path}\n"
-            f"提示: 可使用 `cat {log_path}` 查看运行日志。"
+            f"可通过读文件或终端查看该日志，通过进程管理命令（如 ps / pkill）检查或终止后台进程。"
         )
 
     exec_id = uuid.uuid4().hex
@@ -209,8 +209,7 @@ async def exec_in_container(
 
     if proc.returncode == 124:
         return ToolError(
-            f"error: 命令执行超时（超过 {timeout} 秒已被终止）。"
-            f"耗时任务可调大 timeout，常驻服务请设置 background=True。\n"
+            f"{ERROR_PREFIX}命令执行超时（{timeout} 秒），已终止命令进程。\n"
             f"output:\n{output}"
         )
 
@@ -260,13 +259,12 @@ def create_bash_tool(session_id: str, workspace_dir: str, outputs_dir: Path | No
     async def bash(command: str, timeout: int = 30, background: bool = False) -> str:
         """在当前会话专属的隔离 Linux Docker 容器中执行 Bash 命令。
 
-        容器工作目录默认为 `/workspace`（挂载自当前工作区）。容器镜像的构建配方位于 `/etc/Dockerfile`，如需确认预装软件与工具链（如 TeXLive、RDKit、编译器等）可执行 `cat /etc/Dockerfile` 查看。
-        性能提示：`/workspace` 为宿主机跨系统挂载目录，高频小文件 I/O 较慢。遇到编译构建、LaTeX 排版、高频 Git 操作或密集测试等 I/O 密集型任务时，建议仅将相关源码或工作文件复制到容器原生高速目录 `/tmp/...` 中运行（切勿盲目全量复制含 `.venv` / `node_modules` 的大目录），完成后再将最终产物或修改同步回 `/workspace`。
+        工作目录为 `/workspace`（挂载自宿主机工作区），镜像配方可查 `/etc/Dockerfile`。跨系统挂载目录高频小文件 I/O 较慢，I/O 密集型任务可在容器 `/tmp` 中执行后再将产物同步回 `/workspace`。单次输出超限时头尾截断并将完整输出落盘至 `/tmp/bash_outputs/`。
 
         Args:
-            command (str): 要执行的 Bash 命令（例如 "ls -la" 或 "python3 main.py"）。
-            timeout (int, optional): 超时时间（秒），默认为 30。耗时较长的任务（如安装依赖、编译）可调大此值。
-            background (bool, optional): 是否在后台常驻运行，默认为 False。启动 Web 服务等不会主动退出的命令时设为 True。
+            command (str): Bash 命令。
+            timeout (int, optional): 超时秒数，默认 30（仅前台命令生效）。
+            background (bool, optional): 是否后台常驻运行，默认 False。
         """
         def ensure_container() -> str | None:
             if is_container_running(session_id):

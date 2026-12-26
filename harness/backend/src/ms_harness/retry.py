@@ -79,7 +79,7 @@ def upstream_error(error, default_message: str = "", *, transient_if_unknown: bo
         retry_after = None
 
     if status == 429:
-        message = "429 触发上游限流（Rate Limit），请稍等几秒后点击重试"
+        message = "429 触发上游限流（Rate Limit），自动重试已耗尽，请稍后重试。"
     return UpstreamError(message, transient=transient, status=status, retry_after=retry_after)
 
 

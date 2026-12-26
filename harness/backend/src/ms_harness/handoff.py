@@ -16,6 +16,11 @@ from ms_harness.config import (
     parse_handoff_tokens,
 )
 from ms_harness.session import Session, list_sessions, make_default_title
+from ms_harness.tools.utils import (
+    ERROR_PREFIX,
+    TOOL_STOPPED_RESULT,
+    UNCAUGHT_EXCEPTION_PREFIX,
+)
 
 PRICING_CLIFF_RATIO = 0.85
 CONTEXT_LENGTH_RATIO = 0.80
@@ -26,34 +31,32 @@ RATCHET_WINDOW_RATIO = 0.92
 
 MAX_EXTRACTED_FILES = 40
 
-HANDOFF_ACK_TEXT = "已接收上一棒会话的交接上下文与文件现场，请指示下一步任务。"
+HANDOFF_ACK_TEXT = "交接上下文与工作区文件足迹已就绪，请指示下一步任务。"
 HANDOFF_CANCELLED_TOOL_RESULT = "已触发上下文水位自动交接，本次工具调用未执行。"
 
 _CANCELLED_TOOL_RESULTS = frozenset({
-    "用户手动停止了工具执行",
+    TOOL_STOPPED_RESULT,
     HANDOFF_CANCELLED_TOOL_RESULT,
 })
 
 HANDOFF_SUMMARY_PROMPT = (
-    "[系统提示：上下文水位自动交接]\n"
-    "当前会话的上下文占用已达到保护性水位上限，系统将自动创建一个干净的接力新会话以延续当前工作。\n"
-    "请在本轮停止调用任何工具，直接以纯文本输出一份高保真、自包含的交接总结（Handoff），供下一棒会话无缝接手。\n\n"
-    "要求：\n"
-    "- 使用当前对话语言，直入主题，不要寒暄或客套，不要调用任何工具。\n"
-    "- 仅总结上文明确已发生和已验证的事实，切勿脑补或虚构未执行的步骤与结果。\n"
-    "- 保留后续工作所需的精确代码与文件现场锚点，避免冗长流水账。\n\n"
-    "请按以下结构组织输出：\n\n"
-    "## 1. 目标与核心约束\n"
-    "- 当前任务总目标、已确认的要求、不可违背的工程红线与边界约束。\n\n"
+    "[系统提示：上下文水位自动交接（Auto-Handoff）]\n"
+    "当前会话上下文已达保护水位上限，系统将静态创建接力新会话延续工作。\n"
+    "请在本轮停止调用任何工具，仅使用当前对话语言直接输出一份高保真、自包含的交接摘要（无寒暄客套）：\n"
+    "- 仅记录上文已发生、已验证的客观事实，严禁推断或虚构未执行的步骤与结果；\n"
+    "- 保留后续推进必需的精确文件路径、符号名（函数/类/常量）、关键报错或验证结论。\n\n"
+    "请严格按以下四节结构输出：\n\n"
+    "## 1. 目标与约束\n"
+    "- 任务总目标、已确认需求及不可违背的工程边界与红线。\n\n"
     "## 2. 进展状态\n"
     "- **已完成（Done）**：已落盘或已验证的成果。\n"
-    "- **进行中（In Progress）**：正在推进但尚未收尾的工作。\n"
-    "- **阻塞项（Blocked）**：尚未解决的问题、风险或待确认事项（无则注明“无”）。\n\n"
-    "## 3. 关键决策与精确现场锚点\n"
-    "- 已拍板的技术方案与排除掉的错误路线。\n"
-    "- 精确文件路径、关键函数/类名/符号名、关键报错原文或测试结果。\n\n"
-    "## 4. 下一步具体行动\n"
-    "- 按优先级列出下一棒会话可直接起步执行的明确步骤与验证方式。"
+    "- **进行中（In Progress）**：尚未收尾的工作及当前停驻点。\n"
+    "- **阻塞项（Blocked）**：待解决问题、风险或待确认项（无则填“无”）。\n\n"
+    "## 3. 关键决策与现场锚点\n"
+    "- 已确定的技术方案与已排除的路线。\n"
+    "- 精确文件路径、关键符号名、核心命令或测试/报错结果。\n\n"
+    "## 4. 下一步行动\n"
+    "- 按优先级列出接力会话可直接起步的具体步骤与验证方式。"
 )
 
 _TITLE_SUFFIX_RE = re.compile(r" \((\d+)\)$")
@@ -147,21 +150,39 @@ def _decode_tool_result(raw_content) -> str:
 def _is_executed_tool_result(result_text: str) -> bool:
     if result_text in _CANCELLED_TOOL_RESULTS:
         return False
-    if result_text.startswith(("错误：", "工具执行报错了！")):
-        return False
-    if "未在当前会话中启用" in result_text:
+    if result_text.startswith((ERROR_PREFIX, UNCAUGHT_EXCEPTION_PREFIX)):
         return False
     return True
 
 
-def extract_file_operations(api_messages: list[dict]) -> tuple[list[str], list[str]]:
-    """确定性扫描 api_messages 中已执行的 read / write / edit 工具调用，返回 (modified_files, read_files)。
+def extract_file_operations(
+    api_messages: list[dict],
+    ui_messages: list[dict] | None = None,
+) -> tuple[list[str], list[str]]:
+    """确定性扫描已执行的 read / write / edit 工具调用，返回 (modified_files, read_files)。
 
     规则：
-    - 排除未闭合、被取消（手动停止或交接拒收）、执行报错或参数 JSON 解析失败的调用；
+    - 优先读取 ui_messages 中对应 call_id 的结构化 status（仅 status == "completed" 计入），零文案依赖；
+    - 未传 ui_messages 或缺失映射时，回退至 api_messages 回执文本与共享协议常量判定；
     - modified_files 收录 write / edit 路径，read_files 收录仅 read（未出现在 modified_files）路径；
     - 各自保序去重，最多保留最近 40 条以防列表膨胀。
     """
+    call_status: dict[str, str] = {}
+    if ui_messages:
+        for msg in ui_messages:
+            if not isinstance(msg, dict):
+                continue
+            blocks = msg.get("blocks")
+            if not isinstance(blocks, list):
+                continue
+            for block in blocks:
+                if not isinstance(block, dict) or block.get("type") != "tool":
+                    continue
+                call_id = block.get("call_id")
+                status = block.get("status")
+                if isinstance(call_id, str) and call_id and isinstance(status, str) and status:
+                    call_status[call_id] = status
+
     tool_results: dict[str, str] = {}
     for msg in api_messages:
         if not isinstance(msg, dict) or msg.get("role") != "tool":
@@ -184,9 +205,12 @@ def extract_file_operations(api_messages: list[dict]) -> tuple[list[str], list[s
             if not isinstance(tc, dict):
                 continue
             call_id = tc.get("id")
-            if not isinstance(call_id, str) or call_id not in tool_results:
+            if not isinstance(call_id, str) or not call_id:
                 continue
-            if not _is_executed_tool_result(tool_results[call_id]):
+            if call_id in call_status:
+                if call_status[call_id] != "completed":
+                    continue
+            elif call_id not in tool_results or not _is_executed_tool_result(tool_results[call_id]):
                 continue
 
             fn = tc.get("function")
@@ -267,7 +291,7 @@ def build_handoff_context_message(
     if body:
         sections.append(body)
     else:
-        sections.append("（上一棒会话未输出文字摘要，请结合下方文件足迹与工作区真实文件核实当前现场。）")
+        sections.append("[源会话未输出文字交接摘要，请结合下方文件足迹与工作区真实文件核实当前现场]")
 
     file_lines: list[str] = []
     if modified_files:
@@ -286,8 +310,8 @@ def build_handoff_context_message(
         f'<handoff_context source_session_id="{source_session_id}">\n'
         f"{inner}\n"
         "</handoff_context>\n\n"
-        "以上为上一棒会话交接的现场状态与摘要；"
-        "如遇摘要未覆盖的细节，请以工作区真实文件与代码为第一事实来源核实，切勿凭摘要猜测。"
+        "以上为源会话（Auto-Handoff）交接摘要与文件操作足迹。"
+        "凡摘要未覆盖或存疑的细节，一律以工作区真实文件与代码为第一事实来源核实。"
     )
 
 
@@ -318,7 +342,7 @@ def create_handoff_session(source: Session, summary_md: str) -> Session:
     title = make_handoff_title(source)
     next_session = Session.create(cfg, title=title)
 
-    modified_files, read_files = extract_file_operations(source.api_messages)
+    modified_files, read_files = extract_file_operations(source.api_messages, source.ui_messages)
     context_text = build_handoff_context_message(
         source.id, summary_md, modified_files, read_files
     )

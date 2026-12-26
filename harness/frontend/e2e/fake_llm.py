@@ -37,7 +37,7 @@ PROVIDER = "FakeProvider"
 def usage_of(prompt: str, after_tool: bool, messages: list[dict] | None = None) -> dict:
     completion = 400
     source = prompt
-    is_handoff = prompt.startswith("[系统提示：上下文水位自动交接]")
+    is_handoff = prompt.startswith("[系统提示：上下文水位自动交接（Auto-Handoff）]")
     if is_handoff and messages:
         for msg in reversed(messages):
             if msg.get("role") == "user":
@@ -266,7 +266,7 @@ class Handler(BaseHTTPRequestHandler):
         slow = re.search(r"\[slow:(\w+)\]", prompt)
         fixture = re.search(r"\[(math|markdown|overflow)\]", prompt)
 
-        if prompt.startswith("[系统提示：上下文水位自动交接]"):
+        if prompt.startswith("[系统提示：上下文水位自动交接（Auto-Handoff）]"):
             self._stream(
                 "content",
                 "## 1. 目标与核心约束\n"

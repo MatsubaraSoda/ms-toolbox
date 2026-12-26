@@ -76,7 +76,7 @@
 | `user` | 每轮调用 `add_user_message()` 追加一条 | `role`, `content` (`str`), `rewind_to` (`int`), `assets` (`list[dict]`, 可选) | `rewind_to` 记录追加前 `api_messages` 的长度；若有图片附件，`assets` 元素为 `{"saved_name": str, "orig_name": str}` |
 | `assistant` | 紧跟每条 `user` 消息一并初始化占位 | `role`, `blocks` (`list[dict]`), `usage` (`dict`, 可选，见 §3.3) | 单轮 Agent 多步循环产生的所有思考、工具调用、正文与中断状态均按序追加进同一个 `blocks` 数组 |
 
-排队消息经 `add_queued_messages(items)` 写入：多条连续 `user` 消息后只接**一个** `assistant` 占位（末尾无任何 block 且无 `usage` 的旧占位会先移除）。这些条目额外带 `client_id`（队列项 `id`）；通知项另带 `kind: "subagent_notification"`、`child_session_id`、`child_title`（投递时的子会话标题快照，旧存档无此字段）、`status`，协议轨中仍是普通 `role: "user"` 文本。后台子会话完工通知即此类条目（`status` 为 `completed` / `max_steps` / `error` / `stopped`，`content` 为 `<subagent_notification …>` 报文，见 kernel.md §3.4）；父子归属只存内存，不写 `meta.json`。无法读取的图片附件在协议轨降级为文字说明。
+排队消息经 `add_queued_messages(items)` 写入：多条连续 `user` 消息后只接**一个** `assistant` 占位（末尾无任何 block 且无 `usage` 的旧占位会先移除）。这些条目额外带 `client_id`（队列项 `id`）；通知项另带 `kind: "subagent_notification"`、`child_session_id`、`child_title`（投递时的子会话标题快照，旧存档无此字段）、`status`，协议轨中仍是普通 `role: "user"` 文本。后台子会话完工通知即此类条目（`status` 为 `completed` / `handoff` / `max_steps` / `error` / `stopped`，`content` 为 `<subagent_notification …>` 报文，见 kernel.md §3.4）；父子归属只存内存，不写 `meta.json`。无法读取的图片附件在协议轨降级为 `[附件读取失败: <orig_name>]`。
 
 ### 3.2 `assistant.blocks` 四类内容块与中断接口契约
 
@@ -94,7 +94,7 @@
 - **`get_interrupt() -> dict | None`**：检查末尾消息是否为 `assistant` 且最后一个 block 为 `type == "interrupt"`，是则返回该字典，否则返回 `None`。
 - **`pop_interrupt() -> dict | None`**：仅在 `get_interrupt()` 非空时弹出末尾中断块并落盘（防止无按钮约束的 Subagent 或 CLI 误删正常正文块）。
 - **放弃恢复自动清理**：`add_user_message()` 在追加新提问开头会自动调用一次 `pop_interrupt()`，收起上一轮未恢复而遗留的旧中断块。
-- **静态预装接力首轮（`Session.seed_closed_turn` 与 `handoff.create_handoff_session`）**：自动交接时在存储层完整克隆原会话 `model`、`provider`、`tools`（拷贝）、`workspace_dir`、`system_prompt`（思考强度 `baseline_effort` 与 `effort` 一步对齐为原会话当前目标 `effort`，原 `baseline_effort == ""` 则均保持 `""`；默认标题生成新默认标题，自定义标题按 `"标题 (2)"` / `"标题 (3)"` 优雅递增无叠罗汉），通过 `seed_closed_turn()` 在双轨预装第 0 条 `user`（`rewind_to: 0`，含 `<handoff_context source_session_id="...">` 与确定性提取的文件足迹）与第 1 条闭合 `assistant` 确认文本并原子落盘，不自动启动运行。
+- **静态预装接力首轮（`Session.seed_closed_turn` 与 `handoff.create_handoff_session`）**：自动交接时在存储层完整克隆原会话 `model`、`provider`、`tools`（拷贝）、`workspace_dir`、`system_prompt`（思考强度 `baseline_effort` 与 `effort` 一步对齐为原会话当前目标 `effort`，原 `baseline_effort == ""` 则均保持 `""`；默认标题生成新默认标题，自定义标题按 `"标题 (2)"` / `"标题 (3)"` 优雅递增无叠罗汉），通过 `extract_file_operations(source.api_messages, source.ui_messages)`（优先依据 `ui_messages` 结构化 `status == "completed"` 判定，缺失映射时回退共享常量）提取文件足迹，经 `seed_closed_turn()` 在双轨预装第 0 条 `user`（`rewind_to: 0`，含 `<handoff_context source_session_id="...">` 与文件足迹）与第 1 条闭合 `assistant` 确认文本并原子落盘，不自动启动运行。
 
 ### 3.3 `assistant.usage` 回合用量
 

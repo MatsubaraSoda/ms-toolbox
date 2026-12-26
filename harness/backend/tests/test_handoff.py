@@ -12,6 +12,7 @@ from websockets.asyncio.server import serve as ws_serve
 from ms_harness import catalog, config, handoff, kernel, llm, queue, webui
 from ms_harness.session import Session, list_sessions, make_default_title
 from ms_harness.tools.subagent import create_subagent_tool
+from ms_harness.tools.utils import TOOL_STOPPED_RESULT, UNCAUGHT_EXCEPTION_PREFIX
 
 
 def _usage(prompt: int, completion: int = 500, cost: float = 0.01) -> dict:
@@ -161,6 +162,8 @@ def test_extract_file_operations_filters_cancelled_invalid_and_caps_at_40():
                 {"id": "c9", "type": "function", "function": {"name": "read", "arguments": '{"path": "src/unclosed.py"}'}},
                 # 执行失败返回“错误：”-> 排除
                 {"id": "c10", "type": "function", "function": {"name": "read", "arguments": '{"path": "src/missing.py"}'}},
+                # 未捕获异常回执 -> 排除
+                {"id": "c12", "type": "function", "function": {"name": "edit", "arguments": '{"path": "src/crash.py"}'}},
                 # 其他工具 -> 忽略
                 {"id": "c11", "type": "function", "function": {"name": "pwsh", "arguments": '{"path": "ignored.py"}'}},
             ],
@@ -170,16 +173,35 @@ def test_extract_file_operations_filters_cancelled_invalid_and_caps_at_40():
         {"role": "tool", "tool_call_id": "c3", "content": json.dumps({"result": "content b"})},
         {"role": "tool", "tool_call_id": "c4", "content": json.dumps({"result": "文件 'src/c.py' 写入成功。"})},
         {"role": "tool", "tool_call_id": "c5", "content": json.dumps({"result": "content b"})},
-        {"role": "tool", "tool_call_id": "c6", "content": json.dumps({"result": "用户手动停止了工具执行"})},
+        {"role": "tool", "tool_call_id": "c6", "content": json.dumps({"result": TOOL_STOPPED_RESULT})},
         {"role": "tool", "tool_call_id": "c7", "content": json.dumps({"result": handoff.HANDOFF_CANCELLED_TOOL_RESULT})},
         {"role": "tool", "tool_call_id": "c8", "content": json.dumps({"result": "ok"})},
         {"role": "tool", "tool_call_id": "c10", "content": json.dumps({"result": "错误：文件 'src/missing.py' 不存在。"})},
+        {"role": "tool", "tool_call_id": "c12", "content": json.dumps({"result": f"{UNCAUGHT_EXCEPTION_PREFIX} 工具 'edit' 抛出 RuntimeError: boom"})},
         {"role": "tool", "tool_call_id": "c11", "content": json.dumps({"result": "ok"})},
     ]
 
     modified, read_only = handoff.extract_file_operations(api_messages)
     assert modified == ["src/a.py", "src/c.py"]
     assert read_only == ["src/b.py"]
+
+    # 传入 ui_messages 时优先以结构化 status == "completed" 为准（完全忽略回执文本内容）
+    ui_messages = [
+        {
+            "role": "assistant",
+            "blocks": [
+                {"type": "tool", "call_id": "c1", "name": "read", "status": "failed", "result": "ok"},
+                {"type": "tool", "call_id": "c2", "name": "edit", "status": "completed", "result": "ok"},
+                {"type": "tool", "call_id": "c3", "name": "read", "status": "cancelled", "result": "ok"},
+                {"type": "tool", "call_id": "c4", "name": "write", "status": "running", "result": ""},
+                {"type": "tool", "call_id": "c5", "name": "read", "status": "completed", "result": "ok"},
+                {"type": "tool", "call_id": "c10", "name": "read", "status": "completed", "result": "错误：文件内容恰好以错误开头"},
+            ],
+        }
+    ]
+    ui_mod, ui_read = handoff.extract_file_operations(api_messages, ui_messages)
+    assert ui_mod == ["src/a.py"]
+    assert ui_read == ["src/b.py", "src/missing.py"]
 
     # 超过 40 条时各自保留最近 40 条
     many_calls = []
