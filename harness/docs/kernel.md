@@ -1,6 +1,6 @@
 # Harness 内核调度与执行循环契约
 
-本文档记录 Harness 内核层（调度中枢 `harness/backend/src/ms_harness/kernel.py` 与单会话执行引擎 `loop.py`）在“LLM OS”同构分层中的职责边界、单会话指令周期、全局活跃进程表与取消信号穿透机制，以及面向各外壳层（Web UI / Subagent / 未来 CLI）的事件广播与中断恢复契约。
+本文档记录 Harness 内核层（调度中枢 `harness/backend/src/ms_harness/kernel.py` 与单会话执行引擎 `loop.py`）在“LLM OS”同构分层中的职责边界、单会话指令周期、全局活跃进程表与取消信号穿透机制，以及面向各外壳层（Web UI / Subagent / 无头 CLI）的事件广播与中断恢复契约。
 
 ---
 
@@ -9,18 +9,18 @@
 系统借鉴操作系统（Kernel & Shells）的设计隐喻，将职责划分为单向依赖的四层，所有会话（Session）在内核中均被视作 **100% 平等的独立进程**：
 
 ```text
-                                      ┌─ Web UI (webui.py)    ：WebSocket 路由 ──➔ 浏览器 DOM / Markdown 实时渲染
+                                      ┌─ Web UI (webui.py)     ：WebSocket 路由 ──➔ 浏览器 DOM / Markdown 实时渲染
                                       │
 [存储层 Storage] ➔ [内核层 Kernel] ───┼─ Subagent (subagent.py)：参数分支路由   ──➔ 提纯最终结论文本汇报给主 Agent
   (session.py)       (kernel.py)      │
-                                      └─ CLI (未来 cli.py)    ：终端输入循环   ──➔ 命令行流式打印
-                                         ▲                                         ▲
-                                         └─────────── [外壳层 Shells] ─────────────┴────── [渲染层 Rendering]
+                                      └─ Headless (headless.py)：task.yaml 路由 ──➔ 纯净输出同构报文与退出码
+                                         ▲                                          ▲
+                                         └──────────── [外壳层 Shells] ─────────────┴────── [渲染层 Rendering]
 ```
 
 1. **存储层（Storage，`session.py`）**：纯粹负责本地持久化与双轨消息维护（`meta.json` / `ui_messages.json` / `api_messages.json`）、附件落盘与 `http_logs/` 留痕，不感知运行态与网络通信。
 2. **内核层（Kernel，`kernel.py` + `loop.py`）**：系统唯一运行中枢，内部按单向依赖拆为两层——`kernel.py` 集中维护全局活跃进程表 `running_tasks`、草稿/重试/监听器总线、队列唤醒与后台归属结算，对外提供统一启停原语；`loop.py` 纯粹负责单会话 ReAct 循环（绝不反向导入 `kernel`，经由 `LoopHooks` 回调与调度层交互）。两层均不感知 WebSocket 报文结构或具体终端 UI。
-3. **外壳层（Shells，`webui.py` / `tools/subagent.py` / 未来 `cli.py`）**：平等的外部交互入口，接收人类或主 Agent 的指令并通过 `kernel` 调度会话执行。
+3. **外壳层（Shells，`webui.py` / `tools/subagent.py` / `headless.py`）**：平等的外部交互入口，接收人类、主 Agent 或自动化任务的指令并通过 `kernel` 调度会话执行。
 4. **渲染层（Rendering）**：附着于各外壳内部，消费标准消息块与流式增量并转化为目标视图形态。
 
 ---
@@ -41,7 +41,7 @@
 
 ### 2.2 核心执行循环（`run_agent_loop`）
 
-单次循环受全局 `config.yaml` 中的 `max_steps` 控制（留空默认 `5`，设为 `0` 则无限循环）。进入主循环发送网络请求前，先读取 `max_steps` 并在工作线程中执行 `build_request(session)`（已纳入主 `CancelledError` 保护范围：若在拉取模态列表等前置校验阶段被手动停止，同样会对称写入 `{"type": "interrupt", "reason": "stopped"}` 并落盘广播）；若 `config.yaml` 损坏或模型名无效，直接写入 `error.txt` 并在 UI 轨追加 `{"type": "interrupt", "reason": "error", "detail": str(e)}` 提前返回（不浪费任何 API 请求）。通过前置校验后，每步严格遵循以下顺序：
+单次循环受全局 `config.yaml` 中的 `max_steps` 控制（默认及留空均为 `0`，即不限制步数；设为正整数则限制单次循环上限）。进入主循环发送网络请求前，先读取 `max_steps` 并在工作线程中执行 `build_request(session)`（已纳入主 `CancelledError` 保护范围：若在拉取模态列表等前置校验阶段被手动停止，同样会对称写入 `{"type": "interrupt", "reason": "stopped"}` 并落盘广播）；若 `config.yaml` 损坏或模型名无效，直接写入 `error.txt` 并在 UI 轨追加 `{"type": "interrupt", "reason": "error", "detail": str(e)}` 提前返回（不浪费任何 API 请求）。通过前置校验后，每步严格遵循以下顺序：
 
 请求超时（连接 15s、读取/有效非心跳数据帧间隔 180s——流式主协程对 `queue.get()` 施加 `asyncio.wait_for` 超时，防止上游持续发送 `: OPENROUTER PROCESSING` 等空心跳无限续命）或流式响应提前 EOF（未收到 `data: [DONE]`、无 `error` 且无 `finish_reason`）时 `fetch_llm()` 抛异常，半截回复不落盘，按下述异常流程按瞬态故障处理（见 §2.3）。无论是流式有效数据超时还是用户主动 `Stop` 取消，`_fetch_stream()` 的 `finally` 都会立即置位 `stop_event`（`iter_sse_chunks` 每行开头优先检查，早于空行与心跳过滤）并对底层响应执行 TCP `shutdown(SHUT_RDWR)` + `response.close()`，秒级释放上游 `in-flight` 连接与额度。
 
@@ -90,7 +90,7 @@
 | 函数 | 调用方式 | 适用外壳 | 行为说明 |
 | --- | --- | --- | --- |
 | `kernel.start(session)` | 同步调用（返回 `Task`） | `webui.py` | 创建后台协程任务立即登记入 `running_tasks` 并挂载 `add_done_callback` 兜底清理，非阻塞返回 |
-| `await kernel.run(session)` | 异步 `await` | `subagent.py` / 未来 `cli.py` | 内部调用 `start(session)` 并等待会话彻底静默（含续跑与后台子任务汇总，见 §3.4）；若外层父任务被取消，自动将取消信号向下穿透给子任务 |
+| `await kernel.run(session)` | 异步 `await` | `subagent.py` / `headless.py` | 内部调用 `start(session)` 并等待会话彻底静默（含续跑与后台子任务汇总，见 §3.4）；若外层父任务被取消，自动将取消信号向下穿透给子任务 |
 | `kernel.stop(session_id)` | 同步调用 | `webui.py` | 对 `running_tasks[session_id]` 调用 `task.cancel()` 发送取消信号；目标空闲但正被同步等待时，补记 `stopped` 中断并结束该等待（不取消其后台后代） |
 
 取消信号的穿透与隔离遵循以下契约：
@@ -175,8 +175,8 @@
 
 依托 `Session.get_interrupt()`、`Session.pop_interrupt()`（仅当末尾确为 `interrupt` 块时才安全弹出）以及 `Session.add_user_message()`（追加新消息前自动调用 `pop_interrupt()` 清理遗留中断块），所有外壳共享完全一致的状态转换逻辑：
 
-| 场景 | Web UI（图形交互） | Subagent 工具（参数驱动） | 未来 CLI（命令交互） |
+| 场景 | Web UI（图形交互） | Subagent 工具（参数驱动） | 无头 CLI（`headless.py`） |
 | --- | --- | --- | --- |
-| **循环结束检查** | 末尾为 `interrupt` 时渲染提示框（`handoff` 展示接力新会话 `next_session_id` 跳转引导；其余展示「继续执行 / 点击重试」） | `get_interrupt()` 为 `None` 提取末尾 `text` 汇报；`handoff` 保留交接正文并附 `next_session_id` 接棒指引；其余返回对应 `status` 与续跑指引 | `get_interrupt()` 非空时打印中断原因（`handoff` 提示切换 `next_session_id`，其余提示 `/continue`） |
-| **原地恢复继续** | 点击按钮 ➔ `kernel.continue_session(session)`（`handoff` 且空队列时拒绝） | `session_id` 非空且 `prompt=""` ➔ `handoff` 幂等返回交接结果不启动；其余中断 `pop_interrupt()` 后启动；无中断直接返回结果 | 输入 `/continue` ➔ 校验 `get_interrupt()` 后 `pop_interrupt()` ➔ `await kernel.run(session)` |
-| **放弃恢复直接提问** | 输入框发新消息 ➔ `kernel.submit`（吸纳时自动清旧中断） | `session_id` 与 `prompt` 均非空 ➔ `add_user_message`（自动清旧中断）➔ `await kernel.run(session)` | 直接输入新文本 ➔ `add_user_message`（自动清旧中断）➔ `await kernel.run(session)` |
+| **循环结束检查** | 末尾为 `interrupt` 时渲染提示框（`handoff` 展示接力新会话 `next_session_id` 跳转引导；其余展示「继续执行 / 点击重试」） | `get_interrupt()` 为 `None` 提取末尾 `text` 汇报；`handoff` 保留交接正文并附 `next_session_id` 接棒指引；其余返回对应 `status` 与续跑指引 | 复用 `format_subagent_result(Session.load(id))` 输出完全一致的两行头 + Markdown 正文（`status: error` 退出码 `1`，其余 `0`） |
+| **原地恢复继续** | 点击按钮 ➔ `kernel.continue_session(session)`（`handoff` 且空队列时拒绝） | `session_id` 非空且 `prompt=""` ➔ `handoff` 幂等返回交接结果不启动；其余中断 `pop_interrupt()` 后启动；无中断直接返回结果 | `session_id` 非空且 `prompt` 为空 ➔ `_is_finished` 为真时幂等返回；其余 `pop_interrupt()` 后 `await kernel.run(session)` |
+| **放弃恢复直接提问** | 输入框发新消息 ➔ `kernel.submit`（吸纳时自动清旧中断） | `session_id` 与 `prompt` 均非空 ➔ `add_user_message`（自动清旧中断）➔ `await kernel.run(session)` | `session_id` 与 `prompt` 均非空 ➔ `add_user_message`（自动清旧中断）➔ `await kernel.run(session)` |

@@ -58,7 +58,7 @@ DEFAULT_HANDOFF_TOKENS = 256000
 
 DEFAULT_HARNESS_CONFIG_YAML = """
 port: 8000
-max_steps: 5
+max_steps: 0
 handoff_tokens: 256000
 stream: true
 shell_max_output_chars: 50000

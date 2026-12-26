@@ -525,7 +525,7 @@ async def run_agent_loop(
         # 校验不通过则直接记录 error 中断并提前返回，不浪费 API 请求
         try:
             raw_steps = get_harness_config().get("max_steps")
-            max_steps = 5 if raw_steps in (None, "") else int(raw_steps)
+            max_steps = 0 if raw_steps in (None, "") else int(raw_steps)
             request_base, tool_map, supports_image = await asyncio.to_thread(build_request, session)
         except Exception as e:
             err = traceback.format_exc()

@@ -30,9 +30,15 @@ npm run build
 cd ../backend
 uv tool install -e .
 
-# 3. 启动本地服务（默认 http://localhost:8000）
+# 3. 查看帮助与 task.yaml 模板（不启动 Web 服务）
 msh
-msh --port 8080
+
+# 4. 启动本地 Web UI（默认 http://localhost:8000；亦兼容旧版 msh --port 8080）
+msh --webui
+msh --webui 8080
+
+# 5. 无头模式执行 YAML 任务（仅向 stdout 输出与 subagent 同构的标准报文）
+msh --task task.yaml
 ```
 
 ## 开发、构建与测试速查
@@ -68,4 +74,5 @@ npx playwright test            # 全量单元测试 + 离线浏览器 E2E（需�
 | **[会话存档与双轨消息契约](docs/session.md)** | `sessions/` 三件套文件布局、`meta.json` / `ui_messages.json` / `api_messages.json` 契约与 `rewind` 回溯 |
 | **[工具开发与接入契约](docs/tools.md)** | 6 原语扁平架构、Google Docstring Schema 解析、`ToolResult` / `ToolError` 与各类工具实现规范 |
 | **[HTTP + WebSocket 通信协议契约](docs/protocol.md)** | `webui.py` 单端口静态托管、访问安全边界与前后端 WebSocket 全量消息类型定义 |
+| **[无头 CLI 契约](docs/headless.md)** | `msh --webui` / `msh --task` 入口规范、`task.yaml` 白名单校验、同构报文格式与 `0/1/2` 退出码 |
 | **[前端架构与视图规范](docs/frontend.md)** | `harness/frontend` 单向数据流、状态约定、流式渲染与设置面板规范、离线 E2E 验收体系 |

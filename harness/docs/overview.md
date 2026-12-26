@@ -5,14 +5,20 @@
 ## 快速启动
 
 ```bash
-# 使用 config.yaml 中的默认端口（8000）启动
+# 查看命令行帮助、退出码说明与完整 task.yaml 模板（不启动 Web 服务）
 msh
 
-# 临时指定其他端口启动
-msh --port 8080
+# 使用 config.yaml 中的默认端口（8000）启动 Web UI
+msh --webui
+
+# 临时指定其他端口启动 Web UI（亦兼容旧版 msh --port 8080）
+msh --webui 8080
+
+# 无头模式执行 YAML 任务（仅向 stdout 输出与 subagent 同构的标准报文）
+msh --task task.yaml
 ```
 
-启动后在浏览器访问终端输出的本地地址（默认 `http://localhost:8000`）即可打开交互界面。
+启动 Web UI 后在浏览器访问终端输出的本地地址（默认 `http://localhost:8000`）即可打开交互界面；无头模式详细契约见 [无头 CLI 契约](./headless.md)。
 
 ## 配置说明
 
@@ -28,8 +34,8 @@ msh --port 8080
 `config.yaml` 配置项如下：
 
 ```yaml
-port: 8000                                # 默认监听端口（可通过命令行 --port 覆盖）
-max_steps: 5                              # 单次最大循环步数（留空默认 5，设为 0 则无限循环）
+port: 8000                                # 默认监听端口（可通过命令行 --webui / --port 覆盖）
+max_steps: 0                              # 单次最大循环步数（留空默认 0，即不限步数；设为正整数限制单次循环上限）
 handoff_tokens: 256000                    # 自动上下文交接水位基线（默认 256000，设为 0 关闭；遇 OpenRouter 涨价悬崖按 85%、小窗口按 80% 自动收紧）
 stream: true                              # 是否启用流式输出（启动时读取一次，留空默认 true；设为 false 则等待完整响应后一次性渲染）
 shell_max_output_chars: 50000             # `shell` 工具单次返回的最大字符数（留空默认 50000）
@@ -105,7 +111,9 @@ url: https://openrouter.ai/api/v1/chat/completions
 - **`handoff.py`（硅碳同构自动会话接力核心）**
   实现智能生效水位计算（`compute_effective_handoff_limit`：结合 `handoff_tokens`、`catalog.peek_pricing_cliff` 的 `85%` 与 `catalog.peek_context_length` 的 `80%`）、越线续聊防死循环棘轮（`compute_active_handoff_limit`）、确定性 `read`/`write`/`edit` 文件足迹提取（`extract_file_operations`），以及花费 `$0` 静态克隆预装首轮闭合交接上下文的 `create_handoff_session()`。
 - **`main.py`（极简命令行入口）**
-  解析 `--port` 命令行参数并按需启动 `webui.start_webui(port)`。
+  解析 `--webui [PORT]`、`--port <PORT>`（兼容保留）与 `--task <task.yaml>` 命令行参数；无参空敲或 `-h/--help` 直接打印自解释帮助与 `task.yaml` 标准模板（不启动 Web 服务），按需分发至 `webui.start_webui(port)` 或 `headless.run_task_file(path)`。
+- **`headless.py`（同构无头 CLI 任务执行器）**
+  与 `tools/subagent.py` 完全同构（直接复用报文格式化、头部解析、会话查找、完结判定与预检函数）。使用 `ruamel.yaml` 严格校验 `task.yaml` 白名单、8 档 `effort`、`tools` 与 `workspace_dir`，在屏蔽内部日志输出的前提下驱动 `kernel.run(session)`，仅向 `stdout` 输出唯一一份标准报文并映射 `0/1/2` 退出码（契约见 [无头 CLI 契约](./headless.md)）。
 - **`kernel.py`（全局多会话调度中枢）**
   系统唯一运行中枢（详细调度原语、取消穿透与状态广播见 [内核调度与执行循环契约](./kernel.md)）。集中维护全局活跃进程表 `running_tasks`、流式草稿/序号、重试状态、监听器总线、队列唤醒、后台子会话归属结算与 `start`/`stop`/`run` 取消穿透，并通过 `LoopHooks` 驱动 `loop.py`（薄导出 `build_request` 与 `run_agent_loop`）。
 - **`loop.py`（单会话 ReAct 执行引擎）**
@@ -139,7 +147,7 @@ url: https://openrouter.ai/api/v1/chat/completions
 
 ## 架构契约文档
 
-针对各层边界的数据结构与扩展规范，`harness/docs/` 目录下提供了五份专项契约文档供迭代开发时查阅：
+针对各层边界的数据结构与扩展规范，`harness/docs/` 目录下提供了六份专项契约文档供迭代开发时查阅：
 
 | 文档 | 核心内容 |
 | --- | --- |
@@ -147,4 +155,5 @@ url: https://openrouter.ai/api/v1/chat/completions
 | **[会话存档与双轨消息契约](./session.md)** | `sessions/` 三件套（`meta` / `ui_messages` / `api_messages`）与 `shell_outputs/` 输出目录结构、四类内容块、上游协议兼容写入约定及 `rewind_to` 双轨锚点回溯 |
 | **[工具开发与接入契约](./tools.md)** | 6 原语扁平架构、Google Docstring 自动 Schema 解析、`ToolResult` 双字段契约、`HostFS` 文件三原语、`shell` 环境变量传参与落盘规范及 `subagent` 懒加载手册契约 |
 | **[HTTP + WebSocket 通信协议契约](./protocol.md)** | `webui.py` 单端口托管与内核挂载、静态资源与会话附件访问边界、WebSocket 三类消息协议 |
+| **[无头 CLI 契约](./headless.md)** | `msh --webui` / `msh --task` 入口用法、`task.yaml` 白名单校验、与 `subagent` 同构的四分支 + `status_only` 路由、纯净输出与 `0/1/2` 退出码 |
 | **[前端架构与视图规范](./frontend.md)** | `harness/frontend` 单向数据流、状态约定、消息流与设置面板视图规范、E2E 离线验收体系 |
