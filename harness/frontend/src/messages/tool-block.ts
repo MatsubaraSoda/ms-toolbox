@@ -7,6 +7,7 @@ import {
   FileText,
   Globe,
   LoaderCircle,
+  Puzzle,
   Search,
   SquareTerminal,
   Terminal,
@@ -37,6 +38,7 @@ const BUILTIN_TOOLS: Record<BuiltinToolName, ToolMeta> = {
   web_search: { icon: Search, verb: "搜索", drafting: "正在生成搜索词" },
   web_fetch: { icon: Globe, verb: "获取网页", drafting: "正在解析目标网页" },
   subagent: { icon: Bot, verb: "委派任务", drafting: "正在撰写委派指令" },
+  skill: { icon: Puzzle, verb: "查阅技能", drafting: "正在准备查阅技能" },
 };
 
 const FALLBACK_TOOL: ToolMeta = {
@@ -126,6 +128,7 @@ const TARGET_KEYS: Record<BuiltinToolName, string[]> = {
   web_search: ["query"],
   web_fetch: ["url"],
   subagent: ["title", "prompt", "session_id"],
+  skill: ["name"],
 };
 
 const FALLBACK_TARGET_KEYS = ["path", "command", "query", "url"];
@@ -138,7 +141,7 @@ export function getToolTarget(block: ToolBlock, titleOf?: TitleLookup): string {
   if (block.status === "streaming") {
     for (const key of keys) {
       const value = extractPartialStringField(block.argsText ?? "", key);
-      if (value) return value;
+      if (value.trim().length > 0) return value;
     }
     return fallback;
   }
@@ -149,7 +152,7 @@ export function getToolTarget(block: ToolBlock, titleOf?: TitleLookup): string {
   }
   for (const key of keys) {
     const value = block.args[key];
-    if (typeof value === "string" && value.length > 0) {
+    if (typeof value === "string" && value.trim().length > 0) {
       return value;
     }
   }

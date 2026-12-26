@@ -1,21 +1,21 @@
 # Harness 工具开发与接入契约
 
-本文档记录 Harness 内置工具的扁平化架构边界、同步/异步双模函数签名、Google Docstring 自动 Schema 解析规则、`ToolResult` 双字段返回契约，以及文件系统三原语（`read` / `write` / `edit`）、双轨互斥终端（`pwsh` / `bash`）、联网检索（`web_search` / `web_fetch`）与子会话编排（`subagent`）的实现规范。
+本文档记录 Harness 内置工具的扁平化架构边界、同步/异步双模函数签名、Google Docstring 自动 Schema 解析规则、`ToolResult` 双字段返回契约，以及文件系统三原语（`read` / `write` / `edit`）、双轨互斥终端（`pwsh` / `bash`）、联网检索（`web_search` / `web_fetch`）、子会话编排（`subagent`）与插件插槽（`skill`）的实现规范。
 
 ---
 
-## 1. 极简 8 原语架构边界与函数签名约定
+## 1. 极简内置原语架构边界与函数签名约定
 
 ### 1.1 全面扁平化与扩展边界铁律
 
-受 **Pi Agent** 与 **FreeHand** 启发，Harness 彻底取消“工具组（Tool Group）”概念，内置工具固定封顶为 **8 个独立一等原语**（`BUILTIN_TOOLS`）：
+受 **Pi Agent** 与 **FreeHand** 启发，Harness 彻底取消“工具组（Tool Group）”概念，内置工具为独立一等原语（`BUILTIN_TOOLS`，当前过渡期含 `web_search` / `web_fetch` 共 **9 个**）：
 
 1. **环境自适应的文件系统三原语**：`read`、`write`、`edit`
 2. **互斥的双轨终端原语**：`pwsh`（Windows 宿主机）、`bash`（Linux Docker 容器）
-3. **环境无关的网络与编排原语**：`web_search`、`web_fetch`、`subagent`
+3. **环境无关的网络、编排与扩展原语**：`web_search`、`web_fetch`、`subagent`、`skill`
 
 - **独立挂载与无包袱忽略**：每个工具在 `agents.yaml`、Web UI 右侧边栏及 `subagent(..., tools=[...])` 中逐一独立开关；`build_tools()` 遇到不在 `BUILTIN_TOOLS` 中的未知或旧配置名称（如历史上的 `base`、`image`、`powershell`）直接静默忽略并保持去重顺序。
-- **扩展边界**：内置工具表不再扩充垂直领域工具；未来任何新增垂直能力一律通过 **Skills** 或 **MCP** 接入。
+- **扩展边界**：内置工具表不再扩充垂直领域工具；未来任何新增垂直能力一律通过 **`skill`** 插槽（外部 Skill / CLI 桥接）接入。
 
 ### 1.2 同步 / 异步双模与上下文闭包注入
 
@@ -64,6 +64,7 @@ async def pwsh(command: str, timeout: int = 30) -> str:
   - `read` / `write` / `edit`：所有 `错误：…` 分支（`read` 对不支持图像模型的 `[图片已省略：…]` 提示不算失败）；
   - `pwsh` / `bash`：启动失败、超时、前台命令 `exit_code != 0`（文本格式不变）、`bash` 后台启动失败；
   - `web_search` / `web_fetch`：配置缺失、不支持的 provider、HTTP / 网络错误、抓取失败；
+  - `skill`：`skills_dir` 未配置或不存在、非法技能名（路径穿越 / 非单纯一级子目录名）、目标技能缺失（附可用清单提示）、`SKILL.md` 读取失败或路径越界；
   - `subagent`：所有前置校验拒绝（统一剥离内层重复 `错误：` 后输出 `错误：子会话未启动（前置校验未通过）：…`），以及回执 `status: error`（查阅手册、`completed`、`handoff`、`async_launched`、`queued`、`running`、`stopped`、`max_steps` 不算失败）。
 - **系统元提示统一采用半角方括号 `[...]`**：模态省略（`[图片已省略：…]`）、附件溯源与读取失败降级（`[附件: …]`、`[附件读取失败: …]`）、分页与正文截断以及子会话状态说明均统一使用 `[...]` 包裹。
 - **非预期的代码异常（`loop.py` 兜底捕获）**：若工具函数内部抛出未捕获异常，`loop.py` 将完整堆栈落盘至 `session.save_error(full_tb)`（`error.txt`），同时经 `_format_compact_traceback()` 过滤最外层调度帧并裁剪中间栈帧（超过 6 帧仅留前 2 后 4、全文上限 2400 字符），以 `UNCAUGHT_EXCEPTION_PREFIX` 开头回传精简堆栈与弹性处理指引（区分参数错误与工具内部缺陷：不阻塞主线时可改用其他途径继续并在最终回复中附带说明，仅主线受阻时中止并向调用方上报摘要）。
@@ -139,7 +140,7 @@ async def pwsh(command: str, timeout: int = 30) -> str:
    - 模型 ID、支持模态（对不支持 `"image"` 的纯文本模型显式提示勿派看图任务）、上下文窗口（如 `1.05M` / `1M` / `200K`）与配置的 `provider`；
    - 真实单价（`$/1M`，优先取匹配 `provider` 端点的折扣价如 `google-ai-studio/flex`，未命中或失败时静默回退顶层模型价），若存在 `pricing.overrides[].min_prompt_tokens` 长上下文涨价悬崖则紧跟警示（如 `⚠️ >272K 涨至 In $16.00 / Out $60.00`）；
    - 自定义 `note` 与精简后的官方 `description`（去 Markdown / URL 噪音，截断在 160 字符以内）；
-   - 若处于离线环境或非 OpenRouter 渠道，100% 优雅回退为基础展示，绝不报错或阻塞主事件循环；同时输出 `format_tools_doc()` 提取的 8 工具职责清单、终端互斥与文件系统跟随规则、**跨环境工作区相对路径交接铁律**以及调用模式与前后台速查。
+   - 若处于离线环境或非 OpenRouter 渠道，100% 优雅回退为基础展示，绝不报错或阻塞主事件循环；同时输出 `format_tools_doc()` 提取的内置工具职责清单、终端互斥与文件系统跟随规则、**跨环境工作区相对路径交接铁律**以及调用模式与前后台速查。
 3. **四分支路由、独立容器隔离与类 HTTP 报文回传**：
    - 根据入参路由为：**查阅手册**（全空参）、**新建会话**（`session_id` 空 + `prompt` + `model`）、**多轮追问**（已有 `session_id` + 非空 `prompt`）或**中断续跑**（已有 `session_id` + 空 `prompt`；对已正常完成且无排队/后台子任务的会话，以及停在 `reason="handoff"` 的已交接原会话，均直接幂等返回结果、无任何写入；其余中断则继续运行以恢复或消费队列）。
    - 子会话拥有独立的 `child_session_id` 与专属容器 `msh-{child_session_id}`，与主会话环境互不干扰；多轮唤醒时若移除了 `"bash"` 或工作区变更，自动调用 `stop_container(child_session_id)` 回收闲置容器。
@@ -149,7 +150,7 @@ async def pwsh(command: str, timeout: int = 30) -> str:
    | 调用 | 目标状态 | 行为 |
    | --- | --- | --- |
    | 任意带 `session_id` 的执行调用 | 自身，或沿同步等待链 / 后台归属链的祖先 | 拒绝（防环路与死锁） |
-   | `status_only=True` | 任意（须已存在） | 只读：运行中返回 `running` + 正在生成参数的工具名 / 草稿 / 当前工具单行紧凑参数摘要（换行折叠且 120 字符安全截断：`read` 含 `path`/`offset`/`limit`、`write` 含 `path`/字符数、`edit` 含 `path`、`pwsh`/`bash` 含 `command`/`background`/`timeout`、`web_search` 含 `query`、`web_fetch` 含 `url`、`subagent` 含 `status_only`/`manual`/`session_id`/`title`/`prompt`/`model`/`bg=True`，格式为 `[正在执行工具] <name>: <summary>`）/ 最近正文摘要；空闲返回真实状态与结论。忽略其他参数，不启动、不弹中断、不改归属 |
+   | `status_only=True` | 任意（须已存在） | 只读：运行中返回 `running` + 正在生成参数的工具名 / 草稿 / 当前工具单行紧凑参数摘要（换行折叠且 120 字符安全截断：`read` 含 `path`/`offset`/`limit`、`write` 含 `path`/字符数、`edit` 含 `path`、`pwsh`/`bash` 含 `command`/`background`/`timeout`、`web_search` 含 `query`、`web_fetch` 含 `url`、`skill` 显示 `skill()` 或 `skill(<name>)`、`subagent` 含 `status_only`/`manual`/`session_id`/`title`/`prompt`/`model`/`bg=True`，格式为 `[正在执行工具] <name>: <summary>`）/ 最近正文摘要；空闲返回真实状态与结论。忽略其他参数，不启动、不弹中断、不改归属 |
    | 空 `prompt` | 空闲且已完结（无中断+无队列+无后台子任务，或停在 `handoff` 中断） | 幂等直接返回结果（`handoff` 提示唤醒 `next_session_id` 或传非空 `prompt`） |
    | `run_in_background=True` | 空闲（新建 / 追问 / 续跑） | 先用 `build_request` 校验（失败则不落盘、不启动），再启动并返回 `async_launched` |
    | `run_in_background=True` + `prompt` | 忙碌 | `prompt` 以 `kind="user"` 入子会话队列，归属改挂当前会话，返回 `queued`；`tools` / `system_prompt` / `title` 不生效 |
@@ -159,11 +160,20 @@ async def pwsh(command: str, timeout: int = 30) -> str:
 
    “忙碌”指运行中，或正被某调用方同步等待。
 
+### 3.5 `skill` 插件插槽工具契约（`tools/skill.py`）
+
+`skill(name="")` 是面向外部技能扩展包的统一内置入口，采用**单一全局 `skills_dir` + 策略 B 静态范畴锚点 + 两跳渐进自省**设计（会话中途增删 Skill 热生效，且绝不动态改写工具 Schema 以 100% 保护 Prompt Cache）：
+
+1. **单一全局大本营（`_get_skill_roots(cfg)`）**：仅读取 `config.yaml` 中配置的全局 `skills_dir`（为空则返回 `[]`），绝不扫描任何项目工作区下的隐式 `.skills` 目录；兼容目录软链接与 Windows Junction。
+2. **静态范畴锚点 Docstring**：首句固定列明外部技能覆盖范畴（联网搜索与网页抓取、领域知识库、批处理与专用工作流等），`name` 标注为 `optional`（`required: []`），消除中小模型发现盲区同时支持无参调用。
+3. **第 1 跳（空参 `skill()`，目录自省）**：未配置或目录不存在时返回 `ToolError`；实时扫描一级非隐藏子目录中含 `SKILL.md` 的目录，用 `ruamel.yaml` 的 `YAML(typ="safe")` 解析顶部 frontmatter（`--- ... ---`）并将 `description` 压平为单行（缺失或 YAML 损坏时容错回退正文首段非空文本，不崩溃）；清单始终以**实际子目录文件夹名**为权威标识符（按目录名排序），空目录返回明确提示文本。
+4. **第 2 跳（带参 `skill(name="...")`，加载全文）**：严格拒绝包含 `/`、`\`、`..`、`:`、`\x00`、隐藏前缀 `.` 或非单纯一级子目录名的非法 `name`，并确保 `SKILL.md` 解析后未越出所在 `skill_dir`（允许 `skill_dir` 本身为目录软链接 / Junction）；未命中时返回 `ToolError` 并附上当前可用技能名列表以便一轮自纠；命中后返回以正斜杠 `skill_dir.resolve().as_posix()` 为定位头的 `# Skill: <name>\nskill_dir: <posix_path>\n\n<SKILL.md 完整内容>`，随后模型按指南借用终端或 `read` 工具执行。
+
 ---
 
 ## 4. 内置原语调整对齐清单（维护参考）
 
-日常扩展垂直能力请优先通过 **Skills** 或 **MCP** 实现，保持 8 个内置原语稳定。若未来确需调整内置原语本身，按序对齐以下 4 处即可：
+日常扩展垂直能力请优先通过 **`skill`** 插槽实现，保持内置原语稳定。若未来确需调整内置原语本身，按序对齐以下 4 处即可：
 
 1. **工具实现模块（`harness/backend/src/ms_harness/tools/<module>.py`）**：编写带规范 Google Docstring 的函数及闭包工厂函数。
 2. **工具注册表与组装闸门（`harness/backend/src/ms_harness/tools/__init__.py`）**：同步更新 `BUILTIN_TOOLS`（若属终端工具则同步更新 `SHELL_TOOLS`）、`format_tools_doc()` 与 `build_tools()`（`subagent` 空参手册的工具清单会自动随之更新）。

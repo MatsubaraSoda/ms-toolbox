@@ -55,11 +55,12 @@ test("新建会话：回执后清空 #draft，保留发送后的新输入", () =
   expect(created.pending[0].sessionId).toBe("a");
 });
 
-test("8 个内置工具的摘要键", () => {
+test("内置工具的摘要键", () => {
   const cases: [string, Record<string, unknown>, string][] = [
     ["read", { path: "p" }, "p"], ["write", { path: "p", content: "c" }, "p"], ["edit", { path: "p" }, "p"],
     ["pwsh", { command: "c" }, "c"], ["bash", { command: "c" }, "c"], ["web_search", { query: "q" }, "q"],
     ["web_fetch", { url: "u" }, "u"], ["subagent", { prompt: "do", title: "t" }, "t"], ["subagent", { session_id: "s" }, "s"],
+    ["skill", { name: "tavily" }, "tavily"], ["skill", { name: "" }, ""], ["skill", { name: "   " }, ""], ["skill", {}, ""],
   ];
   for (const [name, args, target] of cases) {
     expect(getToolTarget({ type: "tool", name, args, status: "completed" })).toBe(target);

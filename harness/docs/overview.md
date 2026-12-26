@@ -34,7 +34,7 @@ handoff_tokens: 256000                    # 自动上下文交接水位基线（
 stream: true                              # 是否启用流式输出（启动时读取一次，留空默认 true；设为 false 则等待完整响应后一次性渲染）
 shell_max_output_chars: 50000             # Shell 类工具（pwsh / bash）单次返回的最大字符数（留空默认 50000）
 docker_image: msh-image                   # Docker 沙箱容器镜像（如自定义镜像或 nikolaik/python-nodejs:python3.12-nodejs26）
-skills_dir: D:/path/to/skills             # 全局 Skills 目录（可选，启动容器时读写挂载至 /skills）
+skills_dir: D:/path/to/skills             # 单一全局 Skills 目录（可选，供 skill 工具扫描加载；bash 容器同时读写挂载至 /skills）
 api_key: sk-or-v1-xxx                     # API Key
 url: https://openrouter.ai/api/v1/chat/completions
 web_provider: tavily                      # 联网工具提供商（目前支持 tavily）
@@ -75,7 +75,7 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web_se
 
 ## 主要特性
 
-- **极简 8 工具扁平架构与双轨环境跟随**：全面取消工具组概念，收敛固定为 8 个独立一等原语（`read`、`write`、`edit`、`pwsh`、`bash`、`web_search`、`web_fetch`、`subagent`），未来新增垂直能力一律通过 Skills 或 MCP 扩展。同一会话最多启用一种终端工具（Windows 宿主机 `pwsh` 与 Linux 隔离容器 `bash` 互斥）；文件系统三原语 `read` / `write` / `edit` 不设人为路径栅栏，自动跟随当前会话是否启用 `bash` 切换至容器内部（`ContainerFS`）或宿主机（`HostFS`）。
+- **极简扁平内置工具架构与双轨环境跟随**：全面取消工具组概念，内置独立一等原语（当前过渡期含 `web_search` / `web_fetch` 共 9 个：`read`、`write`、`edit`、`pwsh`、`bash`、`web_search`、`web_fetch`、`subagent`、`skill`），未来新增垂直能力一律通过 **`skill`** 插件插槽扩展。同一会话最多启用一种终端工具（Windows 宿主机 `pwsh` 与 Linux 隔离容器 `bash` 互斥）；文件系统三原语 `read` / `write` / `edit` 不设人为路径栅栏，自动跟随当前会话是否启用 `bash` 切换至容器内部（`ContainerFS`）或宿主机（`HostFS`）。
 - **多会话并发、空参懒加载手册与跨环境 Subagent 编排**：所有会话均由内核全局活跃进程表统一托管；`subagent` 工具采用极简纯静态常驻 Schema（100% 保护主会话 KV 缓存），支持前台同步与后台异步（`run_in_background=True`，完工自动通知、停止父会话不受影响）两种模式，首次调用可通过空参 `subagent()` 动态获取完整使用手册（自动标注各可用模型支持的多模态能力、终端互斥规则与跨环境工作区相对路径交接规范）。主会话与子会话可各自运行在不同的终端环境中，派生的子会话实时浮现在左侧边栏，支持随时点开围观流式推理或人工无缝接管。
 - **流式输出、思考强度切换与富文本渲染**：支持模型思考链（`reasoning`）与正文的 SSE 实时流式输出（可通过 `stream` 配置切换），支持配置思考强度（`effort`）顶层基线并通过 `configuration_update` 在不破坏前缀 KV 缓存的前提下中途变档；内置本地 `markdown-it` 与 `MathJax 4`，支持折叠查看思考过程与工具调用详情，支持离线渲染 LaTeX 数学公式。
 - **多模态图片读取与双层降级保护**：支持选择本地图片、剪贴板粘贴截图，以及通过 `read` 工具按文件头二进制魔数直接读取 PNG / JPEG / GIF / WEBP / BMP 光栅图片（纯内存等比缩放至 `1568x1568` WebP 回传）；同时基于 OpenRouter `/api/v1/models` 缓存精确识别当前模型模态能力，对纯文本模型提供双层保护（`read` 工具内温和提示省略画面 + 请求发送前内存副本动态替换历史图片块），确保会话中途切换纯文本模型绝不触发 `400` 报错，切回视觉模型时历史图片依然完好。
@@ -84,7 +84,7 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web_se
 
 ## 内置工具
 
-右侧边栏与 `agents.yaml` / `subagent` 支持按会话逐一独立勾选以下 8 个内置原语（其中 `pwsh` 与 `bash` 二选一互斥）：
+右侧边栏与 `agents.yaml` / `subagent` 支持按会话逐一独立勾选以下 9 个内置原语（其中 `pwsh` 与 `bash` 二选一互斥）：
 
 | 工具名 | 作用域 / 环境 | 说明 |
 | --- | --- | --- |
@@ -96,6 +96,7 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web_se
 | `web_search` | 宿主进程（与终端环境无关） | 在互联网上搜索关键词，返回相关网页的标题、链接与摘要（JSON 数组格式） |
 | `web_fetch` | 宿主进程（与终端环境无关） | 读取并提取指定 URL 网页的正文内容（Markdown 格式） |
 | `subagent` | 独立子会话编排 | 创建或唤醒独立子会话执行子任务（支持纯空参 `subagent()` 懒加载完整手册、新建会话、多轮追问与中断续跑、后台异步运行与只读状态查询；子会话可独立选择自身运行环境并通过共享工作区相对路径交接文件），仅提纯最终结论带回当前对话 |
+| `skill` | 宿主进程（单一全局 `skills_dir`） | 发现并加载外部技能扩展包（两跳渐进自省：空参列出已安装技能清单，带参返回目标 `SKILL.md` 全文与正斜杠 `skill_dir` 绝对路径，兼容目录软链接 / Windows Junction，固定静态范畴描述保护 Prompt Cache） |
 
 > 环境前提：启用 `bash` 需本机安装并运行 Docker，并在 `config.yaml` 中填写 `docker_image`，首次使用前建议先构建或 `docker pull` 预拉取镜像，避免首次调用工具时因下载镜像导致超时；启用 `pwsh` 需在 Windows 宿主机安装 PowerShell 7（确保 `pwsh` 已加入系统 `PATH`）。
 
@@ -129,14 +130,15 @@ web_api_key: tvly-xxx                     # 联网工具 API Key（启用 web_se
   向上游屏蔽流式与非流式接口差异，对外统一提供 `fetch_llm(request_body, on_delta)`（流式时经 `StreamAssembler` 拼装响应并回调思考、正文与工具调用增量；连接超时 15s、有效数据帧超时 180s——空行与 `: OPENROUTER PROCESSING` 心跳不重置超时；主动取消或超时退出时在 `iter_sse_chunks` 与 `finally` 立即对底层套接字执行 `shutdown(SHUT_RDWR)` + `response.close()` 释放上游连接；提前断开且无结束标志时抛 `ConnectionError`）与历史图片内存降级函数 `strip_unsupported_images()`。
 - **`session.py`（纯同步会话存档管理）**
   不依赖异步事件循环与网络通信，纯粹负责本地 `sessions/{session_id}/` 下三件套存档与双轨状态维护（见 [会话存档与双轨消息契约](./session.md)）：包括会话增删改查、配置同步、附件落盘、`pwsh_outputs/` 与 `bash_outputs/` 路径管理、原始流水与错误留痕、安全中断块读写及 `rewind_to` 双轨回溯截断。
-- **`tools/`（自动 Schema 解析与 8 大内置工具实现）**
+- **`tools/`（自动 Schema 解析与内置工具实现）**
   （工具签名规范、`ToolResult` 返回值契约与各原语实现边界见 [工具开发与接入契约](./tools.md)）
-  - `__init__.py`：定义 `BUILTIN_TOOLS`（8 个扁平工具）与 `SHELL_TOOLS`（互斥终端），在 `build_tools()` 单一入口完成未知旧名忽略、终端互斥校验及 `ContainerFS` / `HostFS` 自动注入，并提供 `format_tools_doc()` 动态提取工具首句简述。
+  - `__init__.py`：定义 `BUILTIN_TOOLS`（扁平内置工具）与 `SHELL_TOOLS`（互斥终端），在 `build_tools()` 单一入口完成未知旧名忽略、终端互斥校验及 `ContainerFS` / `HostFS` 自动注入，并提供 `format_tools_doc()` 动态提取工具首句简述。
   - `utils.py`：提供双字段 `ToolResult`、业务失败标记 `ToolError`、纯内存 Pillow WebP 压缩编码 `encode_image_bytes()`、超长输出序号落盘 `save_full_output()` 以及基于 Google Docstring 自动生成 JSON Schema 的 `function_to_tool()`。
   - `fs.py`：实现无路径栅栏的可插拔文件系统后端 `HostFS` 与 `ContainerFS`、二进制文件头魔数识图与防呆拦截，以及 `read`、`write`、`edit` 文件三原语。
   - `pwsh.py`：通过 `MSH_CMD` 环境变量传参 + `stdin=DEVNULL` 在 Windows 宿主机执行 PowerShell 7 命令（含退出码透传、UTF-8/GBK 编码兼容、输出流合并、超长输出落盘 `pwsh_outputs/`、超时与手动停止时进程树强杀）。
   - `bash.py`：通过 `docker exec -e MSH_CMD` 管理并调用 `msh-{session_id}` 隔离容器执行 Bash 命令（含输出流合并、后台子 Shell 运行、手动停止时清理容器内命令进程、宿主机 `bash_outputs/` 与容器 `/tmp/bash_outputs/` 双侧同步落盘及容器生命周期销毁）。
   - `web.py`：封装底层提供商（当前支持 Tavily）暴露独立的 `web_search` 与 `web_fetch` 工具。
+  - `skill.py`：内置插件插槽工具，从单一全局 `skills_dir`（`_get_skill_roots`）实时扫描 `<dir_name>/SKILL.md`（兼容目录软链接 / Windows Junction），提供空参清单自省与带参全文加载（含路径穿越拦截与正斜杠 `skill_dir` 返回）。
   - `subagent.py`：异步协程工具，支持空参 `subagent()` 懒加载动态完整手册，基于真实 `session_id` 寻址前台通过 `await kernel.run(session)`、后台通过 `kernel.launch_background()` 驱动子会话，采用第一人称沟通提示并以类 HTTP 报文回传最终结论或中断状态。
 - **`harness/frontend/`（前端源码，Vite + TypeScript + Tailwind CSS v4）**
   位于 [`harness/frontend/`](../frontend/)，在该目录执行 `npm ci && npm run build` 后产出到 `harness/backend/src/ms_harness/webdist/`（不入库，随 wheel 分发），由 `webui.py` 托管；从源码运行 `msh` 前需先构建一次。视图架构见 [前端架构与视图规范](./frontend.md)。

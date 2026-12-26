@@ -2,7 +2,17 @@
 import type { AgentPreset, SessionConfig } from "./protocol";
 
 /** init_state 到达前（或后端未下发）的工具清单 */
-export const DEFAULT_TOOLS = ["read", "write", "edit", "pwsh", "bash", "web_search", "web_fetch", "subagent"];
+export const DEFAULT_TOOLS = [
+  "read",
+  "write",
+  "edit",
+  "pwsh",
+  "bash",
+  "web_search",
+  "web_fetch",
+  "subagent",
+  "skill",
+];
 
 export const EMPTY_CONFIG: SessionConfig = {
   effort: "",

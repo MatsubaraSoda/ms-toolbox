@@ -67,6 +67,7 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 - 用户气泡用 Markdown 渲染并保留单换行（`breaks`），复制与回溯仍取原始源码；纯图片消息没有复制按钮。
 - 用户气泡与 System Prompt 关闭公式解析（`math: false`），裸 `$` 变量原样显示；回复与思考块支持 LaTeX。
 - 工具块仅 `running` 默认展开；`failed` 折叠显示红色标题。
+- **`skill` 工具块**使用 `Puzzle` 图标、`查阅技能` 动词及 `正在准备查阅技能` 生成期文案，摘要提取键为 `["name"]`（空参或纯空白时回退为空串，不显示残缺字符）。
 - `subagent` 工具块按参数与返回报文头细分动词；已知子会话 ID 时显示其标题与「查看子会话」按钮。标题由 `session-title.ts` 标记，会话改名后原地刷新，通知卡片同此（回退 `child_title`、短 ID）。
 - `meta.system_prompt` 非空时在消息流顶部显示折叠卡片，独立于消息行容器，不影响 `ui_index`；首次展开才渲染正文。
 - 运行中且末条回复在等模型时（`isAwaitingModel`：没有 `streaming` / `running` 工具块、没有正在吐字的块、末块非 `interrupt`），在其底部显示「等待响应…」（`messages/waiting-hint.ts`），覆盖首字前与工具执行完毕后；自动重试中改为「网络波动，正在自动重试 (n/3)…」。重试耗尽后走常规错误中断面板。

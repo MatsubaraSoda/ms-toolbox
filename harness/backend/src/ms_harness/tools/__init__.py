@@ -5,6 +5,8 @@ from docstring_parser import parse
 from ms_harness.tools.bash import create_bash_tool
 from ms_harness.tools.fs import ContainerFS, HostFS, create_fs_tools
 from ms_harness.tools.pwsh import create_pwsh_tool
+# 使用别名导入，避免顶层函数名覆盖 ms_harness.tools.skill 子模块属性
+from ms_harness.tools.skill import skill as _skill_tool
 from ms_harness.tools.utils import function_to_tool
 from ms_harness.tools.web import web_fetch, web_search
 
@@ -17,12 +19,13 @@ BUILTIN_TOOLS = (
     "web_search",
     "web_fetch",
     "subagent",
+    "skill",
 )
 SHELL_TOOLS = ("pwsh", "bash")
 
 
 def format_tools_doc(subagent_func, indent: str = "") -> str:
-    """遍历 8 个扁平内置工具，自动提取函数名与首句简述，生成动态工具清单说明"""
+    """遍历扁平内置工具，自动提取函数名与首句简述，生成动态工具清单说明"""
     fs_tools = create_fs_tools(HostFS(""))
     tool_funcs = {
         "read": fs_tools["read"],
@@ -33,6 +36,7 @@ def format_tools_doc(subagent_func, indent: str = "") -> str:
         "web_search": web_search,
         "web_fetch": web_fetch,
         "subagent": subagent_func,
+        "skill": _skill_tool,
     }
     lines = []
     for name in BUILTIN_TOOLS:
@@ -51,7 +55,7 @@ def build_tools(
     model_id: str = "",
     supports_image: bool = True,
 ) -> tuple[list[dict], dict]:
-    # 静默忽略不在 8 个内置工具表中的未知/旧配置名称（如原 base / web / image），并保持去重顺序
+    # 静默忽略不在内置工具表中的未知/旧配置名称（如原 base / web / image），并保持去重顺序
     selected = list(dict.fromkeys(t for t in tool_names if t in BUILTIN_TOOLS))
 
     active_shells = [t for t in selected if t in SHELL_TOOLS]
@@ -85,6 +89,8 @@ def build_tools(
             funcs.append(web_fetch)
         elif name == "subagent":
             funcs.append(create_subagent_tool(workspace_dir, session_id=container_id))
+        elif name == "skill":
+            funcs.append(_skill_tool)
 
     tools = [function_to_tool(f) for f in funcs]
     tool_map = {f.__name__: f for f in funcs}

@@ -39,7 +39,11 @@ def _compact_inline(value: object, max_chars: int = _SUMMARY_MAX_CHARS) -> str:
 
 def _summarize_running_tool(name: str, args: object) -> str:
     if not isinstance(args, dict) or not args:
-        return "manual" if name == "subagent" else ""
+        if name == "subagent":
+            return "manual"
+        if name == "skill":
+            return "skill()"
+        return ""
 
     if name == "read":
         path = _compact_inline(args.get("path", ""))
@@ -76,6 +80,10 @@ def _summarize_running_tool(name: str, args: object) -> str:
 
     if name == "web_fetch":
         return _compact_inline(args.get("url", ""))
+
+    if name == "skill":
+        target = _compact_inline(args.get("name", ""))
+        return f"skill({target})" if target else "skill()"
 
     if name == "subagent":
         sid = _compact_inline(args.get("session_id", ""), 48)

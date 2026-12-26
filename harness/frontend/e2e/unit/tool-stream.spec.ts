@@ -66,6 +66,9 @@ test("其他工具的摘要字段与兜底", () => {
   expect(getToolTarget(drafting("write", '{"path": "a.md", "content": "长'))).toBe("a.md");
   expect(getToolTarget(drafting("bash", '{"command": "ls -'))).toBe("ls -");
   expect(getToolTarget(drafting("web_fetch", '{"url": "https://'))).toBe("https://");
+  expect(getToolTarget(drafting("skill", '{"name": "tav'))).toBe("tav");
+  expect(getToolTarget(drafting("skill", '{"name": ""}'))).toBe("");
+  expect(getDraftingLabel(drafting("skill", ""))).toBe("正在准备查阅技能");
   expect(getToolTarget(drafting("read", ""))).toBe("");
   expect(getToolTarget(drafting("mcp_x", ""))).toBe("mcp_x");
   expect(getDraftingLabel(drafting("mcp_x", ""))).toBe("正在准备调用工具");

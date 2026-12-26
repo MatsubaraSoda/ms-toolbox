@@ -61,7 +61,8 @@ def test_ws_init_state_includes_tools(isolated_msh_home):
                 init_msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
                 assert init_msg["type"] == "init_state"
                 assert init_msg["tools"] == list(BUILTIN_TOOLS)
-                assert len(init_msg["tools"]) == 8
+                assert len(init_msg["tools"]) == 9
+                assert "skill" in init_msg["tools"]
                 assert init_msg["running_sessions"] == []
         finally:
             server.close()

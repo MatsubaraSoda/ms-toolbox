@@ -8,14 +8,15 @@ export type BuiltinToolName =
   | "bash"
   | "web_search"
   | "web_fetch"
-  | "subagent";
+  | "subagent"
+  | "skill";
 
 /** streaming：模型仍在生成参数，尚未开始执行 */
 export type ToolStatus = "streaming" | "running" | "completed" | "failed" | "cancelled";
 
 export interface ToolBlock {
   type: "tool";
-  /** 8 个内置工具走专属图标与文案，未来 MCP 工具名自动走通用兜底卡片 */
+  /** 内置工具走专属图标与文案，未来 MCP 工具名自动走通用兜底卡片 */
   name: BuiltinToolName | (string & {});
   args: Record<string, unknown>;
   status: ToolStatus;
