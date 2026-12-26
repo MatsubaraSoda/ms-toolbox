@@ -56,8 +56,8 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 ## 视图约定
 
 - 视图消息与 `ui_messages` 下标一一对应。`AssistantMessage.complete` 为「非运行或非末条，且末块非 `interrupt`」，为真时显示复制回复按钮。
-- 回复底栏（`[data-assistant-footer]`）在本条不再生成中（`streaming` 为假）时挂载：左侧复制按钮，右侧 `{model} ({provider}) · {tokens} · ${cost}`（缺项省略，悬浮显示明细）。中断的回复只显示用量；旧存档没有 `usage` 则不显示。
-- 上下文圆环取最新一条带 `usage.context_tokens` 的回复；当 `handoff_limit > 0`（开启自动交接）时，进度条与预警水位对齐 `handoff_limit`（80% 起琥珀色、100% 起红色，同时保留总窗口 75%/90% 护栏），浮层展示 `交接水位`、`总上下文窗口` 与 `涨价悬崖`（`pricing_cliff` 非空时，如 `>272.0k`）及本会话累计花费；关闭自动交接（`handoff_limit === 0`）时按 `context_length`（75%/90%）计色。`#draft`、窗口与交接水位均未知、或有回复内容却无任何用量记录（旧存档）时隐藏；空会话显示 0%。
+- 回复底栏（`[data-assistant-footer]`）在本条不再生成中（`streaming` 为假）时挂载：左侧复制按钮，右侧仅展示 `{model} ({provider})`（缺项省略，悬浮显示 token 明细，不再拼接 token 数与 `$` 花费尾巴）。中断的回复只显示模型/Provider；旧存档没有 `usage` 或为空则不显示。
+- 上下文圆环取最新一条带 `usage.context_tokens` 的回复；当 `handoff_limit > 0`（开启自动交接）时，进度条与预警水位对齐 `handoff_limit`（80% 起琥珀色、100% 起红色，同时保留总窗口 75%/90% 护栏），浮层展示 `交接水位`、`总上下文窗口` 与 `涨价悬崖`（`pricing_cliff` 非空时，如 `>272.0k`）及本会话累计花费（优先读取后端 `meta.json` 持久化的 `total_cost`，包含 `copy` 重置的 `0`，回溯后保持真实总账不回退；旧服务端未下发时回退消息求和）；关闭自动交接（`handoff_limit === 0`）时按 `context_length`（75%/90%）计色。`#draft`、窗口与交接水位均未知、或有回复内容却无任何用量记录（旧存档）时隐藏；空会话显示 0%。
 - 末尾 `interrupt` 块按 `reason` 分流：`stopped` / `max_steps` / `error` 提供「继续执行 / 重试」按钮调用 `continue_chat`；`handoff` 渲染温和青蓝色跳转卡片（含接力目标标题，经 `session-title.ts` 原地同步改名，缺省回退显示 `next_session_id`），提供「前往新会话继续 →」按钮直接切入 `load_session(next_session_id)`，不渲染继续/重试按钮，且原会话输入框保持开放可继续追问。
 - `ThoughtBlock.streaming` 仅实时生成时为 `true`；没有 `seconds` 的已完成思考显示「已思考」。
 - 旧存档工具块缺 `status` 按 `completed`（结果为手动停止文案时按 `cancelled`）；会话未运行而块仍为 `running` 按 `cancelled`。

@@ -1,5 +1,6 @@
 import base64
 import json
+import math
 import re
 import shutil
 import uuid
@@ -64,6 +65,25 @@ def list_sessions() -> list[dict]:
     return [session for _, session in found]
 
 
+def _valid_cost(value) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return None
+
+
+def _sum_ui_messages_cost(ui_messages: list) -> float:
+    total = 0.0
+    for msg in ui_messages:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        usage = msg.get("usage")
+        if isinstance(usage, dict):
+            cost = _valid_cost(usage.get("cost"))
+            if cost is not None and cost > 0:
+                total += cost
+    return total
+
+
 class Session:
     def __init__(self, meta: dict, ui_messages: list, api_messages: list):
         self.meta = meta
@@ -72,6 +92,15 @@ class Session:
         self.ui_messages = ui_messages
         self.api_messages = api_messages
 
+        # 旧会话 meta.json 缺省或为 null 时，从当前 ui_messages 已有的 usage.cost 求和兼容初始化；
+        # 一旦 meta.json 已有数值 total_cost（含 copy 重置的 0.0），严格以 meta.json 为准。
+        if "total_cost" in meta and meta["total_cost"] is not None:
+            parsed = _valid_cost(meta["total_cost"])
+            self.total_cost = max(0.0, parsed) if parsed is not None else 0.0
+        else:
+            self.total_cost = _sum_ui_messages_cost(ui_messages)
+        self.meta["total_cost"] = self.total_cost
+
         self.assets_dir = self.session_dir / "assets"
         self.pwsh_outputs_dir = self.session_dir / "pwsh_outputs"
         self.bash_outputs_dir = self.session_dir / "bash_outputs"
@@ -79,10 +108,24 @@ class Session:
         self.http_dir.mkdir(parents=True, exist_ok=True)
         self.http_count = len(list(self.http_dir.glob("*.json")))
 
+    def add_cost(self, amount) -> bool:
+        """只增不减累加真实花费至 total_cost 并原子保存 meta.json；无效或非正数跳过"""
+        cost = _valid_cost(amount)
+        if cost is None or cost <= 0:
+            return False
+        self.total_cost += cost
+        self.meta["total_cost"] = self.total_cost
+        self.save_meta()
+        return True
+
     def update_config(self, cfg: dict):
         """更新当前对话设置并落盘保存 meta.json"""
         baseline = self.meta.get("baseline_effort", "")
-        updates = {k: v for k, v in cfg.items() if k not in ("effort", "baseline_effort")}
+        updates = {
+            k: v
+            for k, v in cfg.items()
+            if k not in ("effort", "baseline_effort", "total_cost")
+        }
         self.meta.update(updates)
 
         if "effort" in cfg:
@@ -104,13 +147,18 @@ class Session:
 
         raw_effort = cfg.get("effort")
         effort = "" if raw_effort in (None, "default") else str(raw_effort)
-        rest_cfg = {k: v for k, v in cfg.items() if k not in ("effort", "baseline_effort")}
+        rest_cfg = {
+            k: v
+            for k, v in cfg.items()
+            if k not in ("effort", "baseline_effort", "total_cost")
+        }
 
         meta = {
             "id": session_id,
             "title": title,
             "effort": effort,
             "baseline_effort": effort,
+            "total_cost": 0.0,
             **rest_cfg,
         }
         session = cls(meta, ui_messages=[], api_messages=[])
@@ -120,7 +168,7 @@ class Session:
 
     @classmethod
     def copy(cls, source_id: str) -> str:
-        """复制指定对话到新的 {时间戳}_{uuid4} 目录，重置 id 并按最大序号自增标题后缀"""
+        """复制指定对话到新的 {时间戳}_{uuid4} 目录，重置 id/total_cost 并按最大序号自增标题后缀"""
         sessions_dir = get_sessions_dir()
         source_dir = sessions_dir / source_id
         meta = json.loads((source_dir / "meta.json").read_text(encoding="utf-8"))
@@ -143,6 +191,7 @@ class Session:
 
         meta["id"] = new_id
         meta["title"] = f"{base} ({max_num + 1})"
+        meta["total_cost"] = 0.0
         _atomic_write_json(new_dir / "meta.json", meta)
         return new_id
 

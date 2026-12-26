@@ -6,7 +6,7 @@ import pytest
 from websockets.asyncio.client import connect as ws_connect
 from websockets.asyncio.server import serve as ws_serve
 
-from ms_harness import catalog, kernel, llm, webui
+from ms_harness import catalog, kernel, llm, retry, webui
 from ms_harness.session import Session
 from ms_harness.usage import accumulate_usage
 
@@ -72,10 +72,28 @@ def test_accumulate_sums_cost_and_output_but_context_uses_last_step():
 
 def test_accumulate_without_usage_or_cost():
     assert accumulate_usage(None, {"model": "a"}) is None
-    previous = accumulate_usage(None, {"usage": _usage(10, 1)}, fallback_provider="meta-provider")
+    previous = accumulate_usage(None, {"usage": _usage(10, 1)}, configured_provider="meta-provider")
     assert previous["provider"] == "meta-provider"
     assert "cost" not in previous and "cached_tokens" not in previous and "model" not in previous
     assert accumulate_usage(previous, {"model": "a"}) is previous
+
+
+def test_accumulate_prefers_configured_provider_and_resolved_slug():
+    locked = accumulate_usage(
+        None,
+        {"model": "google/gemini-4-carbon", "provider": "Google AI Studio", "usage": _usage(100, 20, 0.001)},
+        configured_provider="google-ai-studio/flex",
+        resolved_provider="google-ai-studio",
+    )
+    assert locked["provider"] == "google-ai-studio/flex"
+
+    auto = accumulate_usage(
+        None,
+        {"model": "moonshotai/kimi-k2", "provider": "Moonshot AI", "usage": _usage(100, 20, 0.001)},
+        configured_provider="",
+        resolved_provider="moonshotai",
+    )
+    assert auto["provider"] == "moonshotai"
 
 
 # ---- 内核 ----
@@ -96,29 +114,234 @@ def test_multi_step_turn_persists_usage_and_broadcasts(fake_llm, make_session, t
 
     asyncio.run(kernel.run_agent_loop(session, on_update=on_update))
 
-    usage = Session.load(session.id).ui_messages[-1]["usage"]
+    reloaded = Session.load(session.id)
+    usage = reloaded.ui_messages[-1]["usage"]
     assert usage["steps"] == 2
     assert usage["completion_tokens"] == 130
     assert usage["total_tokens"] == 2330
     assert usage["context_tokens"] == 1280
     assert usage["cost"] == pytest.approx(0.003)
-    assert usage["provider"] == "Upstream"
+    # 显式配置了 provider（allow_fallbacks: false）时不被响应体品牌名覆盖
+    assert usage["provider"] == "meta-provider"
+    # 单会话持久 total_cost 仅累加一次且写入 meta.json
+    assert reloaded.total_cost == pytest.approx(0.003)
+    meta_on_disk = json.loads((reloaded.session_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta_on_disk["total_cost"] == pytest.approx(0.003)
     # 第一步（工具执行前）就已广播过增量用量
     assert any(item.get("steps") == 1 and item.get("provider") == "meta-provider" for item in seen)
+
+
+def test_auto_routed_provider_resolves_slug_via_catalog(fake_llm, make_session, monkeypatch):
+    calls = []
+
+    class _ProvidersResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": [
+                {"name": "Moonshot AI", "slug": "moonshotai"},
+                {"name": "Google AI Studio", "slug": "google-ai-studio"},
+            ]}
+
+    monkeypatch.setattr(catalog, "_uses_model_catalog", lambda: True)
+    monkeypatch.setattr(catalog.requests, "get", lambda *a, **k: calls.append(a[0]) or _ProvidersResponse())
+
+    session = make_session(prompt="你好")
+    fake_llm.push(_with_usage(fake_llm.text_response("ok"), _usage(10, 5, 0.0005), "Moonshot AI"))
+    asyncio.run(kernel.run_agent_loop(session))
+    assert Session.load(session.id).ui_messages[-1]["usage"]["provider"] == "moonshotai"
+
+    # 第二次命中进程级缓存，不再发 HTTP
+    session2 = make_session(prompt="再来一次")
+    fake_llm.push(_with_usage(fake_llm.text_response("ok"), _usage(10, 5, 0.0005), "Moonshot AI"))
+    asyncio.run(kernel.run_agent_loop(session2))
+    assert Session.load(session2.id).ui_messages[-1]["usage"]["provider"] == "moonshotai"
+    assert calls == [catalog.OPENROUTER_PROVIDERS_URL]
+
+
+def test_provider_slug_resolution_failure_falls_back_silently(monkeypatch):
+    def offline(*args, **kwargs):
+        raise catalog.requests.ConnectionError("offline")
+
+    monkeypatch.setattr(catalog, "_uses_model_catalog", lambda: True)
+    monkeypatch.setattr(catalog.requests, "get", offline)
+    assert catalog.resolve_provider_slug("Moonshot AI") == "Moonshot AI"
+    # 失败后也缓存状态，避免后续请求反复阻塞
+    assert catalog.resolve_provider_slug("Moonshot AI") == "Moonshot AI"
 
 
 def test_usage_of_completed_steps_survives_later_error(fake_llm, make_session):
     session = make_session(prompt="会出错", tools=["read"])
     fake_llm.push(
         _with_usage(fake_llm.tool_call_response("read", {"path": "nope"}), _usage(100, 10, 0.001)),
-        {"error": {"code": 400, "message": "bad"}},
+        {"error": {"code": 400, "message": "bad"}, "usage": _usage(120, 0, 0.0004)},
     )
     asyncio.run(kernel.run_agent_loop(session))
 
-    last = Session.load(session.id).ui_messages[-1]
+    reloaded = Session.load(session.id)
+    last = reloaded.ui_messages[-1]
     assert last["blocks"][-1]["type"] == "interrupt"
     assert last["usage"]["steps"] == 1
     assert last["usage"]["context_tokens"] == 110
+    # 报错响应中携带的 usage.cost 同样记入持久化 total_cost
+    assert reloaded.total_cost == pytest.approx(0.0014)
+
+
+def test_bad_tool_json_and_choice_error_still_record_cost(fake_llm, make_session):
+    # 1) 工具参数 JSON 解析失败（确定性错误中止前）已记账
+    session = make_session(prompt="解析失败", tools=["read"])
+    bad_json_resp = _with_usage(
+        fake_llm.tool_call_response("read", "{bad-json"),
+        _usage(100, 20, 0.0015),
+    )
+    fake_llm.push(bad_json_resp)
+    asyncio.run(kernel.run_agent_loop(session))
+    assert Session.load(session.id).total_cost == pytest.approx(0.0015)
+
+    # 2) choice finish_reason=error（瞬态错误重试）+ 随后成功步：两者均累加且不重复记账
+    session2 = make_session(prompt="中途错误重试", tools=["read"])
+    choice_error_resp = {
+        "id": "gen-choice-err",
+        "model": "test-model",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": None}, "finish_reason": "error"}],
+        "usage": _usage(100, 5, 0.0007),
+    }
+    good_resp = _with_usage(fake_llm.text_response("ok"), _usage(100, 10, 0.002))
+    fake_llm.push(choice_error_resp, good_resp)
+
+    asyncio.run(kernel.run_agent_loop(session2))
+    assert Session.load(session2.id).total_cost == pytest.approx(0.0027)
+
+
+def test_rewind_keeps_total_cost_and_copy_resets_total_cost(fake_llm, make_session):
+    session = make_session(prompt="第一轮")
+    fake_llm.push(_with_usage(fake_llm.text_response("答一"), _usage(100, 10, 0.001)))
+    asyncio.run(kernel.run_agent_loop(session))
+
+    session = Session.load(session.id)
+    session.add_user_message("第二轮")
+    fake_llm.push(_with_usage(fake_llm.text_response("答二"), _usage(200, 20, 0.0025)))
+    asyncio.run(kernel.run_agent_loop(session))
+
+    reloaded = Session.load(session.id)
+    assert reloaded.total_cost == pytest.approx(0.0035)
+
+    # update_config 误传旧 total_cost 不得覆盖真实总账
+    reloaded.update_config({**reloaded.meta, "total_cost": 0.0})
+    assert Session.load(reloaded.id).total_cost == pytest.approx(0.0035)
+
+    # copy 复制出的新会话 total_cost 必须重置为 0.0，绝不继承原账单
+    copied_id = Session.copy(reloaded.id)
+    copied = Session.load(copied_id)
+    assert copied.total_cost == 0.0
+    assert copied.meta["total_cost"] == 0.0
+    assert any(m.get("usage", {}).get("cost") for m in copied.ui_messages if m["role"] == "assistant")
+
+    # rewind 仅截断消息轨，绝不减少或重置 total_cost
+    reloaded.rewind(2)
+    after_rewind = Session.load(reloaded.id)
+    assert len(after_rewind.ui_messages) == 2
+    assert after_rewind.total_cost == pytest.approx(0.0035)
+
+
+def test_legacy_session_without_total_cost_backfills_from_ui_messages(make_session):
+    session = make_session(prompt="旧会话")
+    session.ui_messages.append({
+        "role": "assistant",
+        "blocks": [{"type": "text", "content": "旧回复"}],
+        "usage": _usage(100, 20, 0.0042),
+    })
+    session.ui_messages.append({"role": "user", "content": "追问", "rewind_to": 2})
+    session.ui_messages.append({
+        "role": "assistant",
+        "blocks": [{"type": "text", "content": "再回复"}],
+        "usage": _usage(150, 30, 0.0018),
+    })
+    session.save_messages()
+
+    meta_path = session.session_dir / "meta.json"
+    raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    raw_meta.pop("total_cost", None)
+    meta_path.write_text(json.dumps(raw_meta, ensure_ascii=False), encoding="utf-8")
+
+    legacy = Session.load(session.id)
+    assert legacy.total_cost == pytest.approx(0.0060)
+
+    # 一旦 meta.json 显式存在 total_cost（如 0.0 或 0.123），严格以 meta.json 为准
+    raw_meta["total_cost"] = 0.0123
+    meta_path.write_text(json.dumps(raw_meta, ensure_ascii=False), encoding="utf-8")
+    explicit = Session.load(session.id)
+    assert explicit.total_cost == pytest.approx(0.0123)
+
+
+def test_generation_cost_backfill_on_cancel_and_disconnect(make_session, monkeypatch):
+    monkeypatch.setattr(
+        llm,
+        "get_harness_config",
+        lambda: {"url": "https://openrouter.ai/api/v1/chat/completions", "api_key": "sk-test"},
+    )
+    get_calls = []
+
+    class _GenResponse:
+        ok = True
+
+        def json(self):
+            return {"data": {"id": "gen-abc123", "total_cost": 0.0077}}
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        get_calls.append({"url": url, "params": params, "headers": headers, "timeout": timeout})
+        return _GenResponse()
+
+    monkeypatch.setattr(llm.requests, "get", fake_get)
+
+    # 1) 用户点 Stop（CancelledError）：已捕获 gen-... ID 且无 usage.cost -> 回填
+    session = make_session(prompt="中途停止")
+
+    async def cancel_fetch(request_body, on_delta=None):
+        tracker = llm._current_generation.get()
+        assert tracker is not None
+        tracker["id"] = "gen-abc123"
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(llm, "fetch_llm", cancel_fetch)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(kernel.run_agent_loop(session))
+
+    assert Session.load(session.id).total_cost == pytest.approx(0.0077)
+    assert get_calls == [{
+        "url": "https://openrouter.ai/api/v1/generation",
+        "params": {"id": "gen-abc123"},
+        "headers": {"Authorization": "Bearer sk-test"},
+        "timeout": 4,
+    }]
+
+    # 2) 流式半途断流（ConnectionError）且未拿到 usage.cost -> 回填
+    session2 = make_session(prompt="断流")
+
+    async def drop_fetch(request_body, on_delta=None):
+        tracker = llm._current_generation.get()
+        assert tracker is not None
+        tracker["id"] = "gen-drop1"
+        raise ConnectionError("stream dropped")
+
+    monkeypatch.setattr(llm, "fetch_llm", drop_fetch)
+    monkeypatch.setattr(retry, "MAX_RETRIES", 0)
+    asyncio.run(kernel.run_agent_loop(session2))
+    assert Session.load(session2.id).total_cost == pytest.approx(0.0077)
+
+    # 3) 网络异常或非 openrouter.ai URL 静默返回 None，不抛出
+    monkeypatch.setattr(
+        llm.requests, "get", lambda *a, **k: (_ for _ in ()).throw(llm.requests.ConnectionError("net err"))
+    )
+    assert asyncio.run(llm.fetch_generation_cost("gen-fail")) is None
+
+    monkeypatch.setattr(
+        llm,
+        "get_harness_config",
+        lambda: {"url": "http://127.0.0.1:9999/v1/chat/completions", "api_key": "sk-test"},
+    )
+    assert asyncio.run(llm.fetch_generation_cost("gen-local")) is None
 
 
 # ---- 上下文窗口 ----
@@ -189,18 +412,27 @@ def _with_ws(case):
 
 
 def test_ws_snapshots_carry_context_length(make_session, tmp_path):
-    session = make_session()
+    session = make_session(prompt="一轮")
+    session.add_cost(0.0123)
     catalog.MODEL_CONTEXT_LENGTHS["test-model"] = 200000
     catalog.MODEL_CONTEXT_LENGTHS["test-subagent"] = 64000
 
     async def case(ws):
         await ws.send(json.dumps({"type": "load_session", "session_id": session.id}))
-        assert (await _recv_type(ws, "session_loaded"))["context_length"] == 200000
+        loaded = await _recv_type(ws, "session_loaded")
+        assert loaded["context_length"] == 200000
+        assert loaded["total_cost"] == pytest.approx(0.0123)
 
         config = {**session.meta, "model": "test-subagent"}
         config.pop("id")
         await ws.send(json.dumps({"type": "update_config", "session_id": session.id, "config": config}))
-        assert (await _recv_type(ws, "config_updated"))["context_length"] == 64000
+        updated = await _recv_type(ws, "config_updated")
+        assert updated["context_length"] == 64000
+        assert updated["total_cost"] == pytest.approx(0.0123)
+
+        await ws.send(json.dumps({"type": "rewind_session", "session_id": session.id, "ui_index": 0}))
+        rewound = await _recv_type(ws, "session_rewound")
+        assert rewound["total_cost"] == pytest.approx(0.0123)
 
     _with_ws(case)
 

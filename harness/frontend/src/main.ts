@@ -184,7 +184,13 @@ function render(state: State): void {
   composer.render(state.drafts[draftKey(state.activeId)] ?? EMPTY_DRAFT, running);
   composer.setContext(
     session
-      ? contextUsage(session.stored, session.contextLength, session.handoffLimit, session.pricingCliff)
+      ? contextUsage(
+          session.stored,
+          session.contextLength,
+          session.handoffLimit,
+          session.pricingCliff,
+          session.totalCost
+        )
       : null
   );
   queueTray.render(queueEntries(state));

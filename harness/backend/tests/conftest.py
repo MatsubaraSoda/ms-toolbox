@@ -126,6 +126,8 @@ def isolated_msh_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     catalog.MODEL_CONTEXT_LENGTHS.clear()
     catalog.MODEL_CATALOG_META.clear()
     catalog.ENDPOINT_META_CACHE.clear()
+    catalog.PROVIDER_SLUGS.clear()
+    catalog._providers_fetched = False
     catalog.MODEL_MODALITIES.clear()
     catalog.MODEL_MODALITIES["test-model"] = {"text", "image"}
     catalog.MODEL_MODALITIES["test-subagent"] = {"text", "image"}
@@ -147,6 +149,8 @@ def isolated_msh_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         catalog.MODEL_CONTEXT_LENGTHS.clear()
         catalog.MODEL_CATALOG_META.clear()
         catalog.ENDPOINT_META_CACHE.clear()
+        catalog.PROVIDER_SLUGS.clear()
+        catalog._providers_fetched = False
 
 
 @pytest.fixture

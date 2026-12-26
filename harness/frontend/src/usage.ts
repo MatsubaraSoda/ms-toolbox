@@ -12,15 +12,10 @@ export function formatCost(cost: number): string {
   return `$${cost.toFixed(cost < 1 ? 4 : 2)}`;
 }
 
-/** 消息底栏主文本：`{model} ({provider}) · {tokens} · ${cost}`，无值项省略 */
-export function usageSummary({ model, provider, total_tokens, cost }: TurnUsage): string {
-  return [
-    model && (provider ? `${model} (${provider})` : model),
-    `${formatTokens(total_tokens)} tokens`,
-    cost != null && formatCost(cost),
-  ]
-    .filter(Boolean)
-    .join(" · ");
+/** 消息底栏主文本：`{model} ({provider})`，无值项省略（token 与花费统一收口至右下角圆环浮层） */
+export function usageSummary({ model, provider }: TurnUsage): string {
+  if (model) return provider ? `${model} (${provider})` : model;
+  return provider ?? "";
 }
 
 export function usageDetail(usage: TurnUsage): string {
@@ -50,31 +45,33 @@ export interface ContextUsage {
   input: number;
   cached: number;
   output: number;
-  /** 本会话现存消息的累计花费 */
+  /** 本会话累计花费（优先取后端 meta.json 持久化 total_cost，缺省回退现存消息求和） */
   sessionCost: number;
 }
 
 /**
- * 上下文圆环数据：取最新一条带用量的回复（回溯后自然回退到剩余的最新回合）。
+ * 上下文圆环数据：取最新一条带用量的回复（回溯后自然回退到剩余的最新回合）；
+ * 累计花费优先使用后端持久化的 persistedTotalCost（含 copy 重置的 0），回溯后绝不回退。
  * 窗口与交接水位均未知时返回 null；有回复内容却完全没有用量记录（旧存档）时同样返回 null，避免误报 0%。
  */
 export function contextUsage(
   messages: StoredMessage[],
   contextLength: number | null,
   handoffLimit = 0,
-  pricingCliff: number | null = null
+  pricingCliff: number | null = null,
+  persistedTotalCost?: number
 ): ContextUsage | null {
   const effectiveHandoff = handoffLimit > 0 ? handoffLimit : 0;
   const effectiveContext = contextLength && contextLength > 0 ? contextLength : null;
   const limit = effectiveHandoff > 0 ? effectiveHandoff : effectiveContext;
   if (!limit) return null;
   let last: TurnUsage | undefined;
-  let sessionCost = 0;
+  let summedCost = 0;
   let unrecorded = false;
   for (const message of messages) {
     if (message.role !== "assistant") continue;
     if (message.usage) {
-      sessionCost += message.usage.cost ?? 0;
+      summedCost += message.usage.cost ?? 0;
       if (message.usage.context_tokens != null) last = message.usage;
     } else if (message.blocks.some((block) => block.type !== "interrupt")) {
       unrecorded = true;
@@ -84,6 +81,10 @@ export function contextUsage(
 
   const used = last?.context_tokens ?? 0;
   const input = last?.prompt_tokens ?? 0;
+  const sessionCost =
+    typeof persistedTotalCost === "number" && Number.isFinite(persistedTotalCost)
+      ? persistedTotalCost
+      : summedCost;
   return {
     used,
     limit,

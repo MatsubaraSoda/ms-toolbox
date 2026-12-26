@@ -32,13 +32,14 @@ test("Token 与花费格式化", () => {
 });
 
 test("底栏文本按缺失项省略", () => {
-  expect(usageSummary(usage())).toBe("a/b (P) · 27.0k tokens · $0.0064");
-  expect(usageSummary(usage({ provider: undefined, cost: undefined }))).toBe("a/b · 27.0k tokens");
-  expect(usageSummary(usage({ model: undefined }))).toBe("27.0k tokens · $0.0064");
+  expect(usageSummary(usage())).toBe("a/b (P)");
+  expect(usageSummary(usage({ provider: undefined, cost: undefined }))).toBe("a/b");
+  expect(usageSummary(usage({ model: undefined }))).toBe("P");
+  expect(usageSummary(usage({ model: undefined, provider: undefined }))).toBe("");
   expect(usageDetail(usage())).toBe("输入 14,000 / 输出 900 / 缓存 8,000 / 思考 0 / 2 步");
 });
 
-test("上下文用量取最新回合，花费累计整个会话", () => {
+test("上下文用量取最新回合，花费优先取后端持久化 total_cost", () => {
   const first = turn(usage({ prompt_tokens: 900, context_tokens: 1000, cost: 0.001 }));
   const second = turn(usage());
   expect(contextUsage([first, second], 20000)).toEqual({
@@ -53,6 +54,9 @@ test("上下文用量取最新回合，花费累计整个会话", () => {
     output: 200,
     sessionCost: expect.closeTo(0.0074),
   });
+  // 后端持久化 total_cost 优先（包括 rewind 后不回退、copy 后重置为 0）
+  expect(contextUsage([first], 20000, 0, null, 0.0128)?.sessionCost).toBeCloseTo(0.0128);
+  expect(contextUsage([first, second], 20000, 0, null, 0)?.sessionCost).toBe(0);
   // 回溯掉末轮后回退；新占位尚无用量时沿用上一轮
   expect(contextUsage([first], 20000)?.used).toBe(1000);
   expect(contextUsage([first, { role: "assistant", blocks: [] }], 20000)?.used).toBe(1000);
@@ -96,21 +100,31 @@ test("usage、context_length 与 handoff 元数据变更触发新引用", () => 
     id: "a", title: "A", effort: "" as const, workspace_dir: ".", model: "m",
     provider: "", tools: [], system_prompt: "",
   };
-  const snapshot = (value: TurnUsage): ServerMessage => ({
+  const snapshot = (value: TurnUsage): Extract<ServerMessage, { type: "messages" }> => ({
     type: "messages", session_id: "a", data: [turn(value)], sessions: [],
   });
   const loaded = reduce(initialState, {
-    type: "session_loaded", session_id: "a", meta, messages: [turn(usage())], sessions: [],
-    draft: null, draft_seq: 0, retry: null, queue: [], context_length: null,
+    type: "session_loaded", session_id: "a", meta, messages: [turn(usage())], total_cost: 0.0064,
+    sessions: [], draft: null, draft_seq: 0, retry: null, queue: [], context_length: null,
     handoff_limit: 256_000, pricing_cliff: null,
   });
-  expect(loaded.loaded.a).toMatchObject({ contextLength: null, handoffLimit: 256_000, pricingCliff: null });
+  expect(loaded.loaded.a).toMatchObject({
+    contextLength: null, handoffLimit: 256_000, pricingCliff: null, totalCost: 0.0064,
+  });
 
   const same = reduce(loaded, snapshot(usage()));
   expect(same.loaded.a.messages).toBe(loaded.loaded.a.messages);
-  const grown = reduce(same, snapshot(usage({ total_tokens: 30000 })));
+  expect(same.loaded.a.totalCost).toBe(0.0064);
+  const grown = reduce(same, { ...snapshot(usage({ total_tokens: 30000 })), total_cost: 0.0128 });
   expect(grown.loaded.a.messages).not.toBe(same.loaded.a.messages);
+  expect(grown.loaded.a.totalCost).toBe(0.0128);
   expect((grown.loaded.a.messages[0] as AssistantMessage).usage?.total_tokens).toBe(30000);
+
+  const rewound = reduce(grown, {
+    type: "session_rewound", session_id: "a", messages: [], total_cost: 0.0128,
+    content: "", assets: [], meta, sessions: [],
+  });
+  expect(rewound.loaded.a.totalCost).toBe(0.0128);
 
   const length = (model: string): ServerMessage => ({
     type: "context_length", session_id: "a", model, context_length: 1_000_000,

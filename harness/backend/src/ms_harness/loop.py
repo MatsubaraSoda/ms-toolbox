@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import functools
 import inspect
 import json
+import math
 import time
 import traceback
 
@@ -137,16 +138,61 @@ def build_request(session: Session) -> tuple[dict, dict, bool]:
     return body, tool_map, supports_image
 
 
+def _extract_usage_cost(response_body: dict) -> float | None:
+    """提取响应体中合法的 usage.cost 数值；缺失或非有限数值返回 None"""
+    usage = response_body.get("usage") if isinstance(response_body, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    cost = usage.get("cost")
+    if isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost):
+        return float(cost)
+    return None
+
+
+async def _backfill_generation_cost(session: Session, tracker: dict) -> None:
+    """流式取消或中途断流未拿到 usage.cost 时，凭 gen-... ID 兜底补查 OpenRouter 真实账单"""
+    if tracker.get("cost_recorded"):
+        return
+    gen_id = tracker.get("id") or ""
+    if not gen_id.startswith("gen-"):
+        return
+    cost = await llm.fetch_generation_cost(gen_id)
+    if cost is not None:
+        tracker["cost_recorded"] = True
+        session.add_cost(cost)
+
+
+async def _resolve_step_provider(
+    session: Session, response_body: dict
+) -> tuple[str, str]:
+    """返回 (configured_provider, resolved_provider_slug)。
+
+    显式配置了 provider（allow_fallbacks: false 硬锁）时直接使用配置代码参数；
+    留空自动路由时，将 OpenRouter 响应体中的品牌展示名映射为 API slug。
+    """
+    configured = (session.meta.get("provider") or "").strip()
+    if configured:
+        return configured, ""
+    raw_provider = (response_body.get("provider") or "").strip()
+    if not raw_provider:
+        return "", ""
+    slug = await asyncio.to_thread(catalog.resolve_provider_slug, raw_provider)
+    return "", slug
+
+
 def _record_assistant_step(
     session: Session,
     ui_assistant: dict,
     msg: dict,
     response_body: dict,
     thought_seconds: int | None,
+    configured_provider: str | None = None,
+    resolved_provider: str = "",
 ) -> tuple[dict, dict | None]:
     """将单步验货通过的 assistant 响应写入协议轨、累计用量并追加 UI 思考/正文块。
 
     返回 (assistant_message, usage)。
+    注：total_cost 的持久化累加已在 _request_step 收到响应时完成，此处不再重复累加。
     """
     assistant_message = {
         "role": "assistant",
@@ -166,8 +212,13 @@ def _record_assistant_step(
     session.api_messages.append(assistant_message)
 
     # 随本步的块一起落盘广播；之后被中断或报错也保留已产生的消耗
+    if configured_provider is None:
+        configured_provider = session.meta.get("provider", "")
     usage = accumulate_usage(
-        ui_assistant.get("usage"), response_body, session.meta.get("provider", "")
+        ui_assistant.get("usage"),
+        response_body,
+        configured_provider=configured_provider,
+        resolved_provider=resolved_provider,
     )
     if usage:
         ui_assistant["usage"] = usage
@@ -195,11 +246,12 @@ async def _request_step(
     request_body: dict,
     on_delta=None,
     hooks: LoopHooks | None = None,
+    gen_tracker: dict | None = None,
 ) -> tuple[dict, list[dict], int | None, dict]:
     """发起一步模型请求并验货，瞬态故障按指数退避自动重试。
 
     返回 (assistant message, 已解析的工具参数, 思考秒数, response_body)；确定性错误或重试耗尽时抛出最后一次异常。
-    此阶段不写协议轨、不执行工具，重发同一请求是幂等的。
+    此阶段不写协议轨、不执行工具，重发同一请求是幂等的；但只要响应携带 usage.cost 均立即累加至 session.total_cost。
     """
     hooks = hooks or LoopHooks()
     on_delta_takes_seq = _accepts_positional_args(on_delta, 3) if on_delta else False
@@ -213,6 +265,11 @@ async def _request_step(
         thought_start: float | None = None
         thought_end: float | None = None
         stream_lock = asyncio.Lock()
+        tracker = gen_tracker if gen_tracker is not None else {}
+        tracker.clear()
+        tracker["id"] = ""
+        tracker["cost_recorded"] = False
+        gen_token = llm.track_generation(tracker)
 
         # 草稿与序号只在下发时推进：快照里的 draft 恰好对应 draft_seq，节流缓冲中的内容不会重复
         async def publish(block_type: str, delta: str | dict):
@@ -254,6 +311,14 @@ async def _request_step(
             # 拿到响应后第一时间落盘，防止后续解析字段报错导致丢失现场
             session.save_http(request_body, response_body)
 
+            # 只要响应携带有效 usage.cost，无论后续是否含 error 或工具参数解析失败，立即只增不减记账
+            step_cost = _extract_usage_cost(response_body)
+            if step_cost is not None:
+                tracker["cost_recorded"] = True
+                session.add_cost(step_cost)
+            elif not tracker.get("id") and isinstance(response_body.get("id"), str):
+                tracker["id"] = response_body["id"]
+
             # 1. 拦截最外层错误（如 429 限流、401 鉴权失败等）
             if "error" in response_body:
                 raise retry.upstream_error(response_body["error"])
@@ -274,6 +339,8 @@ async def _request_step(
             ]
         except Exception as e:
             await tool_throttle.flush()
+            # 半途断流/超时/报错且未拿到 usage.cost 时，凭已捕获 gen-... ID 静默兜底回填
+            await _backfill_generation_cost(session, tracker)
             # 半截流草稿作废（前端收到重试状态时同步丢弃）
             if hooks.clear_draft:
                 hooks.clear_draft()
@@ -288,8 +355,12 @@ async def _request_step(
             await retry.sleep(retry.retry_delay(attempt, e))
             continue
         finally:
+            llm.reset_generation(gen_token)
             tool_throttle.close()
 
+        # 正常返回后清空在途 ID，防止后续执行工具期间点 Stop 误查已完成步骤的 generation
+        tracker["id"] = ""
+        tracker["cost_recorded"] = True
         await set_retry(None)
         seconds = stream_thought_seconds
         if seconds is None and thought_start is not None and thought_end is not None:
@@ -304,6 +375,7 @@ async def _perform_handoff_step(
     supports_image: bool,
     on_delta=None,
     hooks: LoopHooks | None = None,
+    gen_tracker: dict | None = None,
 ):
     """执行 100% Cache-Safe 单次交接提纯步并静态创建接力新会话。
 
@@ -333,7 +405,7 @@ async def _perform_handoff_step(
 
     try:
         msg, parsed_args_list, thought_seconds, response_body = await _request_step(
-            session, request_body, on_delta, hooks
+            session, request_body, on_delta, hooks, gen_tracker=gen_tracker
         )
     except Exception as e:
         ui_assistant["blocks"].append({
@@ -343,8 +415,17 @@ async def _perform_handoff_step(
         })
         return
 
+    configured_provider, resolved_provider = await _resolve_step_provider(
+        session, response_body
+    )
     assistant_message, _ = _record_assistant_step(
-        session, ui_assistant, msg, response_body, thought_seconds
+        session,
+        ui_assistant,
+        msg,
+        response_body,
+        thought_seconds,
+        configured_provider=configured_provider,
+        resolved_provider=resolved_provider,
     )
     summary_text = (msg.get("content") or "").strip()
 
@@ -404,6 +485,7 @@ async def run_agent_loop(
     pending_tool_calls: list[tuple[dict, dict]] = []
     pending_user_content: list[dict] = []
     active_tool_block: dict | None = None
+    active_gen_tracker: dict = {"id": "", "cost_recorded": False}
 
     async def save_and_update():
         session.save_messages()
@@ -480,7 +562,7 @@ async def run_agent_loop(
 
             try:
                 msg, parsed_args_list, thought_seconds, response_body = await _request_step(
-                    session, request_body, on_delta, hooks
+                    session, request_body, on_delta, hooks, gen_tracker=active_gen_tracker
                 )
             except Exception as e:
                 # reason="error": 不可重试的上游报错、自动重试耗尽或工具参数 JSON 解析失败
@@ -491,8 +573,17 @@ async def run_agent_loop(
                 })
                 break
 
+            configured_provider, resolved_provider = await _resolve_step_provider(
+                session, response_body
+            )
             assistant_message, usage = _record_assistant_step(
-                session, ui_assistant, msg, response_body, thought_seconds
+                session,
+                ui_assistant,
+                msg,
+                response_body,
+                thought_seconds,
+                configured_provider=configured_provider,
+                resolved_provider=resolved_provider,
             )
             if "tool_calls" in assistant_message:
                 pending_tool_calls = list(zip(assistant_message["tool_calls"], parsed_args_list))
@@ -511,7 +602,13 @@ async def run_agent_loop(
                     if queue.has_user_item(session.id) and await drain_queue():
                         continue
                     await _perform_handoff_step(
-                        session, ui_assistant, request_base, supports_image, on_delta, hooks
+                        session,
+                        ui_assistant,
+                        request_base,
+                        supports_image,
+                        on_delta,
+                        hooks,
+                        gen_tracker=active_gen_tracker,
                     )
                     break
                 # 边界 (c)：本应结束时队列非空则续跑；仅剩通知且步数用尽时交给收尾唤醒
@@ -612,7 +709,13 @@ async def run_agent_loop(
             effective_ctx = last_context_tokens + added_tool_chars // 3
             if active_limit > 0 and effective_ctx >= active_limit:
                 await _perform_handoff_step(
-                    session, ui_assistant, request_base, supports_image, on_delta, hooks
+                    session,
+                    ui_assistant,
+                    request_base,
+                    supports_image,
+                    on_delta,
+                    hooks,
+                    gen_tracker=active_gen_tracker,
                 )
                 break
 
@@ -628,6 +731,7 @@ async def run_agent_loop(
             await drain_queue()
 
     except asyncio.CancelledError:
+        await _backfill_generation_cost(session, active_gen_tracker)
         if hooks.clear_draft:
             hooks.clear_draft()
         if hooks.set_retry:

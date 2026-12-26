@@ -10,6 +10,7 @@ import requests
 from ms_harness.config import get_harness_config
 
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+OPENROUTER_PROVIDERS_URL = "https://openrouter.ai/api/v1/providers"
 ENDPOINT_TIMEOUT = 5
 
 _ONE_MILLION = Decimal("1000000")
@@ -30,8 +31,11 @@ MODEL_MODALITIES: dict[str, set[str]] = {}   # model_id -> {"text", "image", ...
 MODEL_CONTEXT_LENGTHS: dict[str, int] = {}   # model_id -> 上下文窗口；目录未给出的模型不收录
 MODEL_CATALOG_META: dict[str, dict] = {}     # model_id -> {context_length, pricing, pricing_cliff_tokens, pricing_cliff_pricing, description}
 ENDPOINT_META_CACHE: dict[tuple[str, str], dict | None] = {}  # (model_id, provider_tag) -> 端点级定价/悬崖；未命中或失败缓存 None
+PROVIDER_SLUGS: dict[str, str] = {}  # OpenRouter 品牌展示名 -> API slug 代码参数（如 "Moonshot AI" -> "moonshotai"）
+_providers_fetched = False
 _models_lock = threading.Lock()
 _endpoints_lock = threading.Lock()
+_providers_lock = threading.Lock()
 
 
 def _positive_int(value) -> int | None:
@@ -428,6 +432,60 @@ def load_effective_pricing(model_id: str, provider: str = "") -> dict | None:
     if ensure_model_catalog([model_id]) and provider:
         load_endpoint_meta(model_id, provider)
     return peek_effective_pricing(model_id, provider)
+
+
+def _lookup_provider_slug(raw_name: str) -> str | None:
+    if raw_name in PROVIDER_SLUGS:
+        return PROVIDER_SLUGS[raw_name]
+    lowered = raw_name.lower()
+    for name, slug in PROVIDER_SLUGS.items():
+        if name.lower() == lowered or slug.lower() == lowered:
+            return slug
+    return None
+
+
+def resolve_provider_slug(provider_name: str) -> str:
+    """将 OpenRouter 响应中的供应商展示名映射为 API 代码参数 slug（如 "Moonshot AI" -> "moonshotai"）。
+
+    仅在 OpenRouter 渠道下按需请求一次公开 /api/v1/providers 并进程级缓存；网络失败或未命中时静默返回原值。
+    """
+    global _providers_fetched
+    raw = (provider_name or "").strip()
+    if not raw or not _uses_model_catalog():
+        return raw
+
+    cached = _lookup_provider_slug(raw)
+    if cached is not None:
+        return cached
+    if _providers_fetched:
+        return raw
+
+    with _providers_lock:
+        cached = _lookup_provider_slug(raw)
+        if cached is not None:
+            return cached
+        if _providers_fetched:
+            return raw
+
+        try:
+            response = requests.get(OPENROUTER_PROVIDERS_URL, timeout=ENDPOINT_TIMEOUT)
+            response.raise_for_status()
+            payload = response.json()
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(data, list):
+                for item in data:
+                    if not isinstance(item, dict):
+                        continue
+                    name = (item.get("name") or "").strip()
+                    slug = (item.get("slug") or "").strip()
+                    if name and slug:
+                        PROVIDER_SLUGS[name] = slug
+        except Exception as e:
+            print(f"查询 OpenRouter Provider 列表失败：{e}")
+        finally:
+            _providers_fetched = True
+
+    return _lookup_provider_slug(raw) or raw
 
 
 def get_model_modalities(model_id: str) -> set[str]:

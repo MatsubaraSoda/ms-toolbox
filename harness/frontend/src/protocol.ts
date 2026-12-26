@@ -15,6 +15,8 @@ export interface SessionMeta extends SessionConfig {
   id: string;
   title: string;
   baseline_effort?: Effort;
+  /** 单会话持久化的真实累计花费（美元，只增不减；旧存档缺省） */
+  total_cost?: number;
 }
 
 export type AgentPreset = Partial<SessionConfig> & { name: string };
@@ -164,6 +166,8 @@ export type ServerMessage =
       session_id: string;
       meta: SessionMeta;
       messages: StoredMessage[];
+      /** 单会话持久化累计花费（美元，只增不减） */
+      total_cost?: number;
       sessions: SessionSummary[];
       draft: Draft | null;
       draft_seq: number;
@@ -180,6 +184,8 @@ export type ServerMessage =
       type: "messages";
       session_id: string;
       data: StoredMessage[];
+      /** 单会话持久化累计花费（美元，只增不减） */
+      total_cost?: number;
       sessions: SessionSummary[];
       /** 尚未转正的工具调用仍在草稿里 */
       draft?: Draft | null;
@@ -213,6 +219,7 @@ export type ServerMessage =
       type: "config_updated";
       session_id: string;
       meta: SessionMeta;
+      total_cost?: number;
       sessions: SessionSummary[];
       context_length: number | null;
       handoff_limit?: number;
@@ -231,6 +238,8 @@ export type ServerMessage =
       type: "session_rewound";
       session_id: string;
       messages: StoredMessage[];
+      /** 单会话持久化累计花费（回溯不回退） */
+      total_cost?: number;
       /** 被回溯消息的原文与附件；旁观标签页收到空串与空数组 */
       content: string;
       assets: StoredAsset[];

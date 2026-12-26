@@ -131,6 +131,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/control/requests":
             return self._json(REQUESTS)
+        if self.path == "/api/v1/providers":
+            return self._json({"data": [
+                {"name": "Moonshot AI", "slug": "moonshotai"},
+            ]})
         if self.path == "/api/v1/models":
             return self._json({"data": [
                 *[

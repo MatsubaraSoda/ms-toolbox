@@ -26,6 +26,8 @@ import type {
 export interface SessionState {
   meta: SessionMeta;
   stored: StoredMessage[];
+  /** 后端 meta.json 持久化的单会话累计花费（undefined 表示旧服务端未下发） */
+  totalCost?: number;
   draft: Draft | null;
   /** 已应用的最大流式序号 */
   seq: number;
@@ -299,12 +301,14 @@ export function reduce(state: State, action: Action): State {
     }
     case "session_loaded": {
       const base = reduceReceipt(state, action);
+      const totalCost = action.total_cost ?? action.meta.total_cost;
       return withSession(
         { ...base, sessions: share(base.sessions, action.sessions) },
         action.session_id,
         {
           meta: share(state.loaded[action.session_id]?.meta, action.meta),
           stored: action.messages,
+          totalCost,
           draft: action.draft,
           seq: action.draft_seq,
           retry: action.retry,
@@ -320,14 +324,20 @@ export function reduce(state: State, action: Action): State {
       return patchSession(
         { ...confirm(state, clientIds(action.data)), sessions: share(state.sessions, action.sessions) },
         action.session_id,
-        { stored: action.data, draft: action.draft ?? null }
+        {
+          stored: action.data,
+          draft: action.draft ?? null,
+          ...(action.total_cost !== undefined && { totalCost: action.total_cost }),
+        }
       );
     case "session_rewound": {
       const id = action.session_id;
+      const totalCost = action.total_cost ?? action.meta.total_cost;
       const next = patchSession(withSessions(state, action.sessions), id, {
         meta: share(state.loaded[id]?.meta, action.meta),
         stored: action.messages,
         draft: null,
+        ...(totalCost !== undefined && { totalCost }),
       });
       // 旁观标签页收到空串：不碰它的草稿
       return action.content ? addToDraft(next, id, { text: action.content }) : next;
@@ -373,7 +383,8 @@ export function reduce(state: State, action: Action): State {
       return { ...state, copying: action.sessionId };
     case "clear_workspace_error":
       return state.workspaceError ? { ...state, workspaceError: null } : state;
-    case "config_updated":
+    case "config_updated": {
+      const totalCost = action.total_cost ?? action.meta.total_cost;
       return patchSession(
         withSessions({ ...state, saving: undefined, workspaceError: null }, action.sessions),
         action.session_id,
@@ -382,8 +393,10 @@ export function reduce(state: State, action: Action): State {
           contextLength: action.context_length,
           handoffLimit: action.handoff_limit ?? 0,
           pricingCliff: action.pricing_cliff ?? null,
+          ...(totalCost !== undefined && { totalCost }),
         }
       );
+    }
     case "context_length":
       // 拉取期间模型可能已被改掉
       if (state.loaded[action.session_id]?.meta.model !== action.model) return state;

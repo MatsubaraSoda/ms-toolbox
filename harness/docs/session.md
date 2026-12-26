@@ -45,6 +45,7 @@
   "title": "11-17 20:51 · 07f55bc3",
   "effort": "high",
   "baseline_effort": "medium",
+  "total_cost": 0.0128,
   "workspace_dir": "D:/path/to/project",
   "model": "google/gemini-4-carbon",
   "provider": "google-ai-studio/flex",
@@ -52,6 +53,8 @@
   "system_prompt": "你是一位助手..."
 }
 ```
+
+- **`total_cost`（`float`，默认 `0.0`）**：单会话真实累计花费（美元），只增不减。新建会话与 `Session.copy()` 复制出的副本均重置为 `0.0`；加载旧会话且 `meta.json` 缺省该键（或为 `null`）时，自动从现存 `ui_messages` 的 `usage.cost` 求和初始化，一旦存在数值键则严格以 `meta.json` 为准。`rewind()` 仅截断双轨消息，**绝不减少或重置 `total_cost`**；`update_config()` 亦不会覆写它。每次请求收到 `response_body` 携带有效 `usage.cost` 时（含正常完成步、响应含 error 或工具参数 JSON 解析失败准备抛异常重试前）立即累加并落盘（防重复记账）；流式请求被用户停止（`CancelledError`）或半途断流未拿到末帧 `usage.cost`，但已捕获 `gen-...` ID 且指向 `openrouter.ai` 时，静默调用 `GET <openrouter_api_v1>/generation?id=<gen_id>`（短超时 4s）补回 `data.total_cost`。
 
 其中思考强度由两个平铺字符串字段协同维护（历史旧会话缺省时统一按 `""` 兜底兼容）：
 
@@ -98,7 +101,7 @@
 
 ### 3.3 `assistant.usage` 回合用量
 
-每完成一步 LLM 请求且响应带 `usage` 时，内核经 `usage.accumulate_usage()` 增量更新，随本步内容块一起落盘广播。之后被停止或报错，已完成步骤的消耗保留；继续执行时在原值上累加。失败或被重试的请求不计入。旧存档与尚无任何响应的回复没有此字段。回溯随消息一起删除。
+每完成一步 LLM 请求且响应带 `usage` 时，内核经 `usage.accumulate_usage()` 增量更新，随本步内容块一起落盘广播。之后被停止或报错，已完成步骤的消耗保留；继续执行时在原值上累加。失败或被重试的请求不写入 `assistant.usage`，但若响应携带 `usage.cost`（或取消/断流后经 `/generation` 回填）仍会累加至 `meta.json` 的 `total_cost`。旧存档与尚无任何响应的回复没有此字段。回溯随消息一起删除 `assistant.usage`，但**不回退 `meta.json` 的 `total_cost`**。
 
 | 字段 | 多步口径 |
 | --- | --- |
@@ -107,7 +110,7 @@
 | `cost`（美元） | 各步累加；上游从未给出时省略 |
 | `prompt_tokens` / `cached_tokens` | 最新值 |
 | `context_tokens` | 仅末步 `prompt_tokens + completion_tokens`，即当前上下文占用 |
-| `model` / `provider` | 最新有效值；响应无 `provider` 时回退 `meta.provider`，仍无则省略 |
+| `model` / `provider` | 最新有效值；会话显式配置了 `meta.provider`（已 `allow_fallbacks: false` 硬锁）时优先保留配置代码参数（如 `google-ai-studio/flex`），留空自动路由时经 `catalog.resolve_provider_slug()` 将 OpenRouter 展示名映射为 API `slug`（如 `"Moonshot AI" -> "moonshotai"`，离线或未命中保留原值） |
 
 子会话的用量记在子会话自己的消息里，不并入父会话。
 

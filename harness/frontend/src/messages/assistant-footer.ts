@@ -1,4 +1,4 @@
-/** 回复底栏：左侧复制按钮，右侧模型 / Token / 花费 */
+/** 回复底栏：左侧复制按钮，右侧模型与 Provider 标识 */
 import { el } from "../dom";
 import { copyButton } from "../ui";
 import { usageDetail, usageSummary } from "../usage";
@@ -24,14 +24,13 @@ export function renderAssistantFooter(message: AssistantMessage): HTMLElement | 
   if (message.streaming) return null;
   const copy = replyCopyButton(message);
   const { usage } = message;
-  if (!copy && !usage) return null;
+  const summary = usage ? usageSummary(usage) : "";
+  if (!copy && !summary) return null;
 
   const footer = el("div", "flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-muted-foreground");
   footer.setAttribute("data-assistant-footer", "");
   if (copy) footer.append(copy);
-  if (usage) {
-    // 窄屏换行时不拆开数字与单位
-    const summary = usageSummary(usage).replace(" tokens", "\u00a0tokens");
+  if (usage && summary) {
     const stats = el("span", "min-w-0 flex-1 select-text break-words tabular-nums", summary);
     stats.setAttribute("data-usage", "");
     stats.title = usageDetail(usage);

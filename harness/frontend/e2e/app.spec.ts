@@ -805,9 +805,9 @@ test("用量：底栏多步累加、圆环阶梯着色与浮层、回溯回退",
   await expect(main(page).getByRole("cell", { name: "前端" })).toBeVisible();
   await expect(stopButton(page)).toBeHidden();
 
-  // 两步：总量与花费累加
+  // 两步：底栏仅展示模型与 Provider（token 与花费统一收口至圆环浮层）
   const stats = footers(page).locator("[data-usage]");
-  await expect(stats).toHaveText("test/mock-model (FakeProvider) · 25.8k tokens · $0.0064");
+  await expect(stats).toHaveText("test/mock-model (FakeProvider)");
   await expect(stats).toHaveAttribute("title", "输入 13,000 / 输出 800 / 缓存 8,000 / 思考 200 / 2 步");
   // 复制图标与正文左缘对齐、与统计文本垂直居中
   const icon = (await footers(page).locator("[data-copy-reply] svg").boundingBox())!;
@@ -857,7 +857,7 @@ test("用量：底栏多步累加、圆环阶梯着色与浮层、回溯回退",
   await page.mouse.move(0, 0);
   const narrow = footers(page).last();
   await narrow.locator("[data-usage]").evaluate(
-    (e) => (e.textContent = "anthropic/claude-sonnet-5.6 (Amazon Bedrock) · 190.0k\u00a0tokens · $0.0032")
+    (e) => (e.textContent = "anthropic/claude-sonnet-5.6 (google-ai-studio/flex)")
   );
   const copy = (await narrow.locator("[data-copy-reply]").boundingBox())!;
   const text = (await narrow.locator("[data-usage]").boundingBox())!;
@@ -872,12 +872,15 @@ test("用量：底栏多步累加、圆环阶梯着色与浮层、回溯回退",
   await expect(ring(page)).toHaveAttribute("data-level", "normal");
   await ringButton(page).hover();
   await expect(popover(page)).toContainText("13.4k / 200.0k");
-  await expect(popover(page)).toContainText("本会话累计花费$0.0064");
+  // 回溯只截断消息轨，本会话累计花费保持真实总账不回退
+  await expect(popover(page)).toContainText("本会话累计花费$0.0128");
 
   // 刷新后从存档恢复
   await page.reload();
-  await expect(stats).toHaveText("test/mock-model (FakeProvider) · 25.8k tokens · $0.0064");
+  await expect(stats).toHaveText("test/mock-model (FakeProvider)");
   await expect(ring(page)).toHaveAttribute("data-level", "normal");
+  await ringButton(page).hover();
+  await expect(popover(page)).toContainText("本会话累计花费$0.0128");
   await page.getByRole("button", { name: "新建对话" }).click();
   await expect(ring(page)).toBeHidden();
 });
@@ -895,7 +898,7 @@ test("用量：生成中不挂底栏，中断后保留已完成步骤的消耗",
   await stopButton(page).click();
   await expect(main(page).getByText("已停止")).toBeVisible();
   await expect(footers(page).locator("[data-usage]")).toHaveText(
-    "test/mock-model (FakeProvider) · 12.4k tokens · $0.0032"
+    "test/mock-model (FakeProvider)"
   );
   await expect(footers(page).locator("[data-copy-reply]")).toHaveCount(0);
   await page.mouse.move(0, 0);

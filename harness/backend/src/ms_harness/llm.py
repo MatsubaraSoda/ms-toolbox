@@ -2,10 +2,13 @@
 
 import _socket
 import asyncio
+from contextvars import ContextVar
 import json
+import math
 import socket
 import threading
 import time
+from urllib.parse import urlsplit
 
 import requests
 
@@ -17,6 +20,69 @@ STREAM = True if _raw_stream is None else bool(_raw_stream)
 
 # 大模型请求超时（连接, 两次读到数据之间的最长间隔），单位秒
 LLM_TIMEOUT = (15, 180)
+# 取消/断流兜底查询 OpenRouter /generation 账单的短超时，单位秒
+GENERATION_TIMEOUT = 4
+
+# 零签名侵入地向执行循环透传在途流式请求的 gen-... ID
+_current_generation: ContextVar[dict | None] = ContextVar("_current_generation", default=None)
+
+
+def track_generation(state: dict):
+    """绑定当前协程树的 generation 追踪槽位，供取消/断流时回填真实花费"""
+    return _current_generation.set(state)
+
+
+def reset_generation(token) -> None:
+    """还原 generation 追踪上下文"""
+    _current_generation.reset(token)
+
+
+def _openrouter_api_v1(url: str) -> str | None:
+    """若 url 指向 openrouter.ai，派生对应的 /api/v1 根地址，否则返回 None"""
+    parsed = urlsplit((url or "").strip())
+    host = (parsed.hostname or "").lower()
+    if not (host == "openrouter.ai" or host.endswith(".openrouter.ai")):
+        return None
+    scheme = parsed.scheme or "https"
+    path = parsed.path or ""
+    if "/api/v1" in path:
+        base_path = path.split("/api/v1", 1)[0] + "/api/v1"
+    else:
+        base_path = "/api/v1"
+    return f"{scheme}://{parsed.netloc}{base_path}"
+
+
+async def fetch_generation_cost(gen_id: str, timeout: float = GENERATION_TIMEOUT) -> float | None:
+    """向 OpenRouter 查询单次 generation 实际结算的 total_cost（静默兜底，失败返回 None）"""
+    if not isinstance(gen_id, str) or not gen_id.startswith("gen-"):
+        return None
+    try:
+        cfg = get_harness_config()
+        api_v1 = _openrouter_api_v1(cfg.get("url", ""))
+        api_key = (cfg.get("api_key") or "").strip()
+        if not api_v1 or not api_key:
+            return None
+        response = await asyncio.to_thread(
+            requests.get,
+            f"{api_v1}/generation",
+            params={"id": gen_id},
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=timeout,
+        )
+        if not response.ok:
+            return None
+        payload = response.json()
+        data = payload.get("data") if isinstance(payload, dict) else None
+        total_cost = data.get("total_cost") if isinstance(data, dict) else None
+        if (
+            isinstance(total_cost, (int, float))
+            and not isinstance(total_cost, bool)
+            and math.isfinite(total_cost)
+        ):
+            return float(total_cost)
+    except Exception:
+        return None
+    return None
 
 
 def strip_unsupported_images(messages: list[dict], supports_image: bool) -> list[dict]:
@@ -335,6 +401,9 @@ async def _fetch_stream(url: str, headers: dict, request_body: dict, on_delta=No
                 raise chunk
 
             assembler.feed(chunk)
+            tracker = _current_generation.get()
+            if tracker is not None and assembler.id:
+                tracker["id"] = assembler.id
 
             if chunk.get("choices"):
                 delta = chunk["choices"][0].get("delta") or {}

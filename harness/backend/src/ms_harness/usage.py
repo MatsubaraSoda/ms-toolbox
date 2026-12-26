@@ -10,9 +10,16 @@ def _number(value) -> int | float:
 
 
 def accumulate_usage(
-    previous: dict | None, response_body: dict, fallback_provider: str = ""
+    previous: dict | None,
+    response_body: dict,
+    configured_provider: str = "",
+    resolved_provider: str = "",
 ) -> dict | None:
-    """返回并入本步后的新 usage；响应不带 usage 时原样返回 previous"""
+    """返回并入本步后的新 usage；响应不带 usage 时原样返回 previous。
+
+    provider 优先级：会话显式配置的精确代码参数（configured_provider，已 allow_fallbacks: false 硬锁）
+    > 外部解析后的 slug（resolved_provider）> response_body["provider"] > previous["provider"]。
+    """
     step = response_body.get("usage")
     if not isinstance(step, dict) or not step:
         return previous
@@ -35,7 +42,12 @@ def accumulate_usage(
     model = response_body.get("model") or total.get("model")
     if model:
         result["model"] = model
-    provider = response_body.get("provider") or fallback_provider or total.get("provider")
+    provider = (
+        (configured_provider or "").strip()
+        or (resolved_provider or "").strip()
+        or (response_body.get("provider") or "").strip()
+        or total.get("provider")
+    )
     if provider:
         result["provider"] = provider
 
