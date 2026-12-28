@@ -301,7 +301,7 @@ def test_create_handoff_session_clones_config_effort_titles_and_seeds_closed_tur
     next3 = handoff.create_handoff_session(source, "分支交接")
     assert next3.meta["title"] == "重构内核 (4)"
 
-    # 2. 原会话使用默认标题 + baseline_effort == "" -> 新会话使用自身默认标题且双 ""
+    # 2. 原会话使用默认标题 + 新建默认 effort（"" -> "medium"）-> 新会话使用自身默认标题且双 "medium"
     default_source = Session.create(
         {
             "workspace_dir": str(ws),
@@ -314,10 +314,44 @@ def test_create_handoff_session_clones_config_effort_titles_and_seeds_closed_tur
         title="",
     )
     assert default_source.meta["title"] == make_default_title(default_source.id)
+    assert default_source.meta["baseline_effort"] == "medium"
+    assert default_source.meta["effort"] == "medium"
     default_next = handoff.create_handoff_session(default_source, "默认标题交接")
     assert default_next.meta["title"] == make_default_title(default_next.id)
-    assert default_next.meta["baseline_effort"] == ""
-    assert default_next.meta["effort"] == ""
+    assert default_next.meta["baseline_effort"] == "medium"
+    assert default_next.meta["effort"] == "medium"
+
+    # 3. 磁盘历史旧存档（baseline_effort == "" / effort == ""）-> 接力新会话维持双 "" 原样
+    legacy_id = "20250101_000000_legacy00-0000-0000-0000-000000000001"
+    legacy_dir = default_source.session_dir.parent / legacy_id
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "id": legacy_id,
+                "title": "历史旧对话",
+                "effort": "",
+                "baseline_effort": "",
+                "workspace_dir": str(ws),
+                "model": "test-model",
+                "provider": "",
+                "tools": [],
+                "system_prompt": "",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (legacy_dir / "ui_messages.json").write_text("[]", encoding="utf-8")
+    (legacy_dir / "api_messages.json").write_text("[]", encoding="utf-8")
+    legacy_source = Session.load(legacy_id)
+    assert legacy_source.meta["baseline_effort"] == ""
+    assert legacy_source.meta["effort"] == ""
+    legacy_next = handoff.create_handoff_session(legacy_source, "历史旧会话交接")
+    assert legacy_next.meta["baseline_effort"] == ""
+    assert legacy_next.meta["effort"] == ""
+    assert Session.load(legacy_next.id).meta["baseline_effort"] == ""
+    assert Session.load(legacy_next.id).meta["effort"] == ""
 
 
 # ---------- 3. 内核点 A / 点 B 触发 + Cache-Safe 严格校验 ----------

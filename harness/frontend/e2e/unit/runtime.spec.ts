@@ -81,6 +81,8 @@ test("subagent 动词按参数与返回细分", () => {
     [subagent({ status_only: true, session_id: "s" }), "查询子任务状态"],
     [subagent({}), "查阅 Subagent 手册"],
     [subagent({ prompt: "", session_id: "", run_in_background: false }), "查阅 Subagent 手册"],
+    [subagent({ effort: "high" }), "委派子任务"],
+    [subagent({ workspace_dir: "./sub" }), "委派子任务"],
     [subagent({ system_prompt: "x" }), "委派子任务"],
     [subagent({ session_id: "s", prompt: "p" }, "session_id: s\nstatus: queued\n\n已排队"), "追加子任务指令"],
     [subagent({ session_id: "s" }), "续跑子任务"],

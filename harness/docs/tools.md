@@ -127,24 +127,26 @@ async def shell(command: str, timeout: int = 30) -> str:
 1. **第一阶段：纯静态极简常驻 Schema**：
    `subagent.__doc__` 不包含任何动态模型列表或其他工具描述（`required: []`），100% 保护主会话运行期 KV 缓存；同时也解除了启动读死配置的限制，修改 `subagents.yaml` 后无需重启 `msh` 即可实时生效。
 2. **第二阶段：纯空参 `subagent()` 返回动态完整手册**：
-   当所有入参均为默认值时，不创建会话，而是经 `asyncio.to_thread` 在工作线程中实时读取 `subagents.yaml`（以 OpenRouter 标准 `model` 为唯一键；每条除 `model` 必填外，支持可选 `provider`、`effort` 与自定义备注 `note`，均自动去除首尾空白并向后兼容旧配置），按需拉取并缓存 OpenRouter 模型目录（`/api/v1/models`）与指定 `provider` 的端点定价（`/api/v1/models/{author}/{slug}/endpoints`），为每个子模型紧凑展示：
-   - 模型 ID、支持模态（对不支持 `"image"` 的纯文本模型显式提示勿派看图任务）、上下文窗口（如 `1.05M` / `1M` / `200K`）与配置的 `provider`；
+   当所有入参（含 `effort` 与 `workspace_dir`）均为默认值时，不创建会话，而是经 `asyncio.to_thread` 在工作线程中实时读取 `subagents.yaml`（以 OpenRouter 标准 `model` 为唯一键；每条除 `model` 必填外，支持可选 `provider`、`effort` 与自定义备注 `note`，其中 `effort` 为 7 档之一，缺省 / 空串 / 旧版 `"default"` / 非法值平滑归一化为 `""` 表示使用全局默认 `medium`），按需拉取并缓存 OpenRouter 模型目录（`/api/v1/models`）与指定 `provider` 的端点定价（`/api/v1/models/{author}/{slug}/endpoints`），为每个子模型紧凑展示：
+   - 模型 ID、支持模态（对不支持 `"image"` 的纯文本模型显式提示勿派看图任务）、上下文窗口（如 `1.05M` / `1M` / `200K`）、配置的 `provider` 与默认 `effort`（如 `默认 effort: \`max\`` 或 `默认 effort: \`medium\``）；
    - 真实单价（`$/1M`，优先取匹配 `provider` 端点的折扣价如 `google-ai-studio/flex`，未命中或失败时静默回退顶层模型价），若存在 `pricing.overrides[].min_prompt_tokens` 长上下文涨价悬崖则紧跟警示（如 `⚠️ >272K 涨至 In $16.00 / Out $60.00`）；
    - 自定义 `note` 与精简后的官方 `description`（去 Markdown / URL 噪音，截断在 160 字符以内）；
-   - 若处于离线环境或非 OpenRouter 渠道，100% 优雅回退为基础展示，绝不报错或阻塞主事件循环；同时输出 `format_tools_doc()` 提取的内置工具职责清单、**本地工作区相对路径交接铁律**以及调用模式与前后台速查。
-3. **四分支路由、独立子会话与类 HTTP 报文回传**：
+   - 若处于离线环境或非 OpenRouter 渠道，100% 优雅回退为基础展示，绝不报错或阻塞主事件循环；同时输出 `format_tools_doc()` 提取的内置工具职责清单、`effort` 与 `workspace_dir` 规则、**本地工作区相对路径交接铁律**以及调用模式与前后台速查。
+3. **四分支路由、`effort` / `workspace_dir` 可选参数与类 HTTP 报文回传**：
    - 根据入参路由为：**查阅手册**（全空参）、**新建会话**（`session_id` 空 + `prompt` + `model`）、**多轮追问**（已有 `session_id` + 非空 `prompt`）或**中断续跑**（已有 `session_id` + 空 `prompt`；对已正常完成且无排队/后台子任务的会话，以及停在 `reason="handoff"` 的已交接原会话，均直接幂等返回结果、无任何写入；其余中断则继续运行以恢复或消费队列）。
-   - 子会话拥有独立的 `child_session_id` 与独立上下文，`read` / `write` / `edit` 与父会话共享同一宿主机工作区；传入 `tools` 时先经 `normalize_tool_names()` 归一化（旧名 `pwsh` 映射为 `shell`、`bash` 静默忽略）后再校验合法性并落盘。
+   - **`effort` 可选参数**：接受 OpenRouter 7 档（`max` / `xhigh` / `high` / `medium` / `low` / `minimal` / `none`）；去首尾空白后非空且不在 7 档内（含 `"default"`）一律返回前置校验 `ToolError`（列出 7 档，不创建/不修改会话）。新建留空采用 `subagents.yaml` 预设或默认 `medium`；唤醒已有会话留空保持不变，传入有效 7 档时若目标为历史 `baseline_effort == ""` 旧存档则返回 `ToolError` 拒绝修改，否则经 `_preflight` 预检后随 `update_config` 落盘。
+   - **`workspace_dir` 可选参数**：子会话独立工作区目录路径（决定 `read` / `write` / `edit` 相对路径根目录与 `shell` 默认工作目录）；去首尾空白后非空时先 `expanduser()`，相对路径相对于**当前父会话 `workspace_dir`** 解析（`(Path(parent_workspace_dir) / p).resolve()`），绝对路径直接 `.resolve()`，必须存在且为目录（否则返回前置校验 `ToolError`）。新建留空继承父会话工作区；唤醒已有会话留空保持子会话原工作区不变，非空则经 `_preflight` 预检后随 `update_config` 落盘。
+   - 子会话拥有独立的 `child_session_id` 与独立上下文；传入 `tools` 时先经 `normalize_tool_names()` 归一化（旧名 `pwsh` 映射为 `shell`、`bash` 静默忽略）后再校验合法性并落盘。
    - 执行完毕后统一按 **`session_id: <id>\nstatus: <completed|handoff|max_steps|error|stopped|async_launched|queued|running>\n\n<body>`** 格式回传：正常完成时提纯最后一轮最后一个 `text` 正文块；触发 `handoff` 时保留并回传交接总结正文、接力新会话 `next_session_id` 及直接唤醒接力新会话的调用指引。
 4. **前台 / 后台与只读查询**（`run_in_background`、`status_only`，均默认 `False`；调度细节见 [内核契约](./kernel.md) §3.4）：
 
    | 调用 | 目标状态 | 行为 |
    | --- | --- | --- |
    | 任意带 `session_id` 的执行调用 | 自身，或沿同步等待链 / 后台归属链的祖先 | 拒绝（防环路与死锁） |
-   | `status_only=True` | 任意（须已存在） | 只读：运行中返回 `running` + 正在生成参数的工具名 / 草稿 / 当前工具单行紧凑参数摘要（换行折叠且 120 字符安全截断：`read` 含 `path`/`offset`/`limit`、`write` 含 `path`/字符数、`edit` 含 `path`、`shell`（及旧名 `pwsh`/`bash` 兜底）含 `command`/`timeout`、`skill` 显示 `skill()` 或 `skill(<name>)`、`subagent` 含 `status_only`/`manual`/`session_id`/`title`/`prompt`/`model`/`bg=True`，格式为 `[正在执行工具] <name>: <summary>`）/ 最近正文摘要；空闲返回真实状态与结论。忽略其他参数，不启动、不弹中断、不改归属 |
+   | `status_only=True` | 任意（须已存在） | 只读：运行中返回 `running` + 正在生成参数的工具名 / 草稿 / 当前工具单行紧凑参数摘要（换行折叠且 120 字符安全截断：`read` 含 `path`/`offset`/`limit`、`write` 含 `path`/字符数、`edit` 含 `path`、`shell`（及旧名 `pwsh`/`bash` 兜底）含 `command`/`timeout`、`skill` 显示 `skill()` 或 `skill(<name>)`、`subagent` 含 `status_only`/`manual`/`session_id`/`title`/`prompt`/`model`/`effort`/`ws`/`bg=True`，格式为 `[正在执行工具] <name>: <summary>`）/ 最近正文摘要；空闲返回真实状态与结论。忽略其他参数，不启动、不弹中断、不改归属 |
    | 空 `prompt` | 空闲且已完结（无中断+无队列+无后台子任务，或停在 `handoff` 中断） | 幂等直接返回结果（`handoff` 提示唤醒 `next_session_id` 或传非空 `prompt`） |
    | `run_in_background=True` | 空闲（新建 / 追问 / 续跑） | 先用 `build_request` 校验（失败则不落盘、不启动），再启动并返回 `async_launched` |
-   | `run_in_background=True` + `prompt` | 忙碌 | `prompt` 以 `kind="user"` 入子会话队列，归属改挂当前会话，返回 `queued`；`tools` / `system_prompt` / `title` 不生效 |
+   | `run_in_background=True` + `prompt` | 忙碌 | `prompt` 以 `kind="user"` 入子会话队列，归属改挂当前会话，返回 `queued`；`effort` / `workspace_dir` / `tools` / `system_prompt` / `title` 不生效 |
    | `run_in_background=True` 无 `prompt` | 忙碌 | 仅返回 `running` 提示 |
    | `run_in_background=False` | 忙碌 | 拒绝 |
    | `run_in_background=False` | 空闲 | 撤销原有后台归属，同步等待子会话静默后返回结果 |

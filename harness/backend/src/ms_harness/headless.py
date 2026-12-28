@@ -10,7 +10,7 @@ import sys
 from ruamel.yaml import YAML
 
 from ms_harness import kernel
-from ms_harness.config import get_harness_config
+from ms_harness.config import DEFAULT_EFFORT, VALID_EFFORTS, get_harness_config
 from ms_harness.session import Session
 from ms_harness.tools import BUILTIN_TOOLS, normalize_tool_names
 from ms_harness.tools.subagent import (
@@ -35,17 +35,6 @@ ALLOWED_TASK_KEYS = (
     "status_only",
 )
 _ALLOWED_TASK_KEY_SET = frozenset(ALLOWED_TASK_KEYS)
-
-VALID_EFFORTS = (
-    "default",
-    "max",
-    "xhigh",
-    "high",
-    "medium",
-    "low",
-    "minimal",
-    "none",
-)
 
 _STR_KEYS = (
     "session_id",
@@ -99,10 +88,12 @@ def _load_task_yaml(task_path: str | Path) -> dict:
     return data
 
 
-def _normalize_effort(raw_effort: str) -> str:
+def _normalize_effort(raw_effort: str, *, allow_empty: bool) -> str:
     val = raw_effort.strip()
-    if val in ("", "default"):
-        return ""
+    if val == "":
+        if allow_empty:
+            return DEFAULT_EFFORT
+        raise _TaskError(f"effort 不能为空（合法值：{list(VALID_EFFORTS)}）。")
     if val not in VALID_EFFORTS:
         raise _TaskError(f"effort={raw_effort!r} 非法（合法值：{list(VALID_EFFORTS)}）。")
     return val
@@ -149,7 +140,7 @@ def _parse_task(raw: dict) -> dict:
     if raw.get("provider") is not None:
         fields["provider"] = raw["provider"].strip()
     if raw.get("effort") is not None:
-        fields["effort"] = _normalize_effort(raw["effort"])
+        fields["effort"] = _normalize_effort(raw["effort"], allow_empty=not session_id)
     if raw.get("workspace_dir") is not None:
         fields["workspace_dir"] = raw["workspace_dir"].strip()
     if raw.get("tools") is not None:
@@ -169,14 +160,12 @@ def _parse_task(raw: dict) -> dict:
 
 def _validate_effort_lock(session: Session, target_effort: str) -> None:
     baseline = session.meta.get("baseline_effort", "")
-    if baseline == "" and target_effort != "":
+    if baseline == "":
         raise _TaskError(
-            "该会话 baseline_effort 为 default（空），effort 已锁定不可改为具体档位。"
+            "该会话 baseline_effort 为空（历史旧存档），effort 已锁定不可修改。"
         )
-    if baseline != "" and target_effort == "":
-        raise _TaskError(
-            f"该会话 baseline_effort 已锁定为 {baseline!r}，effort 仅可在 7 档具体值间切换，不可退回 default。"
-        )
+    if target_effort not in VALID_EFFORTS:
+        raise _TaskError(f"effort={target_effort!r} 非法（合法值：{list(VALID_EFFORTS)}）。")
 
 
 async def _execute_task(task: dict) -> str:
@@ -206,7 +195,7 @@ async def _execute_task(task: dict) -> str:
             "workspace_dir": workspace_dir,
             "model": model,
             "provider": fields.get("provider", ""),
-            "effort": fields.get("effort", ""),
+            "effort": fields.get("effort", DEFAULT_EFFORT),
             "tools": list(fields.get("tools", [])),
             "system_prompt": fields.get("system_prompt", ""),
         }

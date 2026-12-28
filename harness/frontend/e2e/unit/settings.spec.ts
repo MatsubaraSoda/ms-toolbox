@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { applyPreset, DEFAULT_TOOLS, initialConfig, normalizeTools } from "../../src/agent-preset";
+import { applyPreset, DEFAULT_EFFORT, DEFAULT_TOOLS, EMPTY_CONFIG, initialConfig, normalizeTools } from "../../src/agent-preset";
 import type { ServerMessage, SessionConfig } from "../../src/protocol";
 import { findCopiedSession, initialState, reduce, type Action, type State } from "../../src/store";
 
@@ -13,16 +13,24 @@ const run = (state: State, ...actions: Action[]) => actions.reduce(reduce, state
 const inA = run(initialState, { type: "select", id: "a" }, loaded);
 const failed: ServerMessage = { type: "workspace_error", message: "文件夹不存在" };
 
-test("预设只覆盖已声明字段，遵守 effort 锁定与旧终端名归一化", () => {
+test("预设只覆盖已声明字段，默认 effort 为 medium，遵守历史旧存档锁定与旧终端名归一化", () => {
   expect(DEFAULT_TOOLS).toEqual(["read", "write", "edit", "shell", "subagent", "skill"]);
+  expect(DEFAULT_EFFORT).toBe("medium");
+  expect(EMPTY_CONFIG.effort).toBe("medium");
+  expect(initialConfig([]).effort).toBe("medium");
+  expect(initialConfig([{ name: "1", model: "first" }, { name: "2", model: "second" }])).toMatchObject({
+    model: "first",
+    effort: "medium",
+  });
   expect(applyPreset(config, { name: "x", model: "n", provider: "" })).toEqual({ ...config, model: "n", provider: "" });
   expect(applyPreset(config, { name: "x", effort: "high" }, { locked: true }).effort).toBe("low");
-  expect(applyPreset(config, { name: "x", effort: "" }, { forbidDefault: true }).effort).toBe("low");
+  expect(applyPreset({ ...config, effort: "" }, { name: "x", effort: "high" }, { locked: true }).effort).toBe("");
+  expect(applyPreset(config, { name: "x", effort: "" }).effort).toBe("low");
+  expect(applyPreset(config, { name: "x", effort: "xhigh" }).effort).toBe("xhigh");
   expect(applyPreset(config, { name: "x", tools: ["pwsh", "bash"] }).tools).toEqual(["shell"]);
   expect(normalizeTools(["read", "pwsh", "bash"])).toEqual(["read", "shell"]);
   expect(normalizeTools(["pwsh", "shell", "read", "pwsh"])).toEqual(["shell", "read"]);
   expect(normalizeTools(["bash"])).toEqual([]);
-  expect(initialConfig([{ name: "1", model: "first" }, { name: "2", model: "second" }]).model).toBe("first");
 });
 
 test("复制：认出副本而非同时出现的其他会话", () => {

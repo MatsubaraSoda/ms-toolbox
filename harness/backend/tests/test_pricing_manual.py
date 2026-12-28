@@ -473,7 +473,9 @@ def test_get_subagents_supports_optional_note_with_backward_compat(isolated_msh_
         "  note: '  主力编码与调研  '\n"
         "- model: openai/gpt-6.3-astra\n"
         "  provider: openai\n"
+        "  effort: default\n"
         "- model: deepseek/deepseek-v4.1-flash-1214\n"
+        "  effort: invalid-tier\n"
         "  note:\n",
         encoding="utf-8",
     )
@@ -485,8 +487,36 @@ def test_get_subagents_supports_optional_note_with_backward_compat(isolated_msh_
         "effort": "max",
         "note": "主力编码与调研",
     }
+    assert subagents["openai/gpt-6.3-astra"]["effort"] == ""
     assert subagents["openai/gpt-6.3-astra"]["note"] == ""
+    assert subagents["deepseek/deepseek-v4.1-flash-1214"]["effort"] == ""
     assert subagents["deepseek/deepseek-v4.1-flash-1214"]["note"] == ""
+
+
+def test_get_agents_normalizes_legacy_effort_and_preserves_partial_presets(isolated_msh_home: Path):
+    (isolated_msh_home / "agents.yaml").write_text(
+        "- name: legacy-default\n"
+        "  effort: default\n"
+        "- name: legacy-empty\n"
+        "  effort: ''\n"
+        "- name: legacy-null\n"
+        "  effort:\n"
+        "- name: invalid-effort\n"
+        "  effort: turbo\n"
+        "- name: explicit-high\n"
+        "  effort: ' high '\n"
+        "- name: partial-no-effort\n"
+        "  model: test-model\n",
+        encoding="utf-8",
+    )
+
+    agents = {a["name"]: a for a in config.get_agents()}
+    assert agents["legacy-default"]["effort"] == "medium"
+    assert agents["legacy-empty"]["effort"] == "medium"
+    assert agents["legacy-null"]["effort"] == "medium"
+    assert agents["invalid-effort"]["effort"] == "medium"
+    assert agents["explicit-high"]["effort"] == "high"
+    assert "effort" not in agents["partial-no-effort"]
 
 
 # ---------- 4. subagent() 无参手册渲染与离线降级 ----------
@@ -581,10 +611,11 @@ def test_subagent_manual_renders_pricing_cliff_provider_note_and_description(
     tool = create_subagent_tool(session.meta["workspace_dir"], session.id)
     manual = asyncio.run(tool())
 
-    # 1) Flex 折扣价 + 上下文 + provider + 自定义 note + 官方简介
+    # 1) Flex 折扣价 + 上下文 + provider + 默认 effort + 自定义 note + 官方简介
     assert '`"google/gemini-4-neon"`' in manual
     assert "上下文: `1.05M`" in manual
     assert "provider: `google-ai-studio/flex`" in manual
+    assert "默认 effort: `medium`" in manual
     assert "定价: In $1.50 / Out $7.50 / CacheRead $0.075 (/1M)" in manual
     assert "备注: 编码主力，性价比极高 | 简介: Gemini 4 Neon balances coding quality and speed across 1M context." in manual
 

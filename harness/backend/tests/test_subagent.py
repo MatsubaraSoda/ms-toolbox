@@ -430,10 +430,21 @@ def test_manual_and_schema_expose_background_params(router, parent):
     async def case():
         tool = _tool(parent())
         manual = await tool()
-        for word in ("run_in_background", "status_only", "无需轮询", "queued"):
+        for word in (
+            "run_in_background",
+            "status_only",
+            "无需轮询",
+            "queued",
+            "effort",
+            "workspace_dir",
+            "默认 effort: `medium`",
+        ):
             assert word in manual
-        props = function_to_tool(tool)["function"]["parameters"]["properties"]
+        schema = function_to_tool(tool)["function"]["parameters"]
+        props = schema["properties"]
         assert props["run_in_background"]["type"] == props["status_only"]["type"] == "boolean"
+        assert props["effort"]["type"] == props["workspace_dir"]["type"] == "string"
+        assert schema["required"] == []
 
     asyncio.run(case())
 
@@ -522,5 +533,275 @@ def test_subagent_normalizes_legacy_shell_tools_on_create_and_update(router, par
 
         bad = await tool(prompt="非法工具", model="test-subagent", tools=["unknown_tool"])
         assert "未知工具名" in bad and "unknown_tool" in bad
+
+    asyncio.run(case())
+
+
+def test_session_effort_7_tiers_and_legacy_archive_compat(isolated_msh_home, tmp_path):
+    from ms_harness import loop
+    from ms_harness.config import DEFAULT_EFFORT, VALID_EFFORTS, get_sessions_dir
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    # 1. 新建会话：None / "" / "default" / 缺省 均归一为 "medium"，7 档均合法
+    assert VALID_EFFORTS == ("max", "xhigh", "high", "medium", "low", "minimal", "none")
+    assert DEFAULT_EFFORT == "medium"
+    for raw in (None, "", "  ", "default"):
+        cfg = {"workspace_dir": str(ws), "model": "test-model", "provider": "", "tools": [], "system_prompt": ""}
+        if raw is not None:
+            cfg["effort"] = raw
+        s = Session.create(cfg)
+        assert s.meta["effort"] == "medium"
+        assert s.meta["baseline_effort"] == "medium"
+
+    for tier in VALID_EFFORTS:
+        s = Session.create({
+            "workspace_dir": str(ws), "model": "test-model", "provider": "",
+            "effort": tier, "tools": [], "system_prompt": "",
+        })
+        assert s.meta["effort"] == tier
+        assert s.meta["baseline_effort"] == tier
+
+    # 新建传非法 effort 抛 ValueError 且不留空目录
+    before_count = len(list(get_sessions_dir().iterdir()))
+    for invalid in ("turbo", "auto", 123):
+        with pytest.raises(ValueError, match="非法"):
+            Session.create({
+                "workspace_dir": str(ws), "model": "test-model", "provider": "",
+                "effort": invalid, "tools": [], "system_prompt": "",
+            })
+    assert len(list(get_sessions_dir().iterdir())) == before_count
+
+    # 新建会话发往 OpenRouter 时带顶层 reasoning.effort = "medium"
+    normal = Session.create({
+        "workspace_dir": str(ws), "model": "test-model", "provider": "",
+        "tools": [], "system_prompt": "",
+    })
+    body, _, _ = loop.build_request(normal)
+    assert body["reasoning"] == {"effort": "medium"}
+
+    # update_config：正常会话拒绝 default / 非法值且不篡改其他字段；可切 7 档
+    with pytest.raises(ValueError, match="非法"):
+        normal.update_config({"title": "不应生效", "effort": "default"})
+    assert Session.load(normal.id).meta["effort"] == "medium"
+    normal.update_config({"effort": "xhigh"})
+    assert Session.load(normal.id).meta["effort"] == "xhigh"
+    assert Session.load(normal.id).meta["baseline_effort"] == "medium"
+
+    # 2. 磁盘历史旧存档（baseline_effort == "" / 缺省）：原样加载、不发 reasoning、不可变档
+    legacy_id = "20250101_000000_legacy00-0000-0000-0000-000000000009"
+    legacy_dir = get_sessions_dir() / legacy_id
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "id": legacy_id,
+                "title": "历史旧存档",
+                "effort": "",
+                "baseline_effort": "",
+                "workspace_dir": str(ws),
+                "model": "test-model",
+                "provider": "",
+                "tools": [],
+                "system_prompt": "",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (legacy_dir / "ui_messages.json").write_text("[]", encoding="utf-8")
+    (legacy_dir / "api_messages.json").write_text("[]", encoding="utf-8")
+
+    legacy = Session.load(legacy_id)
+    assert legacy.meta["baseline_effort"] == ""
+    assert legacy.meta["effort"] == ""
+    legacy_body, _, _ = loop.build_request(legacy)
+    assert "reasoning" not in legacy_body
+
+    # 尝试改档仍维持不可变档保护；修改其他字段保持正常
+    legacy.update_config({"effort": "high", "system_prompt": "updated"})
+    reloaded_legacy = Session.load(legacy_id)
+    assert reloaded_legacy.meta["baseline_effort"] == ""
+    assert reloaded_legacy.meta["effort"] == ""
+    assert reloaded_legacy.meta["system_prompt"] == "updated"
+
+
+def test_subagent_effort_and_workspace_dir_routing_and_validation(
+    isolated_msh_home, router, parent, tmp_path, monkeypatch
+):
+    from ms_harness.config import get_sessions_dir
+    from ms_harness.tools.utils import ToolError
+
+    (isolated_msh_home / "subagents.yaml").write_text(
+        "- model: test-subagent\n"
+        "- model: preset-high-model\n"
+        "  effort: high\n",
+        encoding="utf-8",
+    )
+    from ms_harness import catalog
+    catalog.MODEL_MODALITIES["preset-high-model"] = {"text", "image"}
+
+    async def case():
+        session = parent()
+        parent_ws = tmp_path / "workspace"
+        sub_rel = parent_ws / "sub_rel"
+        sub_rel.mkdir(parents=True, exist_ok=True)
+        (sub_rel / "marker.txt").write_text("FROM_REL_WS", encoding="utf-8")
+        sub_abs = tmp_path / "sub_abs_dir"
+        sub_abs.mkdir(parents=True, exist_ok=True)
+        (sub_abs / "abs.txt").write_text("FROM_ABS_WS", encoding="utf-8")
+        not_a_dir = parent_ws / "plain_file.txt"
+        not_a_dir.write_text("hello", encoding="utf-8")
+
+        tool = _tool(session)
+
+        # 1. 仅传 effort / workspace_dir 不当成空参手册，返回新建 prompt 必填错误
+        only_effort = await tool(effort="high")
+        assert isinstance(only_effort, ToolError) and "prompt 不能为空" in only_effort
+        only_ws = await tool(workspace_dir="sub_rel")
+        assert isinstance(only_ws, ToolError) and "prompt 不能为空" in only_ws
+
+        # 2. 前置校验：非法 effort（含 default）与非法 workspace_dir（不存在 / 普通文件）不留脏会话
+        before_ids = {s["id"] for s in list_sessions()}
+        for bad_effort in ("default", "turbo"):
+            res = await tool(prompt="任务", model="test-subagent", effort=bad_effort)
+            assert isinstance(res, ToolError)
+            assert "max" in res and "none" in res and bad_effort in res
+        bad_missing_ws = await tool(prompt="任务", model="test-subagent", workspace_dir="no_such_subdir")
+        assert isinstance(bad_missing_ws, ToolError) and "目录不存在" in bad_missing_ws
+        bad_file_ws = await tool(prompt="任务", model="test-subagent", workspace_dir="plain_file.txt")
+        assert isinstance(bad_file_ws, ToolError) and "不是目录" in bad_file_ws
+        assert {s["id"] for s in list_sessions()} == before_ids
+
+        # 3. 新建默认 effort（未配 -> medium；subagents.yaml 配 high -> high；显式参数覆盖预设）
+        router.script("默认档", "ok1")
+        assert "status: completed" in await tool(prompt="默认档", model="test-subagent")
+        c1 = Session.load(_id_of("默认档"))
+        assert c1.meta["effort"] == "medium" and c1.meta["baseline_effort"] == "medium"
+        assert c1.meta["workspace_dir"] == str(parent_ws)
+
+        router.script("预设档", "ok2")
+        assert "status: completed" in await tool(prompt="预设档", model="preset-high-model")
+        c2 = Session.load(_id_of("预设档"))
+        assert c2.meta["effort"] == "high" and c2.meta["baseline_effort"] == "high"
+
+        # 4. 相对 workspace_dir + 显式 effort 覆盖，验证 HostFS 与 shell 工作目录真实生效
+        import sys
+
+        cwd_cmd = "(Get-Location).Path" if sys.platform == "win32" else "pwd"
+        router.script(
+            "相对工作区任务",
+            router.fake.tool_call_response("read", {"path": "marker.txt"}, call_id="c_read"),
+            router.fake.tool_call_response("write", {"path": "out.txt", "content": "written"}, call_id="c_write"),
+            router.fake.tool_call_response("shell", {"command": cwd_cmd}, call_id="c_shell"),
+            "相对目录完成",
+        )
+        res_rel = await tool(
+            prompt="相对工作区任务",
+            model="preset-high-model",
+            effort="low",
+            workspace_dir="sub_rel",
+            tools=["read", "write", "shell"],
+        )
+        assert "status: completed" in res_rel and "相对目录完成" in res_rel
+        rel_id = _id_of("相对工作区任务")
+        rel_sess = Session.load(rel_id)
+        assert rel_sess.meta["effort"] == "low" and rel_sess.meta["baseline_effort"] == "low"
+        assert rel_sess.meta["workspace_dir"] == str(sub_rel.resolve())
+        assert (sub_rel / "out.txt").read_text(encoding="utf-8") == "written"
+        rel_tool_results = _tool_results(rel_id)
+        assert "FROM_REL_WS" in rel_tool_results[0]
+        assert str(sub_rel.resolve()).lower() in rel_tool_results[2].lower()
+
+        # 5. 追问留空 workspace_dir / effort -> 保持子会话原工作区与原 effort 不变！
+        router.script("相对工作区任务", "追问保持原配置")
+        res_keep = await tool(session_id=rel_id, prompt="继续")
+        assert "status: completed" in res_keep
+        rel_after_keep = Session.load(rel_id)
+        assert rel_after_keep.meta["workspace_dir"] == str(sub_rel.resolve())
+        assert rel_after_keep.meta["effort"] == "low"
+
+        # 6. 追问显式切到绝对路径 workspace_dir 并切换 effort 至 xhigh
+        router.script(
+            "相对工作区任务",
+            router.fake.tool_call_response("read", {"path": "abs.txt"}, call_id="c_read_abs"),
+            "切换绝对工作区完成",
+        )
+        res_switch = await tool(
+            session_id=rel_id,
+            prompt="切到绝对目录",
+            effort="xhigh",
+            workspace_dir=str(sub_abs),
+        )
+        assert "status: completed" in res_switch
+        rel_after_switch = Session.load(rel_id)
+        assert rel_after_switch.meta["workspace_dir"] == str(sub_abs.resolve())
+        assert rel_after_switch.meta["effort"] == "xhigh"
+        assert rel_after_switch.meta["baseline_effort"] == "low"
+        assert "FROM_ABS_WS" in _tool_results(rel_id)[-1]
+
+        # 7. 追问历史旧存档（baseline_effort == ""）传入 effort -> 前置 ToolError 拒绝且不改存档
+        legacy_id = "20250101_000000_legacy00-0000-0000-0000-000000000010"
+        legacy_dir = get_sessions_dir() / legacy_id
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "id": legacy_id,
+                    "title": "旧子会话",
+                    "effort": "",
+                    "baseline_effort": "",
+                    "workspace_dir": str(parent_ws),
+                    "model": "test-subagent",
+                    "provider": "",
+                    "tools": [],
+                    "system_prompt": "",
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (legacy_dir / "ui_messages.json").write_text("[]", encoding="utf-8")
+        (legacy_dir / "api_messages.json").write_text("[]", encoding="utf-8")
+
+        legacy_err = await tool(session_id=legacy_id, prompt="改档", effort="high")
+        assert isinstance(legacy_err, ToolError) and "baseline_effort" in legacy_err
+        assert Session.load(legacy_id).meta["effort"] == ""
+        assert Session.load(legacy_id).meta["baseline_effort"] == ""
+
+        # 8. 忙碌子会话 run_in_background=True 入队时不改 effort / workspace_dir
+        step, started, release = router.gate("首轮完成")
+        router.script("忙碌子任务", step, "二轮完成")
+        router.script("父任务", "收到")
+        await tool(prompt="忙碌子任务", model="test-subagent", effort="low", run_in_background=True)
+        busy_id = _id_of("忙碌子任务")
+        await started.wait()
+        try:
+            q_res = await tool(
+                session_id=busy_id,
+                prompt="追加",
+                effort="max",
+                workspace_dir=str(sub_abs),
+                run_in_background=True,
+            )
+            assert "status: queued" in q_res
+            assert Session.load(busy_id).meta["effort"] == "low"
+            assert Session.load(busy_id).meta["workspace_dir"] == str(parent_ws)
+
+            # status_only 摘要校验 effort 与 ws 展示
+            busy_s = Session.load(busy_id)
+            busy_s.ui_messages[-1]["blocks"] = [{
+                "type": "tool",
+                "name": "subagent",
+                "args": {"title": "子任务", "model": "test-subagent", "effort": "high", "workspace_dir": "sub_rel"},
+                "status": "running",
+            }]
+            busy_s.save_messages()
+            status_report = await tool(session_id=busy_id, status_only=True)
+            assert 'effort="high"' in status_report and 'ws="sub_rel"' in status_report
+        finally:
+            release.set()
+            await _quiet()
 
     asyncio.run(case())

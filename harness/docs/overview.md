@@ -50,7 +50,7 @@ url: https://openrouter.ai/api/v1/chat/completions
 
 ```yaml
 - name: 编程老师
-  effort: medium                          # 思考强度（可选 default / max / xhigh / high / medium / low / minimal / none；留空或 default 则不传顶层 reasoning）
+  effort: medium                          # 思考强度（OpenRouter 7 档：max / xhigh / high / medium / low / minimal / none；留空或旧版 default 平滑归一为 medium）
   workspace_dir: D:/path/to/your/project  # 工作区目录（可在网页修改）
   model: google/gemini-4-carbon           # 模型名称
   provider: google-ai-studio/flex         # 锁定单一上游渠道以保证 KV 缓存命中（非空时固定写入单元素 order 且 allow_fallbacks: false）
@@ -66,7 +66,7 @@ url: https://openrouter.ai/api/v1/chat/completions
   provider: deepinfra/fp8/flex
 ```
 
-`subagents.yaml` 直接以 OpenRouter 标准 `model` 名称作为唯一主键配置可用子会话模型（`model` 必填，`provider`、`effort` 与 `note` 可选；`note` 会与实时定价、涨价悬崖及官方简介一并展示在 `subagent()` 手册中）：
+`subagents.yaml` 直接以 OpenRouter 标准 `model` 名称作为唯一主键配置可用子会话模型（`model` 必填，`provider`、`effort` 与 `note` 可选；`effort` 支持 7 档，缺省/空串/旧版 `default` 时新建子会话采用默认 `medium`；`note` 与默认 `effort` 会随实时定价、涨价悬崖及官方简介一并展示在 `subagent()` 手册中）：
 
 ```yaml
 - model: deepseek/deepseek-v4.1-flash-1017
@@ -113,7 +113,7 @@ url: https://openrouter.ai/api/v1/chat/completions
 - **`main.py`（极简命令行入口）**
   解析 `--webui [PORT]`、`--port <PORT>`（兼容保留）与 `--task <task.yaml>` 命令行参数；无参空敲或 `-h/--help` 直接打印自解释帮助与 `task.yaml` 标准模板（不启动 Web 服务），按需分发至 `webui.start_webui(port)` 或 `headless.run_task_file(path)`。
 - **`headless.py`（同构无头 CLI 任务执行器）**
-  与 `tools/subagent.py` 完全同构（直接复用报文格式化、头部解析、会话查找、完结判定与预检函数）。使用 `ruamel.yaml` 严格校验 `task.yaml` 白名单、8 档 `effort`、`tools` 与 `workspace_dir`，在屏蔽内部日志输出的前提下驱动 `kernel.run(session)`，仅向 `stdout` 输出唯一一份标准报文并映射 `0/1/2` 退出码（契约见 [无头 CLI 契约](./headless.md)）。
+  与 `tools/subagent.py` 完全同构（直接复用报文格式化、头部解析、会话查找、完结判定与预检函数）。使用 `ruamel.yaml` 严格校验 `task.yaml` 白名单、OpenRouter 7 档 `effort`（新建默认 `medium`）、`tools` 与 `workspace_dir`，在屏蔽内部日志输出的前提下驱动 `kernel.run(session)`，仅向 `stdout` 输出唯一一份标准报文并映射 `0/1/2` 退出码（契约见 [无头 CLI 契约](./headless.md)）。
 - **`kernel.py`（全局多会话调度中枢）**
   系统唯一运行中枢（详细调度原语、取消穿透与状态广播见 [内核调度与执行循环契约](./kernel.md)）。集中维护全局活跃进程表 `running_tasks`、流式草稿/序号、重试状态、监听器总线、队列唤醒、后台子会话归属结算与 `start`/`stop`/`run` 取消穿透，并通过 `LoopHooks` 驱动 `loop.py`（薄导出 `build_request` 与 `run_agent_loop`）。
 - **`loop.py`（单会话 ReAct 执行引擎）**

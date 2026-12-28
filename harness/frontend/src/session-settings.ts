@@ -2,8 +2,8 @@ import { el } from "./dom";
 import { iconButton } from "./ui";
 import { ArrowDownToLine, Check, Pencil, X } from "lucide";
 import { createSelect } from "./select";
-import { applyPreset, DEFAULT_TOOLS, normalizeTools } from "./agent-preset";
-import type { AgentPreset, Effort, SessionConfig, SessionMeta } from "./protocol";
+import { applyPreset, DEFAULT_EFFORT, DEFAULT_TOOLS, normalizeTools } from "./agent-preset";
+import type { AgentPreset, Effort, EffortLevel, SessionConfig, SessionMeta } from "./protocol";
 
 export interface SessionSettingsOptions {
   onSaveConfig: (config: SessionConfig, title: string) => void;
@@ -18,8 +18,7 @@ export interface SessionSettingsOptions {
 const SIDE_BUTTON_CLASS =
   "flex size-9 shrink-0 items-center justify-center rounded-lg border border-foreground/15 bg-background text-muted-foreground cursor-pointer transition-colors hover:border-foreground/25 hover:bg-foreground/5 hover:text-foreground disabled:cursor-not-allowed disabled:border-foreground/5 disabled:bg-foreground/5 disabled:opacity-50 disabled:hover:border-foreground/5 disabled:hover:bg-foreground/5 disabled:hover:text-muted-foreground";
 
-const EFFORT_OPTIONS: { value: Effort; label: string }[] = [
-  { value: "", label: "default" },
+const EFFORT_OPTIONS: { value: EffortLevel; label: string }[] = [
   { value: "max", label: "max" },
   { value: "xhigh", label: "xhigh" },
   { value: "high", label: "high" },
@@ -28,6 +27,12 @@ const EFFORT_OPTIONS: { value: Effort; label: string }[] = [
   { value: "minimal", label: "minimal" },
   { value: "none", label: "none" },
 ];
+
+const LEGACY_EFFORT_OPTION: { value: Effort; label: string; disabled: true } = {
+  value: "",
+  label: "legacy / 未指定",
+  disabled: true,
+};
 
 const CONTROL_CLASS =
   "h-9 w-full min-w-0 rounded-lg border border-foreground/15 bg-background px-2.5 text-sm text-foreground outline-none transition-colors hover:border-foreground/25 focus:border-foreground/40 disabled:cursor-not-allowed disabled:border-foreground/5 disabled:bg-foreground/5 disabled:text-foreground/75 disabled:hover:border-foreground/5";
@@ -105,8 +110,8 @@ export function createSessionSettings({
   const effortSelect = createSelect("effort", CONTROL_CLASS, () => emitDraft());
   const effortField = el("div", FIELD_CLASS, el("span", LABEL_TEXT_CLASS, "effort"), effortSelect.root);
 
-  /** 创建时指定了思考档位的会话，禁止改回 default */
-  const forbidDefaultEffort = () => hasSession && (savedMeta?.baseline_effort ?? "") !== "";
+  /** 历史旧存档（baseline_effort === ""）：思考强度只读锁定，不可变档 */
+  const isLegacyEffortSession = () => hasSession && (savedMeta?.baseline_effort ?? "") === "";
 
   // 项目文件夹
   const workspaceDirInput = el("input", CONTROL_CLASS);
@@ -215,7 +220,9 @@ export function createSessionSettings({
   root.append(sessionSettingsTitle, sessionSettingsPreset, sessionSettingsConfig);
 
   function fillConfig(config: SessionConfig) {
-    effortSelect.value = config.effort ?? "";
+    effortSelect.value = isLegacyEffortSession()
+      ? (config.effort ?? "")
+      : (config.effort || DEFAULT_EFFORT);
     setValue(workspaceDirInput, config.workspace_dir ?? "");
     setValue(modelInput, config.model ?? "");
     setValue(providerInput, config.provider ?? "");
@@ -223,15 +230,16 @@ export function createSessionSettings({
     setSelectedTools(config.tools ?? []);
   }
 
-  let effortOptionsKey = "";
+  let effortOptionsMode: "legacy" | "standard" | "" = "";
 
-  /** default 档的可选性随会话而定；模型名与可选性都没变时不重建选项 */
+  /** 新建与正常 7 档会话仅展示 7 档；历史旧存档（baseline_effort === ""）附加只读禁用兼容项用于回显 */
   function syncEffortOptions() {
-    const forbid = forbidDefaultEffort();
-    const key = `${forbid}\n${modelInput.value}`;
-    if (key === effortOptionsKey) return;
-    effortOptionsKey = key;
-    effortSelect.setOptions(EFFORT_OPTIONS.map((item) => ({ ...item, disabled: forbid && item.value === "" })));
+    const mode = isLegacyEffortSession() ? "legacy" : "standard";
+    if (mode === effortOptionsMode) return;
+    effortOptionsMode = mode;
+    effortSelect.setOptions(
+      mode === "legacy" ? [LEGACY_EFFORT_OPTION, ...EFFORT_OPTIONS] : EFFORT_OPTIONS
+    );
   }
 
   function readConfig(): SessionConfig {
@@ -258,11 +266,10 @@ export function createSessionSettings({
     titleInput.placeholder = hasSession ? "留空则恢复默认标题" : "留空则按时间与短 ID 自动生成";
 
     // baseline_effort 锁定规则（与后端 KV 缓存约束保持一致）：
-    // - 新建对话时允许自由选择 default 或任意档位；
-    // - 创建时若未开启 effort（baseline_effort === ""），后续永久锁定；
-    // - 创建时若指定了具体档位，后续编辑可在非 default 档位间切换，但禁止改回 default。
+    // - 新建对话与正常 7 档会话仅展示 OpenRouter 7 档（新建默认 medium），可自由在 7 档间切换；
+    // - 历史旧存档（baseline_effort === ""）只读回显 legacy 兼容项并永久禁用下拉框。
     syncEffortOptions();
-    effortSelect.disabled = disabled || (hasSession && !forbidDefaultEffort());
+    effortSelect.disabled = disabled || isLegacyEffortSession();
 
     sessionSettingsActions.hidden = !hasSession;
     editButton.hidden = isEditing;
@@ -330,9 +337,7 @@ export function createSessionSettings({
   applyAgentButton.addEventListener("click", () => {
     const selected = agents.find((agent) => agent.name === agentSelect.value);
     if (!selected) return;
-    const forbidDefault = forbidDefaultEffort();
-    const rule = { locked: hasSession && !forbidDefault, forbidDefault };
-    fillConfig(applyPreset(readConfig(), selected, rule));
+    fillConfig(applyPreset(readConfig(), selected, { locked: isLegacyEffortSession() }));
     if (Object.hasOwn(selected, "workspace_dir")) onClearWorkspaceError();
     emitDraft();
   });

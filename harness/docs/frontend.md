@@ -97,7 +97,8 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 - **标题**：`#draft` 的标题单独存于 `newTitle`，非空时作为 `submit_chat.title`，建会话后清空；已有会话保存时 `update_config.title` 恒带上（空串恢复默认标题）。`session_renamed` / `config_updated` 经 `withSessions()` 同步 `meta.title`；仅标题变化不打断正在进行的编辑。
 - **下拉框**：`popover="auto"` 菜单位于 top layer；焦点留在触发按钮（`role="combobox"`），方向键 / Home / End / Enter / Space / Escape 可用，页面滚动、缩放或离开设置页时收起；菜单高度收敛到视口可用空间。表单字段仅在值变化时回写，不打断光标与输入法。
 - **工具清单**：来自 `init_state.tools`（缺省用 `DEFAULT_TOOLS`）；通过 `normalizeTools()` 自动将旧会话/旧预设中的 `pwsh` 映射为 `shell`、`bash` 静默忽略（消息卡片仍保留 `pwsh`/`bash` 条目兼容历史存档展示）。
-- **预设**（`agent-preset.ts`）：点「导入预设」才生效，仅覆盖条目中声明的键（`Object.hasOwn`），从不改 `title`，遵守 `baseline_effort` 锁定。窗口 `focus` 时发 `reload_agents`，刷新下拉不改动表单。
+- **思考强度（`effort`）与历史旧存档兼容**：新建对话与正常 7 档会话下，下拉框仅展示 OpenRouter 7 档（`max` / `xhigh` / `high` / `medium` / `low` / `minimal` / `none`，新建默认 `medium`），编辑态可自由切档；打开磁盘历史旧存档（`baseline_effort === ""`）时，下拉框只读回显 `legacy / 未指定` 并永久禁用，保存其他字段不篡改双空 `effort`。
+- **预设**（`agent-preset.ts`）：点「导入预设」才生效，仅覆盖条目中声明的键（`Object.hasOwn`），从不改 `title`，遵守历史旧存档 `baseline_effort === ""` 锁定且不写入空串 `effort`。窗口 `focus` 时发 `reload_agents`，刷新下拉不改动表单。
 - **草稿配置**：`newConfig` 为 `null` 时跟随 `agents[0]`，修改后保存在内存，随首条 `submit_chat` 提交，建会话后清空。
 - **保存**：空闲时解锁编辑，`update_config` 成功（`config_updated`）后锁定；运行中强制锁定并放弃未保存编辑。
 - **目录与错误**：`workspace_dir` 手动填写；`workspace_error` 显示在字段下并保留编辑态。它与 `session_copied` 不带来源，store 以 `saving` / `copying` 记录发起方。

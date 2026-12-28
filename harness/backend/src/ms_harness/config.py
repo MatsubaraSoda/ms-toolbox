@@ -56,6 +56,17 @@ def __getattr__(name: str) -> Path:
 
 DEFAULT_HANDOFF_TOKENS = 256000
 
+VALID_EFFORTS = (
+    "max",
+    "xhigh",
+    "high",
+    "medium",
+    "low",
+    "minimal",
+    "none",
+)
+DEFAULT_EFFORT = "medium"
+
 DEFAULT_HARNESS_CONFIG_YAML = """
 port: 8000
 max_steps: 0
@@ -189,8 +200,9 @@ def get_agents() -> list[dict]:
         for key in TEXT_KEYS:
             if key in item:
                 val = "" if item[key] is None else str(item[key])
-                if key == "effort" and val == "default":
-                    val = ""
+                if key == "effort":
+                    candidate = val.strip()
+                    val = candidate if candidate in VALID_EFFORTS else DEFAULT_EFFORT
                 agent[key] = val
         if "tools" in item:
             tools = item["tools"] or []
@@ -222,10 +234,17 @@ def get_subagents() -> dict[str, dict]:
         if not model_id:
             continue
 
+        raw_effort = item.get("effort")
+        effort = ""
+        if raw_effort is not None:
+            candidate = str(raw_effort).strip()
+            if candidate in VALID_EFFORTS:
+                effort = candidate
+
         subagents[model_id] = {
             "model": model_id,
             "provider": "" if item.get("provider") is None else str(item["provider"]).strip(),
-            "effort": "" if item.get("effort") in (None, "default") else str(item["effort"]),
+            "effort": effort,
             "note": "" if item.get("note") is None else str(item["note"]).strip(),
         }
 

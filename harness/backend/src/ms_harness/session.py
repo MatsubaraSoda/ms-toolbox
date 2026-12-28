@@ -7,7 +7,12 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from ms_harness.config import _atomic_write, get_sessions_dir
+from ms_harness.config import (
+    DEFAULT_EFFORT,
+    VALID_EFFORTS,
+    _atomic_write,
+    get_sessions_dir,
+)
 from ms_harness.tools.utils import to_image_url
 
 # 会话待处理队列文件名（读写逻辑见 queue.py）
@@ -125,27 +130,58 @@ class Session:
             for k, v in cfg.items()
             if k not in ("effort", "baseline_effort", "total_cost")
         }
-        self.meta.update(updates)
 
-        if "effort" in cfg:
+        has_effort = "effort" in cfg
+        next_effort = ""
+        if has_effort:
             raw_effort = cfg["effort"]
-            effort = "" if raw_effort in (None, "default") else str(raw_effort)
+            if raw_effort is None:
+                next_effort = ""
+            elif isinstance(raw_effort, str):
+                next_effort = raw_effort.strip()
+            else:
+                raise ValueError(
+                    f"effort={raw_effort!r} 非法（合法值：{list(VALID_EFFORTS)}）。"
+                )
+            if next_effort and next_effort not in VALID_EFFORTS:
+                raise ValueError(
+                    f"effort={raw_effort!r} 非法（合法值：{list(VALID_EFFORTS)}）。"
+                )
+
+        self.meta.update(updates)
+        if has_effort:
             if baseline == "":
                 self.meta["effort"] = ""
-            elif effort:
-                self.meta["effort"] = effort
+            elif next_effort:
+                self.meta["effort"] = next_effort
 
         self.save_meta()
 
     @classmethod
     def create(cls, cfg: dict, title: str = ""):
         """新建对话：初始化目录并写入 meta.json、ui_messages.json、api_messages.json"""
+        raw_effort = cfg.get("effort")
+        if raw_effort is None:
+            effort = DEFAULT_EFFORT
+        elif isinstance(raw_effort, str):
+            val = raw_effort.strip()
+            if val in ("", "default"):
+                effort = DEFAULT_EFFORT
+            elif val in VALID_EFFORTS:
+                effort = val
+            else:
+                raise ValueError(
+                    f"effort={raw_effort!r} 非法（合法值：{list(VALID_EFFORTS)}）。"
+                )
+        else:
+            raise ValueError(
+                f"effort={raw_effort!r} 非法（合法值：{list(VALID_EFFORTS)}）。"
+            )
+
         time_str = datetime.now().strftime("%Y%m%d_%H%M%S")
         session_id = f"{time_str}_{uuid.uuid4()}"
         title = title or make_default_title(session_id)
 
-        raw_effort = cfg.get("effort")
-        effort = "" if raw_effort in (None, "default") else str(raw_effort)
         rest_cfg = {
             k: v
             for k, v in cfg.items()

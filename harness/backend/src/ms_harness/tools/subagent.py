@@ -1,10 +1,11 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
+from pathlib import Path
 import re
 
 from ms_harness import catalog, kernel, queue
-from ms_harness.config import get_sessions_dir, get_subagents
+from ms_harness.config import DEFAULT_EFFORT, VALID_EFFORTS, get_sessions_dir, get_subagents
 from ms_harness.session import Session
 from ms_harness.tools import BUILTIN_TOOLS, format_tools_doc, normalize_tool_names
 from ms_harness.tools.utils import ERROR_PREFIX, ToolError
@@ -95,6 +96,12 @@ def _summarize_running_tool(name: str, args: object) -> str:
         model = _compact_inline(args.get("model", ""), 48)
         if model:
             parts.append(f'model="{model}"')
+        effort = _compact_inline(args.get("effort", ""), 16)
+        if effort:
+            parts.append(f'effort="{effort}"')
+        ws = _compact_inline(args.get("workspace_dir", ""), 48)
+        if ws:
+            parts.append(f'ws="{ws}"')
         if args.get("run_in_background") is True:
             parts.append("bg=True")
         return _compact_inline(" | ".join(parts)) if parts else "manual"
@@ -161,6 +168,7 @@ def _format_pricing_line(effective: dict | None) -> str:
 
 def _format_model_entry(model_id: str, entry: dict, *, catalog_ready: bool) -> str:
     provider = entry.get("provider", "")
+    effort = entry.get("effort", "") or DEFAULT_EFFORT
     note = entry.get("note", "")
 
     modalities = catalog.peek_model_modalities(model_id)
@@ -184,6 +192,7 @@ def _format_model_entry(model_id: str, entry: dict, *, catalog_ready: bool) -> s
         head_parts.append(f"上下文: `{_format_tokens(ctx_len)}`")
     if provider:
         head_parts.append(f"provider: `{provider}`")
+    head_parts.append(f"默认 effort: `{effort}`")
 
     header = f'- `"{model_id}"`'
     if head_parts:
@@ -241,16 +250,19 @@ def build_subagent_manual(subagent_func) -> str:
         f"{models_section}\n\n"
         "## 2. 可选 `tools` 与本地环境规则\n"
         f"{tools_doc}\n\n"
-        "- **本地宿主机执行**：`shell` 在宿主机当前工作区内执行（Windows 为 PowerShell 7，Linux 为 Bash）；"
-        "`read` / `write` / `edit` 恒定作用于宿主机工作区。\n"
+        "- **本地宿主机执行与工作区**：`shell` 在子会话工作区内执行（Windows 为 PowerShell 7，Linux 为 Bash）；"
+        "`read` / `write` / `edit` 恒定作用于子会话宿主机工作区。`workspace_dir` 新建留空时继承当前父会话工作区，"
+        "也可传独立目录（相对路径以父会话工作区为基准解析，须为已存在目录）。\n"
+        "- **思考强度 `effort`**：支持 OpenRouter 7 档（`max` / `xhigh` / `high` / `medium` / `low` / `minimal` / `none`）；"
+        "新建留空时采用 `subagents.yaml` 预设或默认 `medium`，追问/续跑留空保持不变（不支持 `default`）。\n"
         "- **文件交接与并发写集**：跨会话交接产物须保存在工作区内并使用**工作区相对路径**（如 `\"out/plot.png\"`），"
         "勿遗留在系统临时目录；并行派发多个写操作子会话时须划分互不重叠的文件修改范围。\n\n"
         "## 3. 委派纪律与调用模式\n"
         "- **上下文隔离**：新建子会话看不到当前对话历史，`prompt` 须自包含（明确目标范围、输入路径与期望输出）；"
         "能用 `read` 或终端单步直接确认的简单操作勿过度委派。\n"
         "- **调用模式**：\n"
-        "  1. **新建**：`session_id` 留空，必传 `prompt` 与 `model`，按需传 `tools`（默认空列表）、`system_prompt`、`title`。\n"
-        "  2. **追问**：传已有 `session_id` 与新 `prompt`（`tools` / `system_prompt` 不传则沿用原配置）。\n"
+        "  1. **新建**：`session_id` 留空，必传 `prompt` 与 `model`，按需传 `effort`、`workspace_dir`、`tools`（默认空列表）、`system_prompt`、`title`。\n"
+        "  2. **追问**：传已有 `session_id` 与新 `prompt`（`effort` / `workspace_dir` / `tools` / `system_prompt` 不传则沿用原配置；历史 `baseline_effort` 为空的旧会话不可修改 `effort`）。\n"
         "  3. **续跑**：返回 `status: max_steps` 或瞬态 `status: error` 时，传 `session_id` 且 `prompt` 留空原地续跑；对已完结会话传空 `prompt` 幂等返回原结论。\n"
         "  4. **接力（`status: handoff`）**：子会话达上下文水位后自动静态创建预装现场的接力会话 `next_session_id`，传 `session_id=\"<next_session_id>\"` 与非空 `prompt` 继续推进。\n\n"
         "## 4. 同步等待与后台异步\n"
@@ -409,7 +421,7 @@ def _follow_up_busy(target_id: str, caller_id: str, prompt: str, run_in_backgrou
     return _report(
         target_id,
         "queued",
-        "指令已排入运行中子会话的待处理队列（本次仅入队消息，tools / system_prompt / title 不变更）。子会话静默后将自动投递通知，请勿轮询。",
+        "指令已排入运行中子会话的待处理队列（本次仅入队消息，effort / workspace_dir / tools / system_prompt / title 不变更）。子会话静默后将自动投递通知，请勿轮询。",
     )
 
 
@@ -450,7 +462,22 @@ async def _await_child(session: Session, caller_id: str) -> str:
     return format_subagent_result(Session.load(session.id))
 
 
+def _resolve_subagent_workspace_dir(
+    raw: str,
+    parent_workspace_dir: str,
+) -> tuple[str | None, str | None]:
+    """解析并校验 subagent 显式传入的 workspace_dir（相对路径基于当前父会话 workspace_dir 解析）"""
+    p = Path(raw).expanduser()
+    target = p.resolve() if p.is_absolute() else (Path(parent_workspace_dir) / p).resolve()
+    if not target.exists():
+        return None, ToolError(f"{ERROR_PREFIX}workspace_dir 目录不存在：{target}")
+    if not target.is_dir():
+        return None, ToolError(f"{ERROR_PREFIX}workspace_dir 不是目录：{target}")
+    return str(target), None
+
+
 def create_subagent_tool(workspace_dir: str, session_id: str = ""):
+    parent_workspace_dir = workspace_dir
     caller_id = session_id
 
     async def subagent(
@@ -460,6 +487,8 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
         system_prompt: str | None = None,
         tools: list[str] | None = None,
         model: str = "",
+        effort: str = "",
+        workspace_dir: str = "",
         run_in_background: bool = False,
         status_only: bool = False,
     ) -> str:
@@ -474,11 +503,15 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
             system_prompt (str, optional): 子会话系统提示词（新建默认空；唤醒不传则保持不变）。
             tools (list[str], optional): 启用的内置工具列表（旧名 `pwsh` 自动映射为 `shell`、旧名 `bash` 静默忽略；新建默认无工具；唤醒不传则保持不变）。
             model (str, optional): 模型 ID（新建必填，仅新建时生效）。
+            effort (str, optional): 思考强度档位（`max` / `xhigh` / `high` / `medium` / `low` / `minimal` / `none`）；新建留空时采用 `subagents.yaml` 预设或默认 `medium`，唤醒已有子会话留空时保持不变。
+            workspace_dir (str, optional): 子会话工作区目录路径（决定 `read` / `write` / `edit` 相对路径根目录与 `shell` 默认工作目录）；新建留空时继承当前父会话工作区，唤醒已有子会话留空时保持不变。
             run_in_background (bool, optional): 后台异步运行，默认 False（同步阻塞等待）。为 True 时立即返回，静默后系统自动投递通知唤醒当前会话；目标忙碌时将 `prompt` 入队追加。
             status_only (bool, optional): 为 True 时零副作用只读查询 `session_id` 当前进度或结论。
         """
         session_id = session_id.strip()
         model = model.strip()
+        effort = effort.strip()
+        workspace_dir = workspace_dir.strip()
 
         if status_only:
             return _read_status(session_id)
@@ -490,6 +523,8 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
             and system_prompt is None
             and tools is None
             and not model
+            and not effort
+            and not workspace_dir
             and not run_in_background
         )
         if is_empty_call:
@@ -497,6 +532,19 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
 
         if not session_id and not prompt:
             return ToolError(f"{ERROR_PREFIX}新建子会话时 prompt 不能为空（查阅手册请空参调用 subagent()）。")
+
+        if effort and effort not in VALID_EFFORTS:
+            return ToolError(
+                f"{ERROR_PREFIX}effort={effort!r} 非法（合法值：{list(VALID_EFFORTS)}）。"
+            )
+
+        resolved_workspace_dir: str | None = None
+        if workspace_dir:
+            resolved_workspace_dir, ws_error = _resolve_subagent_workspace_dir(
+                workspace_dir, parent_workspace_dir
+            )
+            if ws_error:
+                return ws_error
 
         if tools is not None:
             tools = normalize_tool_names(tools)
@@ -514,11 +562,18 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
                     "如需查看各模型模态、上下文窗口与定价详情，请空参调用 subagent()。"
                 )
 
+            resolved_effort = effort or subagent_map[model]["effort"] or DEFAULT_EFFORT
+            target_workspace = (
+                resolved_workspace_dir
+                if resolved_workspace_dir is not None
+                else parent_workspace_dir
+            )
+
             cfg = {
-                "workspace_dir": workspace_dir,
+                "workspace_dir": target_workspace,
                 "model": subagent_map[model]["model"],
                 "provider": subagent_map[model]["provider"],
-                "effort": subagent_map[model]["effort"],
+                "effort": resolved_effort,
                 "tools": list(tools) if tools is not None else [],
                 "system_prompt": system_prompt if system_prompt is not None else "",
             }
@@ -543,18 +598,34 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
         if not prompt and _is_finished(session):
             return format_subagent_result(session)
 
-        updates = {"workspace_dir": workspace_dir}
+        updates: dict = {}
+        if resolved_workspace_dir is not None:
+            updates["workspace_dir"] = resolved_workspace_dir
         if title.strip():
             updates["title"] = title.strip()
         if system_prompt is not None:
             updates["system_prompt"] = system_prompt
         if tools is not None:
             updates["tools"] = normalize_tool_names(tools)
+        if effort:
+            if session.meta.get("baseline_effort", "") == "":
+                return ToolError(
+                    f"{ERROR_PREFIX}该子会话 baseline_effort 为空（历史旧存档），effort 已锁定不可修改。"
+                )
+            updates["effort"] = effort
 
-        if run_in_background:
+        if updates:
             # 仅在内存中套用新配置做校验，通过后才落盘
-            session.meta.update(updates)
-            if error := await _preflight(session):
+            orig_meta = dict(session.meta)
+            mem_updates = {
+                k: v
+                for k, v in updates.items()
+                if k not in ("effort", "baseline_effort", "total_cost")
+            }
+            session.meta.update(mem_updates)
+            error = await _preflight(session)
+            session.meta = orig_meta
+            if error:
                 return error
 
         # 上面的 await 期间会话可能已被唤醒：重新核对并读取最新存档，此后到启动前不再 await
@@ -563,7 +634,12 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
         session = Session.load(target_id)
         if not prompt and _is_finished(session):
             return format_subagent_result(session)
-        session.update_config(updates)
+        if updates:
+            if "effort" in updates and session.meta.get("baseline_effort", "") == "":
+                return ToolError(
+                    f"{ERROR_PREFIX}该子会话 baseline_effort 为空（历史旧存档），effort 已锁定不可修改。"
+                )
+            session.update_config(updates)
         if prompt:
             session.add_user_message(prompt)
         else:

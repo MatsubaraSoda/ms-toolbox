@@ -1,6 +1,9 @@
 /** 后端 WebSocket 协议与存档结构（事实来源：harness/backend/src/ms_harness/{webui,kernel,session}.py） */
 
-export type Effort = "" | "max" | "xhigh" | "high" | "medium" | "low" | "minimal" | "none";
+/** OpenRouter 7 档思考强度（新建与正常会话使用） */
+export type EffortLevel = "max" | "xhigh" | "high" | "medium" | "low" | "minimal" | "none";
+/** 含历史旧存档兼容空串 ""（baseline_effort === "" 时只读回显） */
+export type Effort = "" | EffortLevel;
 
 export interface SessionConfig {
   effort: Effort;

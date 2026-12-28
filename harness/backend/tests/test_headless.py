@@ -101,6 +101,8 @@ def test_empty_args_and_help_print_manual_without_starting_webui(
     assert "--webui [PORT]" in out
     assert "--task <task.yaml>" in out
     assert "task.yaml" in out
+    assert 'effort: "medium"' in out
+    assert 'effort: "default"' not in out
     assert "退出码" in out
 
     with pytest.raises(SystemExit) as exc:
@@ -155,6 +157,7 @@ def test_mutually_exclusive_cli_flags_exit_2(
         ("missing_prompt", "model: test-model\n", "prompt 不能为空"),
         ("missing_model", "prompt: hi\n", "model 不能为空"),
         ("bad_effort", "model: test-model\nprompt: hi\neffort: turbo\n", "effort='turbo' 非法"),
+        ("default_effort_rejected", "model: test-model\nprompt: hi\neffort: default\n", "effort='default' 非法"),
         ("bad_tools", "model: test-model\nprompt: hi\ntools: [read, nonexistent]\n", "未知工具名"),
         ("bad_tools_type", "model: test-model\nprompt: hi\ntools: read\n", "字符串列表"),
         ("bad_workspace", "model: test-model\nprompt: hi\nworkspace_dir: ./no_such_dir_xyz\n", "目录不存在"),
@@ -303,16 +306,53 @@ def test_followup_resume_idempotent_and_effort_lock(
     session.ui_messages[-1]["blocks"].append({"type": "interrupt", "reason": "max_steps"})
     session.save_messages()
 
-    # 试图退回 default 触发 baseline_effort 锁 -> exit 2 且原会话未被篡改
-    bad_effort_file = _write_task(
-        tmp_path / "bad_effort.yaml",
-        f"session_id: {session.id}\neffort: default\nprompt: next\n",
+    # 试图传入已移除的 default 或显式空串 -> exit 2 且原会话未被篡改
+    for bad_yaml, expected in (
+        (f"session_id: {session.id}\neffort: default\nprompt: next\n", "effort='default' 非法"),
+        (f"session_id: {session.id}\neffort: \"\"\nprompt: next\n", "effort 不能为空"),
+    ):
+        bad_effort_file = _write_task(tmp_path / "bad_effort.yaml", bad_yaml)
+        with pytest.raises(SystemExit) as exc:
+            main.run(["--task", str(bad_effort_file)])
+        assert exc.value.code == 2
+        assert expected in capsys.readouterr().err
+        assert Session.load(session.id).meta["effort"] == "medium"
+
+    # 历史旧存档（磁盘 baseline_effort == ""）试图改为具体档位 -> 触发 baseline_effort 锁报 exit 2
+    import json
+
+    legacy_id = "20250101_000000_legacy00-0000-0000-0000-000000000002"
+    legacy_dir = get_sessions_dir() / legacy_id
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "id": legacy_id,
+                "title": "legacy",
+                "effort": "",
+                "baseline_effort": "",
+                "workspace_dir": str(ws),
+                "model": "test-model",
+                "provider": "",
+                "tools": [],
+                "system_prompt": "",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (legacy_dir / "ui_messages.json").write_text("[]", encoding="utf-8")
+    (legacy_dir / "api_messages.json").write_text("[]", encoding="utf-8")
+    legacy_lock_file = _write_task(
+        tmp_path / "legacy_lock.yaml",
+        f"session_id: {legacy_id}\neffort: high\nprompt: hi\n",
     )
     with pytest.raises(SystemExit) as exc:
-        main.run(["--task", str(bad_effort_file)])
+        main.run(["--task", str(legacy_lock_file)])
     assert exc.value.code == 2
     assert "baseline_effort" in capsys.readouterr().err
-    assert Session.load(session.id).meta["effort"] == "medium"
+    assert Session.load(legacy_id).meta["baseline_effort"] == ""
+    assert Session.load(legacy_id).meta["effort"] == ""
 
     # 2. 空 prompt 原地续跑 max_steps（并切换 effort 至 high）
     async def _resume_handler(sess: Session, on_update=None):
@@ -338,14 +378,14 @@ def test_followup_resume_idempotent_and_effort_lock(
     assert idem_out == out
     assert len(calls) == 1
 
-    # 4. 追问已有会话
+    # 4. 追问已有会话（effort 显式 null 保持原值不变）
     async def _followup_handler(sess: Session, on_update=None):
         await _append_text(sess, "追问回复", on_update)
 
     calls2 = _install_fake_loop(monkeypatch, _followup_handler)
     followup_file = _write_task(
         tmp_path / "followup.yaml",
-        f"session_id: {session.id}\nprompt: 继续补充\ntools: [read, edit]\n",
+        f"session_id: {session.id}\neffort:\nprompt: 继续补充\ntools: [read, edit]\n",
     )
     main.run(["--task", str(followup_file)])
     follow_out = capsys.readouterr().out.rstrip("\n")
@@ -353,6 +393,37 @@ def test_followup_resume_idempotent_and_effort_lock(
     assert "追问回复" in follow_out
     assert len(calls2) == 1
     assert Session.load(session.id).meta["tools"] == ["read", "edit"]
+    assert Session.load(session.id).meta["effort"] == "high"
+
+
+@pytest.mark.parametrize("effort_line", ["", "effort:\n", 'effort: ""\n'])
+def test_headless_new_session_effort_defaults_to_medium(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    effort_line: str,
+):
+    from ms_harness.headless import VALID_EFFORTS
+
+    assert VALID_EFFORTS == ("max", "xhigh", "high", "medium", "low", "minimal", "none")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    async def _handler(sess: Session, on_update=None):
+        await _append_text(sess, "ok", on_update)
+
+    _install_fake_loop(monkeypatch, _handler)
+    task_file = _write_task(
+        tmp_path / "default_medium.yaml",
+        f'model: test-model\nworkspace_dir: "{ws.as_posix()}"\n{effort_line}prompt: hi\n',
+    )
+    main.run(["--task", str(task_file)])
+    report = capsys.readouterr().out.rstrip("\n")
+    sid, status = parse_subagent_report_header(report)
+    assert status == "completed"
+    meta = Session.load(sid).meta
+    assert meta["effort"] == "medium"
+    assert meta["baseline_effort"] == "medium"
 
 
 def test_handoff_error_stopped_and_status_only(

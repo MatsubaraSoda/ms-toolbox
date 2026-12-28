@@ -40,7 +40,7 @@ msh --task path/to/task.yaml
 title: "示例任务"                     # 可选：会话标题（新建默认按时间戳生成；唤醒省略/null/空串则保持不变）
 model: "google/gemini-4-hydrogen"     # 新建必填：任意 OpenRouter 模型 ID（不受 subagents.yaml 白名单限制）
 provider: ""                          # 可选：锁定单一上游渠道 slug（留空自动路由；唤醒显式 "" 可清空锁定）
-effort: "default"                     # 可选：default / max / xhigh / high / medium / low / minimal / none
+effort: "medium"                      # 可选：max / xhigh / high / medium / low / minimal / none（新建默认 medium）
 workspace_dir: "."                    # 可选：新建默认 os.getcwd()；相对路径 resolve 后校验目录存在
 tools:                                # 可选：内置 6 原语（read / write / edit / shell / subagent / skill）
   - read                              #       旧名 pwsh 自动映射为 shell，bash 静默忽略，未知工具报 exit 2
@@ -61,7 +61,7 @@ prompt: |                             # 新建必填；已有会话留空可原�
 | `prompt` | `str` | 新建时去空白后须非空；保留多行原文；已有会话留空或全空白视为续跑 / 幂等查询 |
 | `model` | `str` | **不受 `subagents.yaml` 白名单限制**；新建必填非空，更新时显式传入空串报 `exit 2`；目录存在性与模态由启动前 `kernel.build_request` 预检 |
 | `provider` | `str`（可选） | 新建默认 `""`；更新时显式 `""` 表示清空渠道锁定（恢复自动路由） |
-| `effort` | `str`（可选） | 允许省略 / `null` / `""` / `"default"`（归一为 `""`）及 7 档 `"max"`, `"xhigh"`, `"high"`, `"medium"`, `"low"`, `"minimal"`, `"none"`；其他值报 `exit 2`。更新已有会话时严格遵守 `baseline_effort` 双向锁定（见 [session.md](./session.md) §2），冲突报 `exit 2` |
+| `effort` | `str`（可选） | 统一 OpenRouter 7 档 `VALID_EFFORTS = ("max", "xhigh", "high", "medium", "low", "minimal", "none")`（不再支持 `"default"`）。新建时省略 / `null` / `""` 归一为默认 `"medium"`，传 `"default"` 或其他非法值报 `exit 2`；更新已有会话时省略 / `null` 保持不变，显式传 `""` / `"default"` / 非法值报 `exit 2`，对历史 `baseline_effort == ""` 旧存档尝试改档触发锁定报错 `exit 2`（见 [session.md](./session.md) §2） |
 | `workspace_dir` | `str`（可选） | 新建缺省取 `os.getcwd()`；相对路径按 `Path(raw).expanduser().resolve()` 解析，必须 `is_dir()`；更新时显式传空串报 `exit 2` |
 | `tools` | `list[str]`（可选） | 新建默认 `[]`；先经 `normalize_tool_names` 归一（`pwsh -> shell`、忽略 `bash`），再校验所有元素均属于 `BUILTIN_TOOLS`（`read`、`write`、`edit`、`shell`、`subagent`、`skill`） |
 | `system_prompt` | `str`（可选） | 新建默认 `""`；保留原文换行；更新时省略或 `null` 保持不变，显式 `""` 可清空 |

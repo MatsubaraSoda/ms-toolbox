@@ -31,7 +31,7 @@ task.yaml 完整模板（仅允许以下 10 个顶层键，未知键将报 exit 
   title: "示例任务"                        # 可选：会话标题（新建默认按时间戳生成）
   model: "google/gemini-4-hydrogen"        # 新建必填：任意 OpenRouter 模型 ID（不受 subagents.yaml 限制）
   provider: ""                             # 可选：锁定单一上游渠道 slug（留空自动路由）
-  effort: "default"                        # 可选：default / max / xhigh / high / medium / low / minimal / none
+  effort: "medium"                         # 可选：max / xhigh / high / medium / low / minimal / none（新建默认 medium）
   workspace_dir: "."                       # 可选：新建默认当前目录；相对路径按 resolve 解析且须存在
   tools:                                   # 可选：内置 6 原语（read / write / edit / shell / subagent / skill）
     - read                                 #       旧名 pwsh 自动映射为 shell，bash 静默忽略，未知工具报 exit 2

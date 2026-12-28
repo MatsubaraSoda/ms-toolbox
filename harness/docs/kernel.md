@@ -36,7 +36,7 @@
   - **按需联网加载（阻塞，须放工作线程，失败静默降级不抛异常）**：`ensure_model_catalog()`、`load_context_length()`、`load_model_meta()`、`load_endpoint_meta()`、`load_effective_pricing()`。
 - **扁平工具组装与旧名兼容**：调用 `build_tools()` 组装当前勾选的内置工具（先经 `normalize_tool_names()` 将旧名 `pwsh` 映射为 `shell`、`bash` 静默忽略，再静默忽略其他未知旧工具名；为 `read`/`write`/`edit` 恒定注入 `HostFS`，同时透传 `supports_image`）。
 - **KV 缓存与单一渠道锁定**：当请求目标为 OpenRouter 时，顶层自动注入 `session_id: session.id`；若配置了非空的 `provider`，固定生成 `"provider": {"order": [meta["provider"]], "allow_fallbacks": False}` 锁定单一上游渠道，防止跨供应商漂移导致 KV 缓存失效；此外，针对默认关闭隐式缓存的 Anthropic Claude 系列模型（`anthropic/` 或 `~anthropic/`），顶层额外自动注入 `"cache_control": {"type": "ephemeral"}`（默认 5 分钟 TTL 自动推进断点，不侵入通用 `api_messages`）。
-- **顶层思考强度基线固定**：当请求目标为 OpenRouter 且 `meta["baseline_effort"]` 非空时，顶层固定注入 `"reasoning": {"effort": meta["baseline_effort"]}`（为空即 `default` 时不携带 `reasoning` 字段）。后续轮次中途调整 `effort` 均在 `api_messages` 中通过 `configuration_update` 消息完成，绝不改动请求体顶层 `reasoning`，避免请求前缀变化导致历史 KV 缓存失效。
+- **顶层思考强度基线固定**：当请求目标为 OpenRouter 且 `meta["baseline_effort"]` 非空时，顶层固定注入 `"reasoning": {"effort": meta["baseline_effort"]}`（新建会话统一为 7 档，默认 `medium`；仅历史旧存档 `baseline_effort == ""` 时不携带 `reasoning` 字段）。后续轮次中途调整 `effort` 均在 `api_messages` 中通过 `configuration_update` 消息完成，绝不改动请求体顶层 `reasoning`，避免请求前缀变化导致历史 KV 缓存失效。
 - **按需挂载 `system` 消息与纯文本模型历史图片动态降级**：`api_messages.json` 不存储顶置系统提示词；每步发请求前先通过 `strip_unsupported_images(session.api_messages, supports_image)` 在**当次内存请求副本**中按需将不支持图像输入模型的历史 `image_url` 内容块替换为占位文本 `[图片已省略：当前模型不支持图像输入]`（绝不修改磁盘上的 `api_messages.json`，确保中途切纯文本模型不报 `400` 且随时切回视觉模型时历史图片完好），再将 `{"role": "system", "content": session.meta["system_prompt"]}` 动态拼入 `messages[0]`。
 
 ### 2.2 核心执行循环（`run_agent_loop`）

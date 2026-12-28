@@ -396,9 +396,12 @@ test("#draft：标题、工具、自定义下拉与 Enter 发送", async ({ page
   expect(await view(page).evaluate((e) => e.scrollHeight - e.clientHeight)).toBe(0);
   await shot(page, "11-draft-settings");
 
-  // 鼠标选择
+  // 鼠标选择：新建默认 medium，仅展示 7 档 OpenRouter 思考强度（无 default）
+  await expect(combo(page, "effort")).toHaveText("medium");
   await combo(page, "effort").click();
-  await expect(option(page, "default")).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("option")).toHaveCount(7);
+  await expect(option(page, "default")).toHaveCount(0);
+  await expect(option(page, "medium")).toHaveAttribute("aria-selected", "true");
   await expect(option(page, "none")).toBeInViewport();
   // 全部档位无需滚动即可见
   expect(await page.getByRole("listbox").evaluate((e) => e.scrollHeight - e.clientHeight)).toBe(0);
@@ -456,15 +459,18 @@ test("#draft：标题、工具、自定义下拉与 Enter 发送", async ({ page
   expect(meta).toMatchObject({ title: "收官验收对话", effort: "high", baseline_effort: "high" });
   expect([...meta.tools].sort()).toEqual(["shell", "skill", "subagent"]);
 
-  // 指定过档位的会话不可改回 default
+  // 正常 7 档会话编辑态仅展示 7 个档位（无 default），且可自由切档
   await page.getByTitle("当前对话设置").click();
   await page.getByTitle("编辑").click();
+  await expect(combo(page, "effort")).toBeEnabled();
   await combo(page, "effort").click();
-  await expect(option(page, "default")).toHaveAttribute("aria-disabled", "true");
+  await expect(page.getByRole("option")).toHaveCount(7);
+  await expect(option(page, "default")).toHaveCount(0);
   await page.keyboard.press("Escape");
 
   await page.getByRole("button", { name: "新建对话" }).click();
   await expect(field(page, "title")).toHaveValue("");
+  await expect(combo(page, "effort")).toHaveText("medium");
 });
 
 test("设置面板：改标题、预设局部覆盖、工具勾选与保存", async ({ page }) => {
@@ -489,8 +495,9 @@ test("设置面板：改标题、预设局部覆盖、工具勾选与保存", as
   }
   await shot(page, "14-settings-locked");
   await page.getByTitle("编辑").click();
-  // 创建时未开启 effort：永久锁定
-  await expect(combo(page, "effort")).toBeDisabled();
+  // 新建会话默认 baseline_effort="medium"，编辑态允许在 7 档间切换
+  await expect(combo(page, "effort")).toBeEnabled();
+  await expect(combo(page, "effort")).toHaveText("medium");
 
   await expect(checkbox(page, "shell")).toBeChecked();
   await checkbox(page, "shell").uncheck();
@@ -532,6 +539,53 @@ test("设置面板：改标题、预设局部覆盖、工具勾选与保存", as
   await expect(checkbox(page, "shell")).not.toBeChecked();
   await expectNoOverflow(page);
   await shot(page, "03-settings");
+
+  // 历史旧存档（baseline_effort === ""）：只读显示 legacy 兼容状态、编辑态保持禁用且保存不篡改双空
+  const legacyId = "20250101_000000_legacy00-0000-0000-0000-000000000099";
+  const legacyDir = path.join(harness.home, "sessions", legacyId);
+  fs.mkdirSync(legacyDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(legacyDir, "meta.json"),
+    JSON.stringify({
+      id: legacyId,
+      title: "历史旧存档会话",
+      effort: "",
+      baseline_effort: "",
+      workspace_dir: harness.workspace,
+      model: "test/mock-model",
+      provider: "",
+      tools: ["read"],
+      system_prompt: "",
+    }),
+    "utf-8"
+  );
+  fs.writeFileSync(path.join(legacyDir, "ui_messages.json"), "[]", "utf-8");
+  fs.writeFileSync(path.join(legacyDir, "api_messages.json"), "[]", "utf-8");
+
+  await page.goto(`${harness.url}/#session/${encodeURIComponent(legacyId)}`);
+  await page.getByTitle("当前对话设置").click();
+  await expect(combo(page, "effort")).toHaveText("legacy / 未指定");
+  await expect(combo(page, "effort")).toBeDisabled();
+  await page.getByTitle("编辑").click();
+  await expect(title).toBeEnabled();
+  await expect(combo(page, "effort")).toBeDisabled();
+  await expect(combo(page, "effort")).toHaveText("legacy / 未指定");
+  await title.fill("历史旧存档已改名");
+  await page.getByTitle("确认").click();
+  await expect(page.getByTitle("编辑")).toBeVisible();
+  expect(readMeta(legacyId)).toMatchObject({
+    title: "历史旧存档已改名",
+    effort: "",
+    baseline_effort: "",
+  });
+
+  // 切回 #draft：不再残留 legacy 项，干净 7 档默认 medium
+  await page.getByRole("button", { name: "新建对话" }).click();
+  await expect(combo(page, "effort")).toHaveText("medium");
+  await expect(combo(page, "effort")).toBeEnabled();
+  await combo(page, "effort").click();
+  await expect(page.getByRole("option")).toHaveCount(7);
+  await page.keyboard.press("Escape");
 });
 
 test("左下角“应用目录”只发送 open_app_dir", async ({ page }) => {

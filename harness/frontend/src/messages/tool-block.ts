@@ -86,9 +86,19 @@ const stringArg = (block: ToolBlock, key: string): string => {
 
 /** 空参调用只返回手册（与后端 subagent 的判断一致） */
 function isManualLookup({ args }: ToolBlock): boolean {
-  const { prompt, session_id, title, model, system_prompt, tools, run_in_background } = args;
+  const {
+    prompt,
+    session_id,
+    title,
+    model,
+    effort,
+    workspace_dir,
+    system_prompt,
+    tools,
+    run_in_background,
+  } = args;
   return (
-    !prompt && !session_id && !title && !model && !run_in_background &&
+    !prompt && !session_id && !title && !model && !effort && !workspace_dir && !run_in_background &&
     system_prompt == null && !(Array.isArray(tools) && tools.length)
   );
 }

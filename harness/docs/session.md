@@ -55,10 +55,11 @@
 
 - **`total_cost`（`float`，默认 `0.0`）**：单会话真实累计花费（美元），只增不减。新建会话与 `Session.copy()` 复制出的副本均重置为 `0.0`；加载旧会话且 `meta.json` 缺省该键（或为 `null`）时，自动从现存 `ui_messages` 的 `usage.cost` 求和初始化，一旦存在数值键则严格以 `meta.json` 为准。`rewind()` 仅截断双轨消息，**绝不减少或重置 `total_cost`**；`update_config()` 亦不会覆写它。每次请求收到 `response_body` 携带有效 `usage.cost` 时（含正常完成步、响应含 error 或工具参数 JSON 解析失败准备抛异常重试前）立即累加并落盘（防重复记账）；流式请求被用户停止（`CancelledError`）或半途断流未拿到末帧 `usage.cost`，但已捕获 `gen-...` ID 且指向 `openrouter.ai` 时，静默调用 `GET <openrouter_api_v1>/generation?id=<gen_id>`（短超时 4s）补回 `data.total_cost`。
 
-其中思考强度由两个平铺字符串字段协同维护（历史旧会话缺省时统一按 `""` 兜底兼容）：
+其中思考强度统一采用 OpenRouter 7 档（`VALID_EFFORTS = ("max", "xhigh", "high", "medium", "low", "minimal", "none")`，新建默认 `DEFAULT_EFFORT = "medium"`，不再提供 `"default"` 选项），由两个平铺字符串字段协同维护：
 
-- **`baseline_effort`**：会话创建时锁定的顶层思考强度基线（`""` 对应 `default`，或 `max` / `xhigh` / `high` / `medium` / `low` / `minimal` / `none` 7 档之一），专供 `kernel.build_request()` 固定组装请求体顶层 `reasoning.effort`。仅当历史为空（`len(api_messages) == 0`）时改了 `effort` 再发首条消息才会刷新，其余情况**恒定不变**（`rewind` 同时把 `effort` 回滚到保留历史实际生效的值）。
-- **`effort`**：右侧边栏当前保存的目标思考强度（专供前端表单回显，并在下一轮发送 `user` 消息时触发 `configuration_update`）。受双向防呆规则约束：当 `baseline_effort == ""` 时锁定为 `""` 不可修改；当 `baseline_effort` 非空时仅允许在 7 个具体档位间切换，不可退回 `""`（`default`）。
+- **`baseline_effort`**：会话创建时锁定的顶层思考强度基线，专供 `kernel.build_request()` 固定组装请求体顶层 `reasoning.effort`。`Session.create()` 收到 `None` / `""` / 历史遗留 `"default"` 时统一归一化为 `"medium"`（其余非法值直接抛 `ValueError`），写入 `meta["effort"] = meta["baseline_effort"] = effort`。仅当历史为空（`len(api_messages) == 0`）时改了 `effort` 再发首条消息才会刷新，其余情况**恒定不变**（`rewind` 同时把 `effort` 回滚到保留历史实际生效的值）。
+- **`effort`**：右侧边栏当前保存的目标思考强度（专供前端表单回显，并在下一轮发送 `user` 消息时触发 `configuration_update`）。所有新建会话均持有具体 7 档基线，后续可随时在 7 档间切换；`update_config()` 拒绝不在 7 档内的非空值（含 `"default"`，抛 `ValueError`）。
+- **历史旧存档无损只读兼容**：磁盘上已存在的历史旧会话若 `baseline_effort == ""`（或缺省），`Session.load()` 原样保留 `baseline_effort == ""` 与 `effort == ""`（绝不篡改磁盘存档）：`loop.py` 维持不注入 `reasoning` 字段以防击穿历史 KV 缓存；`session.update_config()` / `headless._validate_effort_lock()` / `subagent` 均对其维持不可变档保护；前端只读展示 `legacy / 未指定` 并永久禁用该下拉框。
 
 > **设计动机：为什么本地需要多维护一个 `baseline_effort`，而不能只存一个 `effort`？**
 > 1. **保存配置与发送消息存在时间差**：OpenRouter 严禁在 `messages` 中连续出现两条相邻的 `configuration_update`（直接返回 `400`）。因此用户在右侧边栏修改思考强度并点击 `✓` 保存时，不能立即写入 `api_messages`，必须先落盘暂存在 `meta.json` 中，等到真正发送下一条 `user` 消息时再延迟注入。
@@ -96,7 +97,7 @@
 - **`get_interrupt() -> dict | None`**：检查末尾消息是否为 `assistant` 且最后一个 block 为 `type == "interrupt"`，是则返回该字典，否则返回 `None`。
 - **`pop_interrupt() -> dict | None`**：仅在 `get_interrupt()` 非空时弹出末尾中断块并落盘（防止无按钮约束的 Subagent 或 CLI 误删正常正文块）。
 - **放弃恢复自动清理**：`add_user_message()` 在追加新提问开头会自动调用一次 `pop_interrupt()`，收起上一轮未恢复而遗留的旧中断块。
-- **静态预装接力首轮（`Session.seed_closed_turn` 与 `handoff.create_handoff_session`）**：自动交接时在存储层完整克隆原会话 `model`、`provider`、`tools`（拷贝）、`workspace_dir`、`system_prompt`（思考强度 `baseline_effort` 与 `effort` 一步对齐为原会话当前目标 `effort`，原 `baseline_effort == ""` 则均保持 `""`；默认标题生成新默认标题，自定义标题按 `"标题 (2)"` / `"标题 (3)"` 优雅递增无叠罗汉），通过 `extract_file_operations(source.api_messages, source.ui_messages)`（优先依据 `ui_messages` 结构化 `status == "completed"` 判定，缺失映射时回退共享常量）提取文件足迹，经 `seed_closed_turn()` 在双轨预装第 0 条 `user`（`rewind_to: 0`，含 `<handoff_context source_session_id="...">` 与文件足迹）与第 1 条闭合 `assistant` 确认文本并原子落盘，不自动启动运行。
+- **静态预装接力首轮（`Session.seed_closed_turn` 与 `handoff.create_handoff_session`）**：自动交接时在存储层完整克隆原会话 `model`、`provider`、`tools`（拷贝）、`workspace_dir`、`system_prompt`（正常 7 档会话将 `baseline_effort` 与 `effort` 一步对齐为原会话当前目标 `effort`；历史旧存档 `baseline_effort == ""` 则维持双 `""` 原样以免向旧模型突然注入 `reasoning`；默认标题生成新默认标题，自定义标题按 `"标题 (2)"` / `"标题 (3)"` 优雅递增无叠罗汉），通过 `extract_file_operations(source.api_messages, source.ui_messages)`（优先依据 `ui_messages` 结构化 `status == "completed"` 判定，缺失映射时回退共享常量）提取文件足迹，经 `seed_closed_turn()` 在双轨预装第 0 条 `user`（`rewind_to: 0`，含 `<handoff_context source_session_id="...">` 与文件足迹）与第 1 条闭合 `assistant` 确认文本并原子落盘，不自动启动运行。
 
 ### 3.3 `assistant.usage` 回合用量
 

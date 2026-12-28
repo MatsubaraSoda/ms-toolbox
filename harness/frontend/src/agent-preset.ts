@@ -1,5 +1,5 @@
 /** 对话配置的纯逻辑：agents.yaml 局部覆盖积木与旧终端名归一化 */
-import type { AgentPreset, SessionConfig } from "./protocol";
+import type { AgentPreset, EffortLevel, SessionConfig } from "./protocol";
 
 /** init_state 到达前（或后端未下发）的工具清单 */
 export const DEFAULT_TOOLS = [
@@ -11,8 +11,10 @@ export const DEFAULT_TOOLS = [
   "skill",
 ];
 
+export const DEFAULT_EFFORT: EffortLevel = "medium";
+
 export const EMPTY_CONFIG: SessionConfig = {
-  effort: "",
+  effort: DEFAULT_EFFORT,
   workspace_dir: "",
   model: "",
   provider: "",
@@ -23,10 +25,8 @@ export const EMPTY_CONFIG: SessionConfig = {
 const PRESET_KEYS = ["effort", "workspace_dir", "model", "provider", "system_prompt", "tools"] as const;
 
 export interface EffortRule {
-  /** 创建时未开启 effort：永久锁定 */
+  /** 历史旧存档（baseline_effort === ""）：effort 永久锁定 */
   locked?: boolean;
-  /** 创建时指定了档位：禁止改回 default */
-  forbidDefault?: boolean;
 }
 
 /** 旧终端名归一化：pwsh → shell，bash 静默丢弃，保序去重 */
@@ -52,7 +52,7 @@ export function applyPreset(
   const next: Record<string, unknown> = { ...current };
   for (const key of PRESET_KEYS) {
     if (!Object.hasOwn(preset, key)) continue;
-    if (key === "effort" && (rule.locked || (rule.forbidDefault && !preset.effort))) continue;
+    if (key === "effort" && (rule.locked || !preset.effort)) continue;
     next[key] = preset[key];
   }
   const result = next as unknown as SessionConfig;

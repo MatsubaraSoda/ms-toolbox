@@ -429,7 +429,11 @@ async def ws_handler(websocket):
                 cfg["workspace_dir"] = workspace_dir
                 title = _pop_title(data, cfg)
                 session = Session.load(session_id)
-                session.update_config(cfg)
+                try:
+                    session.update_config(cfg)
+                except ValueError as e:
+                    await send_error(msg_type, str(e))
+                    continue
                 if title is not None:
                     # 传空串即恢复默认标题
                     session.rename(title or make_default_title(session_id))
@@ -469,7 +473,11 @@ async def ws_handler(websocket):
 
                     cfg["workspace_dir"] = workspace_dir
                     title = _pop_title(data, cfg)
-                    session = Session.create(cfg, title=title or "")
+                    try:
+                        session = Session.create(cfg, title=title or "")
+                    except ValueError as e:
+                        await send_error(msg_type, str(e))
+                        continue
                     await send_fn({
                         "type": "session_loaded",
                         "session_id": session.id,

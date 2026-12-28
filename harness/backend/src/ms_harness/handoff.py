@@ -11,7 +11,9 @@ import re
 
 from ms_harness import catalog
 from ms_harness.config import (
+    DEFAULT_EFFORT,
     DEFAULT_HANDOFF_TOKENS,
+    VALID_EFFORTS,
     get_handoff_tokens,
     parse_handoff_tokens,
 )
@@ -318,17 +320,20 @@ def build_handoff_context_message(
 def create_handoff_session(source: Session, summary_md: str) -> Session:
     """静态克隆原会话配置创建接力新会话，预装首轮已闭合交接上下文并落盘（花费 $0，不启动运行）"""
     source_meta = source.meta
-    source_baseline = source_meta.get("baseline_effort", "")
-    source_effort = source_meta.get("effort", "")
+    source_baseline = str(source_meta.get("baseline_effort") or "").strip()
+    source_effort = str(source_meta.get("effort") or "").strip()
 
     # 思考强度对齐契约：新会话无历史 api_messages，baseline_effort 与 effort 一步对齐到原会话当前目标 effort；
-    # 若原 baseline_effort == ""（即 default），两者均保持 ""
-    if not source_baseline:
-        cloned_effort = ""
+    # 若源会话为历史旧存档（baseline_effort == ""），维持双空原样以免突然向旧模型注入 reasoning
+    preserve_legacy_empty = not source_baseline
+    if preserve_legacy_empty:
+        cloned_effort = DEFAULT_EFFORT
+    elif source_effort in VALID_EFFORTS:
+        cloned_effort = source_effort
+    elif source_baseline in VALID_EFFORTS:
+        cloned_effort = source_baseline
     else:
-        cloned_effort = "" if source_effort in (None, "", "default") else str(source_effort)
-        if not cloned_effort:
-            cloned_effort = str(source_baseline)
+        cloned_effort = DEFAULT_EFFORT
 
     cfg = {
         "workspace_dir": source_meta.get("workspace_dir", ""),
@@ -341,6 +346,9 @@ def create_handoff_session(source: Session, summary_md: str) -> Session:
 
     title = make_handoff_title(source)
     next_session = Session.create(cfg, title=title)
+    if preserve_legacy_empty:
+        next_session.meta["effort"] = ""
+        next_session.meta["baseline_effort"] = ""
 
     modified_files, read_files = extract_file_operations(source.api_messages, source.ui_messages)
     context_text = build_handoff_context_message(
