@@ -16,6 +16,28 @@ RETRY_JITTER = 0.5
 RATE_LIMIT_FACTOR = 1.5
 MAX_RETRY_AFTER = 30.0
 
+# 空回复 / 畸形响应类内容级异常的有界自愈参数与长思考钱包熔断护栏
+MAX_MALFORMED_RETRIES = 2
+MALFORMED_RETRY_COST_CAP = 0.20
+MALFORMED_LONG_COMPLETION_TOKENS = 1024
+
+# 上游确定性安全/策略拦截原生结束码（0 次自动重试）
+SAFETY_FINISH_REASONS = frozenset({
+    "SAFETY",
+    "RECITATION",
+    "PROHIBITED_CONTENT",
+    "BLOCKLIST",
+    "SPII",
+    "IMAGE_SAFETY",
+})
+
+# 上游畸形输出原生结束码（即使带半截 tool_calls 也须拦截重来）
+MALFORMED_NATIVE_FINISH_REASONS = frozenset({
+    "MALFORMED_RESPONSE",
+    "MALFORMED_FUNCTION_CALL",
+    "UNEXPECTED_TOOL_CALL",
+})
+
 # 退避等待（可取消）；测试可替换
 sleep = asyncio.sleep
 
@@ -48,6 +70,25 @@ class UpstreamError(Exception):
         self.transient = transient
         self.status = status
         self.retry_after = retry_after
+
+
+class MalformedResponseError(UpstreamError):
+    """上游返回 200 响应但正文为空白、无有效输出或原生结束码指示畸形（有界自愈）"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        finish_reason: str | None = None,
+        native_finish_reason: str | None = None,
+        cost: float = 0.0,
+        completion_tokens: int = 0,
+    ):
+        super().__init__(message, transient=True)
+        self.finish_reason = finish_reason
+        self.native_finish_reason = native_finish_reason
+        self.cost = cost
+        self.completion_tokens = completion_tokens
 
 
 def _as_status(value) -> int | None:

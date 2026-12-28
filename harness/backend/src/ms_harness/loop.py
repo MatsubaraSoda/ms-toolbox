@@ -148,17 +148,135 @@ def _extract_usage_cost(response_body: dict) -> float | None:
     return None
 
 
-async def _backfill_generation_cost(session: Session, tracker: dict) -> None:
+def _extract_completion_tokens(response_body: dict) -> int:
+    """提取响应体中合法的 usage.completion_tokens 整数；缺失或非法返回 0"""
+    usage = response_body.get("usage") if isinstance(response_body, dict) else None
+    if not isinstance(usage, dict):
+        return 0
+    tokens = usage.get("completion_tokens")
+    if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > 0:
+        return tokens
+    return 0
+
+
+def _format_finish_info(finish_reason, native_finish_reason) -> str:
+    parts = [f"finish_reason={finish_reason!r}"]
+    if native_finish_reason is not None:
+        parts.append(f"native_finish_reason={native_finish_reason!r}")
+    return ", ".join(parts)
+
+
+def _truncate_summary(text: str, limit: int = 240) -> str:
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _validate_step_response(
+    response_body: dict,
+    step_cost: float | None,
+) -> tuple[dict, list[dict]]:
+    """对已落盘并记账的单步响应执行契约验货，返回 (msg, parsed_args_list)。"""
+    # 1. 拦截最外层错误（如 429 限流、401 鉴权失败等）
+    if "error" in response_body and response_body["error"] is not None:
+        raise retry.upstream_error(response_body["error"])
+
+    failed_cost = step_cost if step_cost is not None and step_cost > 0 else 0.0
+    completion_tokens = _extract_completion_tokens(response_body)
+
+    choices = response_body.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise retry.MalformedResponseError(
+            "上游响应缺少有效的 choices 数据",
+            cost=failed_cost,
+            completion_tokens=completion_tokens,
+        )
+
+    # 2. 拦截生成中途错误（如上游 502 断流，错误藏在 choices[0] 里）
+    choice = choices[0]
+    if choice.get("error") is not None or choice.get("finish_reason") == "error":
+        raise retry.upstream_error(
+            choice.get("error"), "上游生成中途异常中断", transient_if_unknown=True
+        )
+
+    msg = choice.get("message") or {}
+    finish_reason = choice.get("finish_reason")
+    native_finish_reason = choice.get("native_finish_reason")
+    native_upper = (
+        native_finish_reason.strip().upper()
+        if isinstance(native_finish_reason, str)
+        else ""
+    )
+    raw_content = msg.get("content")
+    content_text = raw_content.strip() if isinstance(raw_content, str) else ""
+    raw_refusal = msg.get("refusal")
+    refusal_text = raw_refusal.strip() if isinstance(raw_refusal, str) else ""
+    tool_calls = msg.get("tool_calls") or []
+    finish_info = _format_finish_info(finish_reason, native_finish_reason)
+
+    # A1. 确定性不可重试：安全 / 内容策略拦截
+    if finish_reason == "content_filter" or native_upper in retry.SAFETY_FINISH_REASONS:
+        detail = f"模型输出被上游安全或内容策略拦截（{finish_info}）"
+        if refusal_text:
+            detail += f"：{_truncate_summary(refusal_text)}"
+        raise retry.UpstreamError(detail, transient=False)
+
+    # B2. 可自愈内容级异常：原生畸形结束码（即使带半截 tool_calls 也必须拦截重来）
+    if native_upper in retry.MALFORMED_NATIVE_FINISH_REASONS:
+        raise retry.MalformedResponseError(
+            f"上游返回畸形响应（{finish_info}）",
+            finish_reason=finish_reason,
+            native_finish_reason=native_finish_reason,
+            cost=failed_cost,
+            completion_tokens=completion_tokens,
+        )
+
+    # A2. 确定性不可重试：模型拒答且无有效正文与工具调用
+    if refusal_text and not content_text and not tool_calls:
+        raise retry.UpstreamError(
+            f"模型拒绝回答（{finish_info}）：{_truncate_summary(refusal_text)}",
+            transient=False,
+        )
+
+    # A3. 确定性不可重试：输出达到 Token 上限且未产出有效正文与工具调用
+    if (
+        (finish_reason == "length" or native_upper == "MAX_TOKENS")
+        and not content_text
+        and not tool_calls
+    ):
+        raise retry.UpstreamError(
+            f"模型输出达到 Token 上限且未产出有效正文（{finish_info}）",
+            transient=False,
+        )
+
+    # B3. 可自愈内容级异常：纯空白无工具空回合
+    if not tool_calls and not content_text:
+        raise retry.MalformedResponseError(
+            f"模型未输出有效正文或工具调用（{finish_info}）",
+            finish_reason=finish_reason,
+            native_finish_reason=native_finish_reason,
+            cost=failed_cost,
+            completion_tokens=completion_tokens,
+        )
+
+    # 3. 提前解析所有工具参数，防止半截坏 JSON 混入后续的 api_messages 和 UI
+    parsed_args_list = [
+        json.loads(tc["function"]["arguments"])
+        for tc in tool_calls
+    ]
+    return msg, parsed_args_list
+
+
+async def _backfill_generation_cost(session: Session, tracker: dict) -> float | None:
     """流式取消或中途断流未拿到 usage.cost 时，凭 gen-... ID 兜底补查 OpenRouter 真实账单"""
     if tracker.get("cost_recorded"):
-        return
+        return None
     gen_id = tracker.get("id") or ""
     if not gen_id.startswith("gen-"):
-        return
+        return None
     cost = await llm.fetch_generation_cost(gen_id)
     if cost is not None:
         tracker["cost_recorded"] = True
         session.add_cost(cost)
+    return cost
 
 
 async def _resolve_step_provider(
@@ -195,7 +313,7 @@ def _record_assistant_step(
     """
     assistant_message = {
         "role": "assistant",
-        "content": msg["content"],
+        "content": msg.get("content"),
     }
     if msg.get("tool_calls"):
         assistant_message["tool_calls"] = msg["tool_calls"]
@@ -231,7 +349,7 @@ def _record_assistant_step(
             thought_block["seconds"] = thought_seconds
         ui_assistant["blocks"].append(thought_block)
 
-    if msg.get("content"):
+    if isinstance(msg.get("content"), str) and msg["content"].strip():
         ui_assistant["blocks"].append({
             "type": "text",
             "content": msg["content"],
@@ -255,6 +373,9 @@ async def _request_step(
     hooks = hooks or LoopHooks()
     on_delta_takes_seq = _accepts_positional_args(on_delta, 3) if on_delta else False
     attempt = 0
+    malformed_attempt = 0
+    malformed_failed_cost = 0.0
+    malformed_max_completion_tokens = 0
 
     async def set_retry(state: dict[str, int] | None):
         if hooks.set_retry:
@@ -310,7 +431,7 @@ async def _request_step(
             # 拿到响应后第一时间落盘，防止后续解析字段报错导致丢失现场
             session.save_http(request_body, response_body)
 
-            # 只要响应携带有效 usage.cost，无论后续是否含 error 或工具参数解析失败，立即只增不减记账
+            # 只要响应携带有效 usage.cost，无论后续是否含 error 或验货失败，立即只增不减记账
             step_cost = _extract_usage_cost(response_body)
             if step_cost is not None:
                 tracker["cost_recorded"] = True
@@ -318,35 +439,74 @@ async def _request_step(
             elif not tracker.get("id") and isinstance(response_body.get("id"), str):
                 tracker["id"] = response_body["id"]
 
-            # 1. 拦截最外层错误（如 429 限流、401 鉴权失败等）
-            if "error" in response_body:
-                raise retry.upstream_error(response_body["error"])
-
-            # 2. 拦截生成中途错误（如上游 502 断流，错误藏在 choices[0] 里）
-            choice = response_body["choices"][0]
-            if "error" in choice or choice.get("finish_reason") == "error":
-                raise retry.upstream_error(
-                    choice.get("error"), "上游生成中途异常中断", transient_if_unknown=True
-                )
-
-            msg = choice["message"]
-
-            # 3. 先验货：提前解析所有工具参数，防止半截坏 JSON 混入后续的 api_messages 和 UI
-            parsed_args_list = [
-                json.loads(tc["function"]["arguments"])
-                for tc in msg.get("tool_calls") or []
-            ]
+            msg, parsed_args_list = _validate_step_response(response_body, step_cost)
         except Exception as e:
             await tool_throttle.flush()
             # 半途断流/超时/报错且未拿到 usage.cost 时，凭已捕获 gen-... ID 静默兜底回填
-            await _backfill_generation_cost(session, tracker)
+            backfilled_cost = await _backfill_generation_cost(session, tracker)
             # 半截流草稿作废（前端收到重试状态时同步丢弃）
             if hooks.clear_draft:
                 hooks.clear_draft()
             err = traceback.format_exc()
             print(err)
             session.save_error(err)
-            if attempt >= retry.MAX_RETRIES or not retry.is_transient(e):
+
+            if isinstance(e, retry.MalformedResponseError):
+                attempt_cost = e.cost + (
+                    backfilled_cost
+                    if backfilled_cost is not None and backfilled_cost > 0
+                    else 0.0
+                )
+                malformed_failed_cost += attempt_cost
+                malformed_max_completion_tokens = max(
+                    malformed_max_completion_tokens, e.completion_tokens
+                )
+                # 钱包熔断护栏：保证至少自动重试 1 次；若第 1 次重试后依然失败，
+                # 且累计失败成本 >= $0.20 或单次失败 completion_tokens > 1024，则停止继续重试
+                circuit_broken = (
+                    malformed_attempt >= 1
+                    and (
+                        malformed_failed_cost >= retry.MALFORMED_RETRY_COST_CAP
+                        or malformed_max_completion_tokens > retry.MALFORMED_LONG_COMPLETION_TOKENS
+                    )
+                )
+                total_retries = attempt + malformed_attempt
+                total_cap = max(retry.MAX_RETRIES, retry.MAX_MALFORMED_RETRIES)
+                if (
+                    malformed_attempt >= retry.MAX_MALFORMED_RETRIES
+                    or circuit_broken
+                    or total_retries >= total_cap
+                ):
+                    await set_retry(None)
+                    if circuit_broken and malformed_attempt < retry.MAX_MALFORMED_RETRIES:
+                        budget_notes = []
+                        if malformed_failed_cost > 0:
+                            budget_notes.append(f"累计失败成本 ${malformed_failed_cost:.4f}")
+                        if malformed_max_completion_tokens > retry.MALFORMED_LONG_COMPLETION_TOKENS:
+                            budget_notes.append(f"单次输出 {malformed_max_completion_tokens} tokens")
+                        suffix = f"（已自动重试 {malformed_attempt} 次，触发成本熔断：{'，'.join(budget_notes)}）"
+                        raise retry.MalformedResponseError(
+                            f"{e}{suffix}",
+                            finish_reason=e.finish_reason,
+                            native_finish_reason=e.native_finish_reason,
+                            cost=malformed_failed_cost,
+                            completion_tokens=malformed_max_completion_tokens,
+                        ) from e
+                    raise
+                malformed_attempt += 1
+                await set_retry({
+                    "attempt": malformed_attempt,
+                    "max_attempts": retry.MAX_MALFORMED_RETRIES,
+                })
+                await retry.sleep(retry.retry_delay(malformed_attempt, e))
+                continue
+
+            total_retries = attempt + malformed_attempt
+            if (
+                attempt >= retry.MAX_RETRIES
+                or total_retries >= max(retry.MAX_RETRIES, retry.MAX_MALFORMED_RETRIES)
+                or not retry.is_transient(e)
+            ):
                 await set_retry(None)
                 raise
             attempt += 1

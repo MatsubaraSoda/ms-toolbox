@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { contextLevel } from "../../src/context-ring";
+import { extractReplyCopyText } from "../../src/messages/assistant-footer";
 import type { AssistantMessage } from "../../src/messages/types";
 import type { ServerMessage, StoredMessage, TurnUsage } from "../../src/protocol";
 import { initialState, reduce } from "../../src/store";
@@ -144,4 +145,25 @@ test("usage、context_length 与 handoff 元数据变更触发新引用", () => 
 
 test("未知事件不改变状态", () => {
   expect(reduce(initialState, { type: "from_newer_server" } as unknown as ServerMessage)).toBe(initialState);
+});
+
+test("回复底栏复制正文判空：纯空白字符串不显示复制按钮", () => {
+  const msg = (blocks: AssistantMessage["blocks"], complete = true): AssistantMessage => ({
+    role: "assistant",
+    blocks,
+    complete,
+  });
+
+  expect(extractReplyCopyText(msg([]))).toBeNull();
+  expect(extractReplyCopyText(msg([{ type: "text", content: "" }]))).toBeNull();
+  expect(extractReplyCopyText(msg([{ type: "text", content: "\n" }]))).toBeNull();
+  expect(extractReplyCopyText(msg([{ type: "text", content: "  \t\n  " }]))).toBeNull();
+  expect(
+    extractReplyCopyText(msg([{ type: "thought", content: "思考" }, { type: "text", content: "\n" }]))
+  ).toBeNull();
+  expect(extractReplyCopyText(msg([{ type: "text", content: "有效正文" }], false))).toBeNull();
+  expect(extractReplyCopyText(msg([{ type: "text", content: "有效正文" }]))).toBe("有效正文");
+  expect(
+    extractReplyCopyText(msg([{ type: "text", content: "第一段" }, { type: "text", content: "第二段" }]))
+  ).toBe("第一段\n\n第二段");
 });

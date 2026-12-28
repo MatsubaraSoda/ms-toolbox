@@ -139,15 +139,18 @@ class StreamAssembler:
         self.model = ""
         self.provider = ""           # OpenRouter 实际路由到的上游显示名
         self.content = ""
+        self.refusal = ""
         self.reasoning = ""
         self.reasoning_details = {}  # 按 (type, index) 槽位暂存，避免流式 index 撞车
         self.tool_calls = {}         # 按 index 槽位暂存
         self.finish_reason = None
+        self.native_finish_reason = None
+        self.choice_error = None
         self.usage = None
         self.error = None
 
     def feed(self, chunk: dict):
-        if "error" in chunk:
+        if "error" in chunk and chunk["error"] is not None:
             self.error = chunk["error"]
             return
 
@@ -161,13 +164,19 @@ class StreamAssembler:
             return
 
         choice = chunk["choices"][0]
+        if choice.get("error") is not None:
+            self.choice_error = choice["error"]
         if choice.get("finish_reason"):
             self.finish_reason = choice["finish_reason"]
+        if choice.get("native_finish_reason"):
+            self.native_finish_reason = choice["native_finish_reason"]
 
         delta = choice.get("delta") or {}
 
         if delta.get("content"):
             self.content += delta["content"]
+        if delta.get("refusal"):
+            self.refusal += delta["refusal"]
         if delta.get("reasoning"):
             self.reasoning += delta["reasoning"]
 
@@ -211,13 +220,15 @@ class StreamAssembler:
                 target["function"]["arguments"] += fn["arguments"]
 
     def build(self) -> dict:
-        if self.error:
+        if self.error is not None:
             return {"error": self.error}
 
         message = {
             "role": "assistant",
             "content": self.content or None,
         }
+        if self.refusal:
+            message["refusal"] = self.refusal
         if self.reasoning:
             message["reasoning"] = self.reasoning
         if self.reasoning_details:
@@ -230,14 +241,20 @@ class StreamAssembler:
                 self.tool_calls[i] for i in sorted(self.tool_calls)
             ]
 
+        choice = {
+            "index": 0,
+            "message": message,
+            "finish_reason": self.finish_reason,
+        }
+        if self.native_finish_reason is not None:
+            choice["native_finish_reason"] = self.native_finish_reason
+        if self.choice_error is not None:
+            choice["error"] = self.choice_error
+
         result = {
             "id": self.id,
             "model": self.model,
-            "choices": [{
-                "index": 0,
-                "message": message,
-                "finish_reason": self.finish_reason,
-            }],
+            "choices": [choice],
         }
         if self.provider:
             result["provider"] = self.provider
@@ -412,7 +429,7 @@ async def _fetch_stream(url: str, headers: dict, request_body: dict, on_delta=No
                         thought_start = time.monotonic()
                     if on_delta:
                         await on_delta("thought", delta["reasoning"])
-                if delta.get("content") or delta.get("tool_calls"):
+                if delta.get("content") or delta.get("tool_calls") or delta.get("refusal"):
                     if thought_start is not None and thought_end is None:
                         thought_end = time.monotonic()
                 if delta.get("content") and on_delta:
@@ -438,7 +455,12 @@ async def _fetch_stream(url: str, headers: dict, request_body: dict, on_delta=No
             _close_stream_response(resp_to_close)
 
     # 走到这里说明并非本地停止（那会抛 CancelledError）：既无结束标志也无错误，即上游提前断流
-    if not (stream_state["done"] or assembler.error is not None or assembler.finish_reason):
+    if not (
+        stream_state["done"]
+        or assembler.error is not None
+        or assembler.choice_error is not None
+        or assembler.finish_reason
+    ):
         raise ConnectionError("上游流式传输意外中断（未收到结束标志）")
 
     result = assembler.build()

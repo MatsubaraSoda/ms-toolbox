@@ -4,12 +4,18 @@ import { copyButton } from "../ui";
 import { usageDetail, usageSummary } from "../usage";
 import type { AssistantMessage } from "./types";
 
-function replyCopyButton(message: AssistantMessage): HTMLButtonElement | null {
+export function extractReplyCopyText(message: AssistantMessage): string | null {
   if (!message.complete) return null;
   const text = message.blocks
     .filter((block) => block.type === "text")
     .map((block) => block.content)
     .join("\n\n");
+  if (!text.trim()) return null;
+  return text;
+}
+
+function replyCopyButton(message: AssistantMessage): HTMLButtonElement | null {
+  const text = extractReplyCopyText(message);
   if (!text) return null;
 
   const button = copyButton(text);

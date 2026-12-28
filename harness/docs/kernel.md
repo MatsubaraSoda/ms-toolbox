@@ -45,9 +45,9 @@
 
 请求超时（连接 15s、读取/有效非心跳数据帧间隔 180s——流式主协程对 `queue.get()` 施加 `asyncio.wait_for` 超时，防止上游持续发送 `: OPENROUTER PROCESSING` 等空心跳无限续命）或流式响应提前 EOF（未收到 `data: [DONE]`、无 `error` 且无 `finish_reason`）时 `fetch_llm()` 抛异常，半截回复不落盘，按下述异常流程按瞬态故障处理（见 §2.3）。无论是流式有效数据超时还是用户主动 `Stop` 取消，`_fetch_stream()` 的 `finally` 都会立即置位 `stop_event`（`iter_sse_chunks` 每行开头优先检查，早于空行与心跳过滤）并对底层响应执行 TCP `shutdown(SHUT_RDWR)` + `response.close()`，秒级释放上游 `in-flight` 连接与额度。
 
-1. **原始流水先行落盘**：调用 `fetch_llm()` 拿到响应后，第一时间执行 `session.save_http(request_body, response_body)` 写入 `http_logs/00001.json`，避免后续字段解析报错导致丢失上游现场。
-2. **三级响应验货**：依次拦截顶层 `error`（如 429 限流、401 鉴权失败）、`choices[0]` 中途断流错误（如上游 502），并提前对所有 `tool_calls` 执行 `json.loads` 校验参数合法性。任一环节异常均写入 `error.txt`；不可重试或自动重试耗尽时在 UI 轨末尾追加 `{"type": "interrupt", "reason": "error", "detail": ...}` 暂停循环。
-   通过验货的响应随即经 `usage.accumulate_usage()` 更新 `ui_assistant["usage"]`（见 [session.md](./session.md) §3.3）。
+1. **原始流水先行落盘与记账**：调用 `fetch_llm()` 拿到响应后，第一时间执行 `session.save_http(request_body, response_body)` 写入 `http_logs/00001.json`，只要响应携带合法 `usage.cost` 即只增不减累加至 `session.total_cost`，避免后续验货报错导致丢失现场与真实账单。
+2. **契约响应验货（`_validate_step_response`）**：验货不通过即清空流式草稿并抛异常，**绝不将空/坏回合写入 `api_messages` 或 `ui_messages`**。按顺序拦截：① 顶层 `error`（如 429 限流、401 鉴权失败）；② `choices` 缺失/为空或 `choices[0].error` / `finish_reason == "error"`（流式模式下 `StreamAssembler` 已透传 `choice.error`、`native_finish_reason` 与 `delta.refusal`）；③ 确定性不可重试异常（安全策略拦截 `content_filter` 或 `native_finish_reason` ∈ `SAFETY_FINISH_REASONS`、仅含 `refusal` 拒答、达到 `length` / `MAX_TOKENS` 且无有效正文与 `tool_calls`）；④ 可自愈内容级异常（`native_finish_reason` ∈ `{"MALFORMED_RESPONSE", "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL"}`，即使带半截 `tool_calls` 也必须拦截重来；以及无 `tool_calls` 且 `content` 为空或纯空白的空回合）；⑤ 对所有 `tool_calls` 提前执行 `json.loads` 校验参数合法性。任一环节异常均写入 `error.txt`；不可重试、触发钱包熔断或自动重试耗尽时在 UI 轨末尾追加 `{"type": "interrupt", "reason": "error", "detail": ...}` 暂停循环。
+   通过验货的响应随即经 `_record_assistant_step()` 写入 `api_messages`、经 `usage.accumulate_usage()` 更新 `ui_assistant["usage"]`（见 [session.md](./session.md) §3.3），且仅在 `msg["content"]` 去除空白后非空时向 `ui_assistant["blocks"]` 追加 `text` 块。
 3. **同步 / 异步工具双模分发与生命周期原地更新**：遍历 `pending_tool_calls` 时先在 `ui_assistant["blocks"]` 追加 `{"type": "tool", "call_id": call_id, "name": func_name, "args": func_args, "result": "", "status": "running"}` 并立即落盘广播；随后校验 `func_name` 是否存在于 `tool_map`——若模型幻觉调用了不存在或未启用的工具名，不会触发 `KeyError` 崩溃，而是生成明确错误提示、原地更新该 `tool` 块为 `status="failed"` 并写入 `api_messages`（`role: "tool"`）使协议轨合法闭合让模型自纠；存在则通过 `inspect.iscoroutinefunction(tool_func)` 自动分流：
    - **`async def` 异步协程工具**（如 `subagent`、`shell`）：直接在事件循环中 `await tool_func(**func_args)`；
    - **普通 `def` 同步阻塞工具**（如文件读写、HTTP 请求）：通过 `await asyncio.to_thread(tool_func, **func_args)` 放入工作线程执行，不阻塞主事件循环。
@@ -60,17 +60,19 @@
    - **100% Cache-Safe 单次交接步**：`request_base` 字节级不变（不改 `tools` / `system` / `reasoning` / `cache_control`，严禁加 `tool_choice`），向 `session.api_messages` 持久化追加结构化 `role: "user"` 交接提纯指令（不污染 `ui_messages`），仅发起唯一一次 `_request_step()`（绝不中途取消流）。若顽固模型仍返回 `tool_calls`，不执行工具、不重发请求，保留 `assistant_message`（含 `reasoning_details`）并为每个 `tool_call_id` 补写合成拒收 `role: "tool"` 消息（UI 记 `status="cancelled"`）。随后调用 `create_handoff_session()` 花费 `$0` 静态克隆配置，调用 `extract_file_operations(source.api_messages, source.ui_messages)`（优先依据 `ui_messages` 中工具块的结构化 `status == "completed"` 判定，缺失映射时回退共享常量）预装 `<handoff_context>` 与文件足迹（绝不自动启动），触发 `_notify_update(next_session)` 使外壳感知新会话诞生，最后在原会话末尾写入 `{"type": "interrupt", "reason": "handoff", "next_session_id": ..., "next_title": ...}` 落盘退出。
 6. **步数上限中断**：本轮全部工具闭合落盘且未触发交接后，若 `max_steps > 0 and step >= max_steps`，追加 `{"type": "interrupt", "reason": "max_steps"}` 并退出循环。
 
-### 2.3 瞬态故障自动重试（`retry.py`）
+### 2.3 瞬态故障自动重试与内容级有界自愈（`retry.py`）
 
-上述“请求 → 落盘流水 → 验货”由 `_request_step()` 完成。此阶段不写 `api_messages`、不执行工具，因此原样重发是幂等的。
+上述“请求 → 落盘流水与记账 → 验货”由 `_request_step()` 完成。此阶段不写 `api_messages`、不执行工具，因此原样重发是幂等的（且可趁热命中上游 KV 缓存）。
 
 | 分类 | 判定 |
 | --- | --- |
-| 自动重试 | 连接重置 / 拒绝、`ChunkedEncodingError`、超时、流式提前断开（含半帧 JSON）；HTTP `408 / 429 / 500 / 502 / 503 / 504`；流内或 `choices[0]` 的 `error` 带上述数字码，无数字码时按错误类型与文案识别（overloaded、rate limit、timeout 等）；`finish_reason=error` 且无任何错误信息 |
-| 立即失败 | 其他 HTTP 状态（如 `400 / 401 / 402 / 403 / 404`，状态码优先于报文内 `code`）、证书校验失败、配置异常、工具参数 JSON 非法、无法识别的错误 |
+| 网络/网关自动重试 | 连接重置 / 拒绝、`ChunkedEncodingError`、超时、流式提前断开（含半帧 JSON）；HTTP `408 / 429 / 500 / 502 / 503 / 504`；流内或 `choices[0]` 的 `error` 带上述数字码，无数字码时按错误类型与文案识别（overloaded、rate limit、timeout 等）；`finish_reason=error` 且无任何错误信息 |
+| 内容级有界自愈（`MalformedResponseError`） | `choices` 缺失/为空；`native_finish_reason` ∈ `{"MALFORMED_RESPONSE", "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL"}`（即使携带半截 `tool_calls` 也须拦截重来）；无 `tool_calls` 且 `content` 为空或纯空白（如 `"\n"`）的空回合（含 `finish_reason` 为 `"stop"`、空列表的 `"tool_calls"` 或 `None`） |
+| 立即失败（0 次重试） | 其他 HTTP 状态（如 `400 / 401 / 402 / 403 / 404`，状态码优先于报文内 `code`）、证书校验失败、配置异常、`finish_reason == "content_filter"` 或 `native_finish_reason` ∈ `{"SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY"}`、仅含 `refusal` 拒答、`finish_reason == "length"` / `native_finish_reason == "MAX_TOKENS"` 且无有效正文与 `tool_calls`、工具参数 JSON 非法、无法识别的错误 |
 
-- 首次请求之外最多重试 `MAX_RETRIES = 3` 次，等待 `RETRY_DELAYS = (2, 5, 10)` 秒加至多 0.5s 抖动；带 `Retry-After` 秒数时按其值（上限 30s），`429` 未带时放大 1.5 倍。
-- 每次失败先清空流式草稿并覆盖写 `error.txt`；拿到了响应报文的失败也照常写入 `http_logs/`。
+- **网络/网关重试预算**：首次请求之外最多重试 `MAX_RETRIES = 3` 次，等待 `RETRY_DELAYS = (2, 5, 10)` 秒加至多 0.5s 抖动；带 `Retry-After` 秒数时按其值（上限 30s），`429` 未带时放大 1.5 倍。
+- **内容级有界自愈与长思考钱包熔断**：对 `MalformedResponseError` 最多自动重试 `MAX_MALFORMED_RETRIES = 2` 次（最多共尝试 3 次；与网络重试混合时单步总重试次数不超过 `max(MAX_RETRIES, MAX_MALFORMED_RETRIES)`）。**钱包熔断护栏**保证至少自动重试 1 次以趁热缓存救活偶发故障；若第 1 次重试后依然失败，且本步累计失败成本 `>= $0.20`（`MALFORMED_RETRY_COST_CAP`）或任一次失败输出 `completion_tokens > 1024`（`MALFORMED_LONG_COMPLETION_TOKENS`），则立即熔断不再发起第 2 次重试，抛出携带 `finish_reason` / `native_finish_reason` 与熔断摘要的异常写入 `interrupt(reason="error")`。
+- 每次失败先清空流式草稿并覆盖写 `error.txt`；拿到了响应报文的失败也照常写入 `http_logs/` 与 `total_cost`。
 - 退避用可取消的 `retry.sleep`（即 `asyncio.sleep`），Stop 立即生效并按常规记 `stopped`。
 - 重试状态 `{"attempt", "max_attempts"}` 仅存内存（`kernel.get_retry()`），经 `on_retry_change(session_id, state, seq)` 广播；收到新一次请求的首个增量、请求成功、最终失败或停止时清为 `None`。只产出工具调用的响应没有增量，状态到响应结束才清除。
 

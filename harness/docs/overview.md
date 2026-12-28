@@ -120,8 +120,8 @@ url: https://openrouter.ai/api/v1/chat/completions
   单向向下依赖、绝不反向导入 `kernel`。实现前置模态校验与请求壳组装 `build_request()`、瞬态重试步进 `_request_step()`、响应落盘 `_record_assistant_step()`、Cache-Safe 自动交接 `_perform_handoff_step()` 与主循环 `run_agent_loop()`，经由轻量回调钩子 `LoopHooks` 与全局调度层解耦交互。
 - **`queue.py`（会话统一持久化队列）**
   读写 `sessions/{session_id}/queue.json`，承接运行中提交的用户消息与后台通知；安全边界吸纳与 Idle-Wake 规则见 [内核调度契约](./kernel.md) §3.3。
-- **`retry.py`（瞬态故障分级与退避参数）**
-  区分可重试瞬态错误（网络断连、超时、HTTP 408/429/5xx 等）与确定性失败，提供 `UpstreamError`、`is_transient()` 与指数退避 `retry_delay()`。
+- **`retry.py`（瞬态故障分级、畸形响应自愈与退避参数）**
+  区分网络/网关瞬态错误（连接断连、超时、HTTP 408/429/5xx 等）、内容级有界自愈异常（`MalformedResponseError`、安全拦截与原生畸形结束码集合、钱包熔断阈值）与确定性失败，提供 `UpstreamError`、`MalformedResponseError`、`is_transient()` 与指数退避 `retry_delay()`。
 - **`tool_stream.py`（工具调用参数流式节流器）**
   提供 `ToolCallThrottle`，对流式 `tool_calls` 参数增量按 60ms 窗口合并并在首见/名称变化/流结束前立即刷出，与 `stream_lock` 协同保证 `seq` 严格有序。
 - **`webui.py`（单端口 HTTP + WebSocket 服务与 Web 外壳）**
@@ -131,7 +131,7 @@ url: https://openrouter.ai/api/v1/chat/completions
 - **`catalog.py`（OpenRouter 模型目录与定价/涨价悬崖元数据缓存）**
   零循环依赖，进程级缓存 OpenRouter `/api/v1/models`（输入模态、上下文窗口、每 1M 定价、长上下文涨价悬崖与去噪简介）及 `/endpoints` 端点级折扣与悬崖，对外区分零 IO 只读 `peek_*` 与按需联网加载 `ensure_model_catalog` / `load_*` / `get_model_modalities`。
 - **`llm.py`（大模型 HTTP / SSE 传输层与流式组装）**
-  向上游屏蔽流式与非流式接口差异，对外统一提供 `fetch_llm(request_body, on_delta)`（流式时经 `StreamAssembler` 拼装响应并回调思考、正文与工具调用增量；连接超时 15s、有效数据帧超时 180s——空行与 `: OPENROUTER PROCESSING` 心跳不重置超时；主动取消或超时退出时在 `iter_sse_chunks` 与 `finally` 立即对底层套接字执行 `shutdown(SHUT_RDWR)` + `response.close()` 释放上游连接；提前断开且无结束标志时抛 `ConnectionError`）与历史图片内存降级函数 `strip_unsupported_images()`。
+  向上游屏蔽流式与非流式接口差异，对外统一提供 `fetch_llm(request_body, on_delta)`（流式时经 `StreamAssembler` 拼装响应、透传 `choice.error` / `native_finish_reason` / `delta.refusal` 并回调思考、正文与工具调用增量；连接超时 15s、有效数据帧超时 180s——空行与 `: OPENROUTER PROCESSING` 心跳不重置超时；主动取消或超时退出时在 `iter_sse_chunks` 与 `finally` 立即对底层套接字执行 `shutdown(SHUT_RDWR)` + `response.close()` 释放上游连接；提前断开且无结束标志或错误时抛 `ConnectionError`）与历史图片内存降级函数 `strip_unsupported_images()`。
 - **`session.py`（纯同步会话存档管理）**
   不依赖异步事件循环与网络通信，纯粹负责本地 `sessions/{session_id}/` 下三件套存档与双轨状态维护（见 [会话存档与双轨消息契约](./session.md)）：包括会话增删改查、配置同步、附件落盘、`shell_outputs/` 路径管理、原始流水与错误留痕、安全中断块读写及 `rewind_to` 双轨回溯截断。
 - **`tools/`（自动 Schema 解析与内置工具实现）**

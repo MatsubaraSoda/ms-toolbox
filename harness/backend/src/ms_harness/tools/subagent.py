@@ -264,7 +264,11 @@ def build_subagent_manual(subagent_func) -> str:
 
 def _extract_last_text(session: Session) -> str:
     blocks = session.ui_messages[-1].get("blocks", []) if session.ui_messages else []
-    text_blocks = [b["content"] for b in blocks if b["type"] == "text" and b.get("content")]
+    text_blocks = [
+        b["content"]
+        for b in blocks
+        if b["type"] == "text" and isinstance(b.get("content"), str) and b["content"].strip()
+    ]
     return text_blocks[-1] if text_blocks else ""
 
 
@@ -345,7 +349,7 @@ def _describe_progress(session: Session) -> str:
         if block["type"] == "tool" and block.get("status") == "running":
             summary = _summarize_running_tool(block["name"], block.get("args"))
             return f"[正在执行工具] {block['name']}: {summary}" if summary else f"[正在执行工具] {block['name']}"
-        if block["type"] == "text" and block.get("content"):
+        if block["type"] == "text" and isinstance(block.get("content"), str) and block["content"].strip():
             return f"[最近正文] {_tail(block['content'])}"
     return "[暂无可展示的输出]"
 
