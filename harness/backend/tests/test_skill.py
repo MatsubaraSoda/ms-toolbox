@@ -8,7 +8,7 @@ from ms_harness.tools import (
     BUILTIN_TOOLS,
     build_tools,
     format_tools_doc,
-    normalize_tool_names,
+    validate_tool_names,
 )
 import ms_harness.tools.skill as skill_mod
 from ms_harness.tools.subagent import _summarize_running_tool, create_subagent_tool
@@ -39,18 +39,14 @@ def test_get_skill_roots_only_reads_global_config(tmp_path: Path):
     assert skill_mod._get_skill_roots({"skills_dir": f"  {target}  "}) == [target]
 
 
-def test_skill_schema_uses_static_category_anchor_and_optional_name():
+def test_skill_schema_follows_agentskills_standard_with_optional_name_and_path():
     schema = function_to_tool(skill_mod.skill)["function"]
     assert schema["name"] == "skill"
-    assert schema["description"].startswith(
-        "发现并加载外部技能扩展包（涵盖联网搜索与网页抓取、领域知识库、批处理与专用工作流等）。"
-    )
-    assert (
-        "无参调用列出当前已安装的技能名称与简介；传入技能名加载目标 SKILL.md 完整操作指南与技能目录绝对路径，随后按指南借用终端或 read 工具执行。"
-        in schema["description"]
-    )
+    assert "agentskills.io" in schema["description"]
+    assert "零代码执行入口" in schema["description"]
     assert schema["parameters"]["required"] == []
     assert schema["parameters"]["properties"]["name"]["type"] == "string"
+    assert schema["parameters"]["properties"]["path"]["type"] == "string"
 
 
 def test_skill_missing_or_invalid_skills_dir_returns_tool_error(
@@ -70,7 +66,7 @@ def test_skill_missing_or_invalid_skills_dir_returns_tool_error(
     assert isinstance(res_missing, ToolError)
     assert res_missing.startswith(ERROR_PREFIX)
 
-    res_load = skill_mod.skill("tavily")
+    res_load = skill_mod.skill("demo")
     assert isinstance(res_load, ToolError)
     assert res_load.startswith(ERROR_PREFIX)
 
@@ -148,20 +144,145 @@ def test_skill_list_scans_frontmatter_flattens_multiline_and_handles_corrupt_yam
     assert 'skill(name="<dir_name>")' in result
 
 
-def test_skill_load_returns_posix_dir_and_full_content(
+def test_skill_load_returns_posix_dir_full_content_and_standard_subdirs_only(
     isolated_msh_home: Path,
     tmp_path: Path,
 ):
     skills_root = tmp_path / "skills"
-    full_doc = "---\nname: tavily\ndescription: 联网搜索\n---\n\n# Tavily\n\n运行 scripts/tavily.py。\n"
-    skill_dir = _write_skill(skills_root, "tavily", full_doc)
-    _set_skills_dir(isolated_msh_home, skills_root)
+    full_doc = "---\nname: demo\ndescription: 示例技能\n---\n\n# Demo\n\n指南正文。\n"
+    skill_dir = _write_skill(skills_root, "demo", full_doc)
 
-    result = skill_mod.skill(" tavily ")
+    # 标准子目录中的非隐藏文件应被列出
+    (skill_dir / "scripts").mkdir()
+    (skill_dir / "scripts" / "run.py").write_text("print('ok')\n", encoding="utf-8")
+    (skill_dir / "scripts" / ".secret.py").write_text("SECRET=1\n", encoding="utf-8")
+    (skill_dir / "scripts" / "__pycache__").mkdir()
+    (skill_dir / "scripts" / "__pycache__" / "run.cpython-312.pyc").write_bytes(b"\x00pyc")
+
+    (skill_dir / "references" / "nested").mkdir(parents=True)
+    (skill_dir / "references" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+    (skill_dir / "references" / "nested" / "api.md").write_text("# API\n", encoding="utf-8")
+    (skill_dir / "references" / ".hidden").mkdir()
+    (skill_dir / "references" / ".hidden" / "leak.md").write_text("leak", encoding="utf-8")
+
+    (skill_dir / "assets").mkdir()
+    (skill_dir / "assets" / "template.txt").write_text("hello", encoding="utf-8")
+
+    # 非标准目录与根目录隐藏/散落文件绝不得被列出
+    (skill_dir / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
+    (skill_dir / "notes.md").write_text("non-standard root file", encoding="utf-8")
+    (skill_dir / "private").mkdir()
+    (skill_dir / "private" / "data.txt").write_text("non-standard dir", encoding="utf-8")
+
+    _set_skills_dir(isolated_msh_home, skills_root)
+    result = skill_mod.skill(" demo ")
     assert not isinstance(result, ToolError)
     expected_dir = skill_dir.resolve().as_posix()
     assert "\\" not in expected_dir
-    assert result == f"# Skill: tavily\nskill_dir: {expected_dir}\n\n{full_doc}"
+    assert result.startswith(f"# Skill: demo\nskill_dir: {expected_dir}\n\n{full_doc}")
+    assert '## 包内附属文件（可通过 skill(name="demo", path="<rel_path>") 读取纯文本）' in result
+    assert "- `scripts/run.py`" in result
+    assert "- `references/guide.md`" in result
+    assert "- `references/nested/api.md`" in result
+    assert "- `assets/template.txt`" in result
+    for forbidden in [".secret.py", "__pycache__", ".hidden", ".env", "notes.md", "private/data.txt"]:
+        assert forbidden not in result
+
+
+def test_skill_path_whitelist_reads_allowed_files_and_rejects_violations(
+    isolated_msh_home: Path,
+    tmp_path: Path,
+):
+    skills_root = tmp_path / "skills"
+    full_doc = "---\ndescription: 文档技能\n---\n\n# Doc Skill\n"
+    skill_dir = _write_skill(skills_root, "docskill", full_doc)
+    (skill_dir / "scripts").mkdir()
+    (skill_dir / "scripts" / "tool.py").write_text("x = 1\n", encoding="utf-8")
+    (skill_dir / "scripts" / ".env").write_text("TOKEN=bad\n", encoding="utf-8")
+    (skill_dir / "references" / "sub").mkdir(parents=True)
+    (skill_dir / "references" / "sub" / "spec.md").write_text("SPEC CONTENT", encoding="utf-8")
+    (skill_dir / "assets").mkdir()
+    (skill_dir / "assets" / "tpl.txt").write_text("TEMPLATE", encoding="utf-8")
+    (skill_dir / "assets" / "bin.dat").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00binary")
+    (skill_dir / "assets" / "bad_utf8.txt").write_bytes(b"\xff\xfe\xfd")
+    (skill_dir / ".env").write_text("TOP_SECRET=1\n", encoding="utf-8")
+    (skill_dir / "README.md").write_text("root readme", encoding="utf-8")
+    (skill_dir / "other").mkdir()
+    (skill_dir / "other" / "x.txt").write_text("other dir", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("OUTSIDE_SECRET", encoding="utf-8")
+
+    _set_skills_dir(isolated_msh_home, skills_root)
+
+    # 空 name + 非空 path 报错
+    missing_name = skill_mod.skill(path="references/sub/spec.md")
+    assert isinstance(missing_name, ToolError)
+    assert "name" in missing_name
+
+    # 允许读取 SKILL.md 与三个标准子目录（支持 ./ 与反斜杠归一化）
+    assert skill_mod.skill("docskill", "SKILL.md") == full_doc
+    assert skill_mod.skill("docskill", "./SKILL.md") == full_doc
+    assert skill_mod.skill("docskill", "scripts/tool.py") == "x = 1\n"
+    assert skill_mod.skill("docskill", "./references\\sub\\spec.md") == "SPEC CONTENT"
+    assert skill_mod.skill("docskill", "assets/tpl.txt") == "TEMPLATE"
+
+    # 拒绝隐藏文件、非标准目录、目录本身、路径穿越与绝对路径
+    for bad_path in [
+        ".env",
+        "scripts/.env",
+        "references/.hidden/a.md",
+        "README.md",
+        "other/x.txt",
+        "scripts",
+        "scripts/",
+        "../outside.txt",
+        "scripts/../../outside.txt",
+        "/etc/passwd",
+        "C:\\Windows\\win.ini",
+        "scripts/bad\x00.txt",
+    ]:
+        res = skill_mod.skill("docskill", bad_path)
+        assert isinstance(res, ToolError), f"should reject {bad_path!r}"
+        assert res.startswith(ERROR_PREFIX)
+        assert "TOP_SECRET" not in res
+        assert "OUTSIDE_SECRET" not in res
+
+    # 拒绝不存在的文件
+    not_found = skill_mod.skill("docskill", "references/nope.md")
+    assert isinstance(not_found, ToolError) and "未找到" in not_found
+
+    # 拒绝含 \x00 的二进制文件与非法 UTF-8 文件
+    bin_err = skill_mod.skill("docskill", "assets/bin.dat")
+    assert isinstance(bin_err, ToolError) and "二进制" in bin_err
+    utf8_err = skill_mod.skill("docskill", "assets/bad_utf8.txt")
+    assert isinstance(utf8_err, ToolError) and "UTF-8" in utf8_err
+
+    # 拒绝符号链接越界（若当前环境支持创建文件软链）
+    symlink_path = skill_dir / "references" / "escape.md"
+    try:
+        symlink_path.symlink_to(outside)
+    except OSError:
+        pass
+    else:
+        esc = skill_mod.skill("docskill", "references/escape.md")
+        assert isinstance(esc, ToolError)
+        assert "越界" in esc
+        assert "OUTSIDE_SECRET" not in esc
+
+
+def test_skill_path_truncates_over_50000_chars(isolated_msh_home: Path, tmp_path: Path):
+    skills_root = tmp_path / "skills"
+    skill_dir = _write_skill(skills_root, "bigskill", "---\ndescription: 大文件\n---\n# Big\n")
+    (skill_dir / "references").mkdir()
+    big_text = "A" * 50000 + "TAIL_SHOULD_BE_TRUNCATED"
+    (skill_dir / "references" / "huge.txt").write_text(big_text, encoding="utf-8")
+    _set_skills_dir(isolated_msh_home, skills_root)
+
+    res = skill_mod.skill("bigskill", "references/huge.txt")
+    assert not isinstance(res, ToolError)
+    assert "TAIL_SHOULD_BE_TRUNCATED" not in res
+    assert res.startswith("A" * 100)
+    assert f"[文件共 {len(big_text)} 字符，超出 50000 字符上限，仅展示前 50000 字符]" in res
 
 
 def test_skill_supports_directory_junction_or_symlink(
@@ -174,6 +295,8 @@ def test_skill_supports_directory_junction_or_symlink(
     doc = "---\ndescription: 外置链接技能\n---\n\n# Linked\n"
     external_root.mkdir()
     (external_root / "SKILL.md").write_text(doc, encoding="utf-8")
+    (external_root / "references").mkdir()
+    (external_root / "references" / "ref.md").write_text("LINKED_REF", encoding="utf-8")
 
     link_path = skills_root / "linked"
     if os.name == "nt":
@@ -194,7 +317,8 @@ def test_skill_supports_directory_junction_or_symlink(
     loaded = skill_mod.skill("linked")
     assert not isinstance(loaded, ToolError)
     assert f"skill_dir: {external_root.resolve().as_posix()}" in loaded
-    assert loaded.endswith(doc)
+    assert "- `references/ref.md`" in loaded
+    assert skill_mod.skill("linked", "references/ref.md") == "LINKED_REF"
 
 
 def test_skill_unknown_name_lists_available_skills(
@@ -245,7 +369,7 @@ def test_skill_blocks_path_traversal(
     assert "TOP SECRET" not in res
 
 
-def test_skill_registered_in_tools_and_subagent_summary(tmp_path: Path):
+def test_skill_registered_and_clean_cut_validation(isolated_msh_home: Path, tmp_path: Path):
     assert BUILTIN_TOOLS == ("read", "write", "edit", "shell", "subagent", "skill")
     assert len(BUILTIN_TOOLS) == 6
     assert "shell" in BUILTIN_TOOLS
@@ -256,7 +380,7 @@ def test_skill_registered_in_tools_and_subagent_summary(tmp_path: Path):
 
     sub = create_subagent_tool(str(tmp_path))
     tools_doc = format_tools_doc(sub)
-    assert '`"skill"`: 发现并加载外部技能扩展包' in tools_doc
+    assert '`"skill"`: 遵循 agentskills.io 开放标准的只读技能知识加载工具' in tools_doc
     assert '`"shell"`: ' in tools_doc
     assert '`"pwsh"`' not in tools_doc
     assert '`"bash"`' not in tools_doc
@@ -270,31 +394,35 @@ def test_skill_registered_in_tools_and_subagent_summary(tmp_path: Path):
     assert [s["function"]["name"] for s in schemas] == ["skill"]
     assert tool_map["skill"] is skill_mod.skill
 
-    # 归一化与旧工具名兼容矩阵：pwsh -> shell、bash 静默忽略、保序去重、未知历史名静默忽略
-    assert normalize_tool_names(["read", "pwsh", "bash", "subagent"]) == ["read", "shell", "subagent"]
-    assert normalize_tool_names(["pwsh", "shell"]) == ["shell"]
-    assert normalize_tool_names(["shell", "pwsh", "bash"]) == ["shell"]
-    assert normalize_tool_names(["bash"]) == []
+    # Clean Cut：不再兼容 pwsh / bash，未知/重复/非字符串工具名一律显式报错
+    assert validate_tool_names(["read", "write", "edit", "shell"]) == ["read", "write", "edit", "shell"]
+    for bad in (
+        ["pwsh"],
+        ["bash"],
+        ["read", "pwsh"],
+        ["read", "read"],
+        ["unknown_tool"],
+        [""],
+        [" read "],
+        [123],
+        "read",
+    ):
+        with pytest.raises(ValueError):
+            validate_tool_names(bad)
 
-    compat_schemas, compat_map = build_tools(
-        ["read", "pwsh", "bash", "web_search", "web_fetch"],
-        session_id="test_sid",
-        shell_outputs_dir=tmp_path / "shell_outputs",
-        workspace_dir=str(tmp_path),
-    )
-    assert [s["function"]["name"] for s in compat_schemas] == ["read", "shell"]
-    assert list(compat_map.keys()) == ["read", "shell"]
-
-    four_schemas, four_map = build_tools(
-        ["read", "write", "edit", "shell"],
-        session_id="test_sid",
-        shell_outputs_dir=tmp_path / "shell_outputs",
-        workspace_dir=str(tmp_path),
-    )
-    assert [s["function"]["name"] for s in four_schemas] == ["read", "write", "edit", "shell"]
-    assert list(four_map.keys()) == ["read", "write", "edit", "shell"]
+    with pytest.raises(ValueError, match="pwsh"):
+        build_tools(
+            ["read", "pwsh"],
+            session_id="test_sid",
+            shell_outputs_dir=tmp_path / "shell_outputs",
+            workspace_dir=str(tmp_path),
+        )
 
     assert _summarize_running_tool("skill", {}) == "skill()"
     assert _summarize_running_tool("skill", {"name": ""}) == "skill()"
     assert _summarize_running_tool("skill", {"name": "   "}) == "skill()"
-    assert _summarize_running_tool("skill", {"name": "tavily"}) == "skill(tavily)"
+    assert _summarize_running_tool("skill", {"name": "demo"}) == "skill(demo)"
+    assert (
+        _summarize_running_tool("skill", {"name": "demo", "path": "references/guide.md"})
+        == "skill(demo, references/guide.md)"
+    )

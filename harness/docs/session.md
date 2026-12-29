@@ -49,9 +49,14 @@
   "model": "google/gemini-4-carbon",
   "provider": "google-ai-studio/flex",
   "tools": ["read", "write", "edit", "shell", "subagent"],
+  "tool_schemas": [
+    {"type": "function", "function": {"name": "read", "...": "..."}}
+  ],
   "system_prompt": "你是一位助手..."
 }
 ```
+
+- **`tools` 与 `tool_schemas`（会话级 Schema 冻结）**：`tools` 为当前会话勾选的内置工具与 `tools_dir` 外部原生工具统一列表（均经 `validate_tool_names()` 严格 Fail-closed 校验）。`Session.create()` 与 `Session.update_config()` 会在工具清单变更时一次性编译并冻结 `tool_schemas` 持久化写入 `meta.json`（保留键 `tool_schemas` 从外部调用入参过滤以防伪造；仅修改 `model` / `provider` / `effort` / `workspace_dir` / `system_prompt` 等非 `tools` 字段时保持原冻结 `tool_schemas` 不变）。运行期 `Session.get_frozen_tools(supports_image=True)` 直接复用冻结的 `(tool_schemas, tool_map)`，确保外部工具在磁盘上后续编辑也不会静默改变当前进行中会话的请求前缀与 KV 缓存。**无损兼容历史旧存档**：磁盘上缺失 `tool_schemas` 的历史旧会话在 `Session.load()` 时绝不改写磁盘，仅在首次执行 `get_frozen_tools()` 时按需编译并冻结于内存实例。
 
 - **`total_cost`（`float`，默认 `0.0`）**：单会话真实累计花费（美元），只增不减。新建会话与 `Session.copy()` 复制出的副本均重置为 `0.0`；加载旧会话且 `meta.json` 缺省该键（或为 `null`）时，自动从现存 `ui_messages` 的 `usage.cost` 求和初始化，一旦存在数值键则严格以 `meta.json` 为准。`rewind()` 仅截断双轨消息，**绝不减少或重置 `total_cost`**；`update_config()` 亦不会覆写它。每次请求收到 `response_body` 携带有效 `usage.cost` 时（含正常完成步、响应含 error 或工具参数 JSON 解析失败准备抛异常重试前）立即累加并落盘（防重复记账）；流式请求被用户停止（`CancelledError`）或半途断流未拿到末帧 `usage.cost`，但已捕获 `gen-...` ID 且指向 `openrouter.ai` 时，静默调用 `GET <openrouter_api_v1>/generation?id=<gen_id>`（短超时 4s）补回 `data.total_cost`。
 

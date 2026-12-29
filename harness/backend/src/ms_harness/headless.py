@@ -12,7 +12,7 @@ from ruamel.yaml import YAML
 from ms_harness import kernel
 from ms_harness.config import DEFAULT_EFFORT, VALID_EFFORTS, get_harness_config
 from ms_harness.session import Session
-from ms_harness.tools import BUILTIN_TOOLS, normalize_tool_names
+from ms_harness.tools import validate_tool_names
 from ms_harness.tools.subagent import (
     _find_session_id,
     _is_finished,
@@ -100,13 +100,10 @@ def _normalize_effort(raw_effort: str, *, allow_empty: bool) -> str:
 
 
 def _normalize_tools(raw_tools: object) -> list[str]:
-    if not isinstance(raw_tools, list) or not all(isinstance(t, str) for t in raw_tools):
-        raise _TaskError("tools 必须是字符串列表。")
-    tools = normalize_tool_names(raw_tools)
-    invalid = [t for t in tools if t not in BUILTIN_TOOLS]
-    if invalid:
-        raise _TaskError(f"tools 包含未知工具名 {invalid}（可用内置工具：{list(BUILTIN_TOOLS)}）。")
-    return tools
+    try:
+        return validate_tool_names(raw_tools)
+    except (ValueError, RuntimeError, OSError) as e:
+        raise _TaskError(str(e)) from None
 
 
 def _resolve_workspace_dir(raw_ws: str | None, *, default_cwd: bool) -> str:

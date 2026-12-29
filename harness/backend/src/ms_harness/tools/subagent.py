@@ -7,7 +7,7 @@ import re
 from ms_harness import catalog, kernel, queue
 from ms_harness.config import DEFAULT_EFFORT, VALID_EFFORTS, get_sessions_dir, get_subagents
 from ms_harness.session import Session
-from ms_harness.tools import BUILTIN_TOOLS, format_tools_doc, normalize_tool_names
+from ms_harness.tools import format_tools_doc, validate_tool_names
 from ms_harness.tools.utils import ERROR_PREFIX, ToolError
 
 _MODALITY_ORDER = ("text", "image", "audio", "video", "file")
@@ -76,6 +76,9 @@ def _summarize_running_tool(name: str, args: object) -> str:
 
     if name == "skill":
         target = _compact_inline(args.get("name", ""))
+        rel = _compact_inline(args.get("path", ""))
+        if target and rel:
+            return f"skill({target}, {rel})"
         return f"skill({target})" if target else "skill()"
 
     if name == "subagent":
@@ -501,7 +504,7 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
             session_id (str, optional): 目标子会话 ID；新建子会话或查阅手册时留空。
             title (str, optional): 子会话简短标题。
             system_prompt (str, optional): 子会话系统提示词（新建默认空；唤醒不传则保持不变）。
-            tools (list[str], optional): 启用的内置工具列表（旧名 `pwsh` 自动映射为 `shell`、旧名 `bash` 静默忽略；新建默认无工具；唤醒不传则保持不变）。
+            tools (list[str], optional): 启用的工具列表（支持内置工具与 tools_dir 外部工具，工具名须精确匹配；新建默认无工具；唤醒不传则保持不变）。
             model (str, optional): 模型 ID（新建必填，仅新建时生效）。
             effort (str, optional): 思考强度档位（`max` / `xhigh` / `high` / `medium` / `low` / `minimal` / `none`）；新建留空时采用 `subagents.yaml` 预设或默认 `medium`，唤醒已有子会话留空时保持不变。
             workspace_dir (str, optional): 子会话工作区目录路径（决定 `read` / `write` / `edit` 相对路径根目录与 `shell` 默认工作目录）；新建留空时继承当前父会话工作区，唤醒已有子会话留空时保持不变。
@@ -528,7 +531,10 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
             and not run_in_background
         )
         if is_empty_call:
-            return await asyncio.to_thread(build_subagent_manual, subagent)
+            try:
+                return await asyncio.to_thread(build_subagent_manual, subagent)
+            except (ValueError, RuntimeError, OSError) as e:
+                return ToolError(f"{ERROR_PREFIX}{e}")
 
         if not session_id and not prompt:
             return ToolError(f"{ERROR_PREFIX}新建子会话时 prompt 不能为空（查阅手册请空参调用 subagent()）。")
@@ -547,10 +553,10 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
                 return ws_error
 
         if tools is not None:
-            tools = normalize_tool_names(tools)
-            invalid = [t for t in tools if t not in BUILTIN_TOOLS]
-            if invalid:
-                return ToolError(f"{ERROR_PREFIX}tools 包含未知工具名 {invalid}（可用内置工具：{list(BUILTIN_TOOLS)}）。")
+            try:
+                tools = validate_tool_names(tools)
+            except (ValueError, RuntimeError, OSError) as e:
+                return ToolError(f"{ERROR_PREFIX}{e}")
 
         if not session_id:
             subagent_map = get_subagents()
@@ -577,7 +583,10 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
                 "tools": list(tools) if tools is not None else [],
                 "system_prompt": system_prompt if system_prompt is not None else "",
             }
-            session = Session.create(cfg, title=title.strip())
+            try:
+                session = Session.create(cfg, title=title.strip())
+            except (ValueError, RuntimeError, OSError) as e:
+                return ToolError(f"{ERROR_PREFIX}{e}")
             session.add_user_message(prompt)
             if not run_in_background:
                 return await _await_child(session, caller_id)
@@ -606,7 +615,7 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
         if system_prompt is not None:
             updates["system_prompt"] = system_prompt
         if tools is not None:
-            updates["tools"] = normalize_tool_names(tools)
+            updates["tools"] = list(tools)
         if effort:
             if session.meta.get("baseline_effort", "") == "":
                 return ToolError(

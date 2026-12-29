@@ -1,4 +1,4 @@
-/** 对话配置的纯逻辑：agents.yaml 局部覆盖积木与旧终端名归一化 */
+/** 对话配置的纯逻辑：agents.yaml 局部覆盖积木与工具列表保序去重 */
 import type { AgentPreset, EffortLevel, SessionConfig } from "./protocol";
 
 /** init_state 到达前（或后端未下发）的工具清单 */
@@ -29,13 +29,11 @@ export interface EffortRule {
   locked?: boolean;
 }
 
-/** 旧终端名归一化：pwsh → shell，bash 静默丢弃，保序去重 */
+/** 保序去重（Clean Cut：不再做旧终端名映射或静默丢弃，交由后端严格校验） */
 export function normalizeTools(tools: string[]): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
-  for (const raw of tools) {
-    if (raw === "bash") continue;
-    const tool = raw === "pwsh" ? "shell" : raw;
+  for (const tool of tools) {
     if (seen.has(tool)) continue;
     seen.add(tool);
     result.push(tool);

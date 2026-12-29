@@ -17,7 +17,7 @@ npx playwright test            # 含浏览器 E2E，需先 npm run build，并�
 
 `npm run build` 直接产出到 `harness/backend/src/ms_harness/webdist/`（不入库），由 `msh` 在同一端口托管并随 wheel 分发；本地从源码打包或使用 `msh` 前需先执行前端构建。
 
-`e2e/app.spec.ts` 是常规全场景验收（关闭自动交接），`e2e/handoff.spec.ts` 是 M9 自动交接与水位圆环全链路验收：`harness.ts` 建临时 `MSH_HOME` 并在空闲端口启动真实后端，模型请求指向 `fake_llm.py`（按消息中的关键词回放剧本，全程离线）。后端经 `msh_stub.py` 启动，仅把模型目录指向假 LLM，以便离线获得 `context_length`、`handoff_limit` 与 `pricing_cliff`。截图输出到仓库根的 `tmp/e2e-screenshots/`（自审图输出至 `tmp/m9_handoff_ui.png`）。
+`e2e/app.spec.ts` 是常规全场景验收（关闭自动交接），`e2e/handoff.spec.ts` 是 M9 自动交接与水位圆环全链路验收，`e2e/external-tools.spec.ts` 是 `tools_dir` 外部原生工具勾选、调用执行与通用扳手卡片渲染验收：`harness.ts` 建临时 `MSH_HOME`（支持传入 `toolsDir`）并在空闲端口启动真实后端，模型请求指向 `fake_llm.py`（按消息中的关键词回放剧本，全程离线）。后端经 `msh_stub.py` 启动，仅把模型目录指向假 LLM，以便离线获得 `context_length`、`handoff_limit` 与 `pricing_cliff`。截图输出到仓库根的 `tmp/e2e-screenshots/`。
 
 ## 单向数据流
 
@@ -32,7 +32,7 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 | `protocol.ts` | C→S / S→C 消息与存档结构类型，协议的唯一前端定义 |
 | `ws.ts` | 连接 `/ws`、指数退避重连、连接态通知；不缓存未发出的消息 |
 | `store.ts` | 纯 reducer、结构共享、订阅；按 `session_id` 归属状态 |
-| `agent-preset.ts` | 预设局部覆盖、旧终端名归一化、默认工具清单 |
+| `agent-preset.ts` | 预设局部覆盖、纯保序去重 `normalizeTools`、默认内置工具清单 |
 | `adapter.ts` | 存档消息 + 流式草稿 → 视图 `Message[]`，含旧存档兼容 |
 | `main.ts` | 路由、动作发送、一次性回执、State → 视图 |
 | `shell.ts` / `sessions.ts` / `session-settings.ts` / `composer.ts` | 视图；不碰 WebSocket 与 store，互不 import |
@@ -67,7 +67,8 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 - 用户气泡用 Markdown 渲染并保留单换行（`breaks`），复制与回溯仍取原始源码；纯图片消息没有复制按钮。
 - 用户气泡与 System Prompt 关闭公式解析（`math: false`），裸 `$` 变量原样显示；回复与思考块支持 LaTeX。
 - 工具块仅 `running` 默认展开；`failed` 折叠显示红色标题。
-- **`skill` 工具块**使用 `Puzzle` 图标、`查阅技能` 动词及 `正在准备查阅技能` 生成期文案，摘要提取键为 `["name"]`（空参或纯空白时回退为空串，不显示残缺字符）。
+- **`skill` 工具块**使用 `Puzzle` 图标、`查阅技能` 动词及 `正在准备查阅技能` 生成期文案，摘要优先展示 `name`，当同时传入 `path` 时展示 `name · path`（空参或纯空白时回退为空串，不显示残缺字符）。
+- **非内置外部工具块（`tools_dir`）**统一走通用扳手（`Wrench`）图标分支（`data-icon="external"`，严禁硬编码特定外部工具名），状态文案分别为 `正在准备调用 <name>` / `正在调用 <name>` / `已调用 <name>` / `调用 <name> 失败` / `已取消调用 <name>`；摘要由 `formatGenericArgsSummary()`（单字符串参数直出其值，其余按 `key=value` 紧凑拼接并 120 字符截断）或流式阶段 `extractFirstPartialStringField()` 自动提取。
 - `subagent` 工具块按参数与返回报文头细分动词；已知子会话 ID 时显示其标题与「查看子会话」按钮。标题由 `session-title.ts` 标记，会话改名后原地刷新，通知卡片同此（回退 `child_title`、短 ID）。
 - `meta.system_prompt` 非空时在消息流顶部显示折叠卡片，独立于消息行容器，不影响 `ui_index`；首次展开才渲染正文。
 - 运行中且末条回复在等模型时（`isAwaitingModel`：没有 `streaming` / `running` 工具块、没有正在吐字的块、末块非 `interrupt`），在其底部显示「等待响应…」（`messages/waiting-hint.ts`），覆盖首字前与工具执行完毕后；自动重试中改为「网络波动，正在自动重试 (n/3)…」。重试耗尽后走常规错误中断面板。
@@ -96,7 +97,7 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 - **设置面板布局**：分割线上方是不影响请求体与 KV 缓存的 `title` / `agent`；下方依次为 `model` · `provider` · `effort`、`workspace_dir`、`tools`、`system_prompt`。多列按面板宽度（容器查询 `@lg`）切换。
 - **标题**：`#draft` 的标题单独存于 `newTitle`，非空时作为 `submit_chat.title`，建会话后清空；已有会话保存时 `update_config.title` 恒带上（空串恢复默认标题）。`session_renamed` / `config_updated` 经 `withSessions()` 同步 `meta.title`；仅标题变化不打断正在进行的编辑。
 - **下拉框**：`popover="auto"` 菜单位于 top layer；焦点留在触发按钮（`role="combobox"`），方向键 / Home / End / Enter / Space / Escape 可用，页面滚动、缩放或离开设置页时收起；菜单高度收敛到视口可用空间。表单字段仅在值变化时回写，不打断光标与输入法。
-- **工具清单**：来自 `init_state.tools`（缺省用 `DEFAULT_TOOLS`）；通过 `normalizeTools()` 自动将旧会话/旧预设中的 `pwsh` 映射为 `shell`、`bash` 静默忽略（消息卡片仍保留 `pwsh`/`bash` 条目兼容历史存档展示）。
+- **工具清单与外部工具区**：内置工具来自 `init_state.tools`（缺省用 `DEFAULT_TOOLS`）；当后端下发非空 `external_tools`（`init_state` / `agents_updated`）时，在内置工具网格下方渲染「外部工具」勾选区（`[data-external-tools-section]`、`label[data-external-tool]`、`title={description}`），勾选状态与内置工具合入同一个 `tools: string[]` 数组提交。`normalizeTools()` 已做 Clean Cut 仅执行保序去重（不再映射 `pwsh` / 忽略 `bash`；消息流卡片仍保留 `pwsh`/`bash` 条目以只读兼容历史存档展示）。
 - **思考强度（`effort`）与历史旧存档兼容**：新建对话与正常 7 档会话下，下拉框仅展示 OpenRouter 7 档（`max` / `xhigh` / `high` / `medium` / `low` / `minimal` / `none`，新建默认 `medium`），编辑态可自由切档；打开磁盘历史旧存档（`baseline_effort === ""`）时，下拉框只读回显 `legacy / 未指定` 并永久禁用，保存其他字段不篡改双空 `effort`。
 - **预设**（`agent-preset.ts`）：点「导入预设」才生效，仅覆盖条目中声明的键（`Object.hasOwn`），从不改 `title`，遵守历史旧存档 `baseline_effort === ""` 锁定且不写入空串 `effort`。窗口 `focus` 时发 `reload_agents`，刷新下拉不改动表单。
 - **草稿配置**：`newConfig` 为 `null` 时跟随 `agents[0]`，修改后保存在内存，随首条 `submit_chat` 提交，建会话后清空。

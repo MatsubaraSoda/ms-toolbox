@@ -62,16 +62,18 @@ test("subagent 按已到达的参数细分动词与摘要", () => {
   expect(target('{"prompt": "查缓存", "title": "调研')).toBe("调研");
 });
 
-test("其他工具的摘要字段与兜底", () => {
+test("其他工具的摘要字段与通用外部工具兜底", () => {
   expect(getToolTarget(drafting("write", '{"path": "a.md", "content": "长'))).toBe("a.md");
   expect(getToolTarget(drafting("shell", '{"command": "ls -'))).toBe("ls -");
   expect(getToolTarget(drafting("bash", '{"command": "ls -'))).toBe("ls -");
-  expect(getToolTarget(drafting("skill", '{"name": "tav'))).toBe("tav");
+  expect(getToolTarget(drafting("skill", '{"name": "demo'))).toBe("demo");
+  expect(getToolTarget(drafting("skill", '{"name": "demo", "path": "references/a'))).toBe("demo · references/a");
   expect(getToolTarget(drafting("skill", '{"name": ""}'))).toBe("");
   expect(getDraftingLabel(drafting("skill", ""))).toBe("正在准备查阅技能");
   expect(getToolTarget(drafting("read", ""))).toBe("");
-  expect(getToolTarget(drafting("mcp_x", ""))).toBe("mcp_x");
-  expect(getDraftingLabel(drafting("mcp_x", ""))).toBe("正在准备调用工具");
+  expect(getToolTarget(drafting("ext_custom", ""))).toBe("");
+  expect(getToolTarget(drafting("ext_custom", '{"topic": "agentsk'))).toBe("agentsk");
+  expect(getDraftingLabel(drafting("ext_custom", ""))).toBe("正在准备调用 ext_custom");
 });
 
 const meta = { id: "a", title: "A", effort: "" as const, workspace_dir: ".", model: "m", provider: "", tools: [], system_prompt: "" };

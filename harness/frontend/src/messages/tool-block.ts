@@ -14,7 +14,11 @@ import {
 } from "lucide";
 import { el } from "../dom";
 import { icon } from "../ui";
-import { extractPartialStringField, hasTrueFlag } from "./partial-json";
+import {
+  extractFirstPartialStringField,
+  extractPartialStringField,
+  hasTrueFlag,
+} from "./partial-json";
 import { sessionLabel, shortSessionId, type TitleLookup } from "./session-title";
 import type { BuiltinToolName, ToolBlock, ToolStatus } from "./types";
 
@@ -39,16 +43,20 @@ const BUILTIN_TOOLS: Record<BuiltinToolName, ToolMeta> = {
   bash: { icon: SquareTerminal, verb: "运行命令", drafting: "正在构建命令", displayName: "Bash" },
 };
 
-const FALLBACK_TOOL: ToolMeta = {
-  icon: Wrench,
-  verb: "调用工具",
-  drafting: "正在准备调用工具",
-};
+const GENERIC_SUMMARY_MAX_CHARS = 120;
+
+function isBuiltinTool(name: string): name is BuiltinToolName {
+  return Object.hasOwn(BUILTIN_TOOLS, name);
+}
 
 function getToolMeta(name: string): ToolMeta {
-  return name in BUILTIN_TOOLS
-    ? BUILTIN_TOOLS[name as BuiltinToolName]
-    : FALLBACK_TOOL;
+  if (isBuiltinTool(name)) return BUILTIN_TOOLS[name];
+  // 所有非内置外部工具统一走通用扳手渲染分支，严禁硬编码特定外部工具名
+  return {
+    icon: Wrench,
+    verb: `调用 ${name}`,
+    drafting: `正在准备调用 ${name}`,
+  };
 }
 
 /** 参数生成期间的标题文案；subagent 按已到达的参数细分 */
@@ -61,14 +69,14 @@ export function getDraftingLabel({ name, argsText = "" }: ToolBlock): string {
   return getToolMeta(name).drafting;
 }
 
-function getStatusLabel(status: Exclude<ToolStatus, "streaming">, verb: string): string {
+function getStatusLabel(status: Exclude<ToolStatus, "streaming">, verb: string, external: boolean): string {
   switch (status) {
     case "running":
       return `正在${verb}`;
     case "completed":
       return `已${verb}`;
     case "failed":
-      return `${verb}失败`;
+      return external ? `${verb} 失败` : `${verb}失败`;
     case "cancelled":
       return `已取消${verb}`;
   }
@@ -126,7 +134,7 @@ function subagentFallback(block: ToolBlock): string {
   return stringArg(block, "title") || stringArg(block, "prompt") || (id && shortSessionId(id));
 }
 
-/** 与后端 tools/ 的真实参数名一致，按优先级排列 */
+/** 与后端内置工具的真实参数名一致，按优先级排列 */
 const TARGET_KEYS: Record<BuiltinToolName, string[]> = {
   read: ["path"],
   write: ["path"],
@@ -138,24 +146,70 @@ const TARGET_KEYS: Record<BuiltinToolName, string[]> = {
   bash: ["command"],
 };
 
-const FALLBACK_TARGET_KEYS = ["path", "command", "query", "url"];
+function compactText(text: string, maxChars: number): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length <= maxChars ? flat : `${flat.slice(0, maxChars)}…`;
+}
 
-/** 提取折叠行右侧的简短目标摘要（路径、命令、查询词等） */
+function formatCompactValue(value: unknown, maxChars: number): string {
+  if (typeof value === "string") return compactText(value, maxChars);
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (value === null) return "null";
+  try {
+    return compactText(JSON.stringify(value) ?? "", maxChars);
+  } catch {
+    return compactText(String(value), maxChars);
+  }
+}
+
+/** 非内置外部工具的通用紧凑入参摘要：单字符串参数直出其值，其余按 key=value 紧凑拼接 */
+export function formatGenericArgsSummary(args: Record<string, unknown>): string {
+  const entries = Object.entries(args).filter(([, value]) => {
+    if (value === undefined) return false;
+    if (typeof value === "string") return value.trim().length > 0;
+    return true;
+  });
+  if (entries.length === 0) return "";
+  if (entries.length === 1 && typeof entries[0][1] === "string") {
+    return compactText(entries[0][1], GENERIC_SUMMARY_MAX_CHARS);
+  }
+  const parts = entries.map(([key, value]) => `${key}=${formatCompactValue(value, 60)}`);
+  return compactText(parts.join(", "), GENERIC_SUMMARY_MAX_CHARS);
+}
+
+/** 提取折叠行右侧的简短目标摘要（内置工具按专属字段，外部工具走通用紧凑摘要） */
 export function getToolTarget(block: ToolBlock, titleOf?: TitleLookup): string {
-  const keys =
-    block.name in TARGET_KEYS ? TARGET_KEYS[block.name as BuiltinToolName] : FALLBACK_TARGET_KEYS;
-  const fallback = block.name in BUILTIN_TOOLS ? "" : block.name;
+  if (!isBuiltinTool(block.name)) {
+    if (block.status === "streaming") {
+      return compactText(extractFirstPartialStringField(block.argsText ?? ""), GENERIC_SUMMARY_MAX_CHARS);
+    }
+    return formatGenericArgsSummary(block.args);
+  }
+
+  const keys = TARGET_KEYS[block.name];
   if (block.status === "streaming") {
+    if (block.name === "skill") {
+      const name = extractPartialStringField(block.argsText ?? "", "name").trim();
+      const rel = extractPartialStringField(block.argsText ?? "", "path").trim();
+      if (name && rel) return `${name} · ${rel}`;
+      return name;
+    }
     for (const key of keys) {
       const value = extractPartialStringField(block.argsText ?? "", key);
       if (value.trim().length > 0) return value;
     }
-    return fallback;
+    return "";
   }
   if (block.name === "subagent") {
     if (!block.args.status_only && isManualLookup(block)) return "";
     const id = getSubagentSessionId(block);
     return (id && titleOf?.(id)) || subagentFallback(block);
+  }
+  if (block.name === "skill") {
+    const name = stringArg(block, "name").trim();
+    const rel = stringArg(block, "path").trim();
+    if (name && rel) return `${name} · ${rel}`;
+    return name;
   }
   for (const key of keys) {
     const value = block.args[key];
@@ -163,12 +217,15 @@ export function getToolTarget(block: ToolBlock, titleOf?: TitleLookup): string {
       return value;
     }
   }
-  return fallback;
+  return "";
 }
 
-/** 格式化参数展示文本（后续可在这里按工具定制：如 read 函数样式、JSON 高亮等） */
+/** 格式化参数展示文本（仅终端命令展示纯命令文本，其余统一展示完整 JSON） */
 function formatToolArgs(block: ToolBlock): string {
-  if (typeof block.args.command === "string") {
+  if (
+    (block.name === "shell" || block.name === "pwsh" || block.name === "bash") &&
+    typeof block.args.command === "string"
+  ) {
     return block.args.command;
   }
   return JSON.stringify(block.args, null, 2);
@@ -276,7 +333,8 @@ export function updateToolBlock(
     failed ? "text-red-600 hover:text-red-700" : "text-muted-foreground hover:text-foreground"
   }`;
 
-  const iconKey = failed ? "failed" : block.name;
+  const external = !isBuiltinTool(block.name);
+  const iconKey = failed ? "failed" : external ? "external" : block.name;
   if (summary.dataset.icon !== iconKey) {
     summary.dataset.icon = iconKey;
     summary.firstElementChild!.replaceWith(icon(failed ? CircleAlert : meta.icon, "size-4 shrink-0"));
@@ -287,7 +345,7 @@ export function updateToolBlock(
   const text =
     block.status === "streaming"
       ? getDraftingLabel(block)
-      : getStatusLabel(block.status, getToolVerb(block));
+      : getStatusLabel(block.status, getToolVerb(block), external);
   if (label.textContent !== text) label.textContent = text;
   label.classList.toggle("thinking", streaming);
 

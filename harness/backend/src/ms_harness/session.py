@@ -1,4 +1,5 @@
 import base64
+import copy
 import json
 import math
 import re
@@ -112,6 +113,56 @@ class Session:
         self.http_dir.mkdir(parents=True, exist_ok=True)
         self.http_count = len(list(self.http_dir.glob("*.json")))
 
+        # 会话级 Tool Schema 冻结状态：新会话由 create/update_config 冻结并落盘；
+        # 无 tool_schemas 的既有历史存档保持只读无损，首次运行按需编译并冻结于内存实例。
+        raw_schemas = meta.get("tool_schemas")
+        raw_tools = meta.get("tools")
+        if isinstance(raw_schemas, list) and isinstance(raw_tools, list):
+            self.tool_schemas: list[dict] | None = copy.deepcopy(raw_schemas)
+            self._frozen_tools_key: tuple[str, ...] | None = tuple(raw_tools)
+        else:
+            self.tool_schemas = None
+            self._frozen_tools_key = None
+        self._frozen_tool_map: dict | None = None
+        self._frozen_tool_map_key: tuple | None = None
+
+    def get_frozen_tools(self, supports_image: bool = True) -> tuple[list[dict], dict]:
+        """返回当前会话冻结的 (tool_schemas, tool_map)，避免每步循环重复解析 Docstring。"""
+        from ms_harness.tools import build_tool_map, build_tool_schemas, validate_tool_names
+
+        raw_tools = self.meta.get("tools", [])
+        if not isinstance(raw_tools, list):
+            validate_tool_names(raw_tools)
+
+        tools_key = tuple(raw_tools)
+        if self.tool_schemas is not None and self._frozen_tools_key == tools_key:
+            schemas = copy.deepcopy(self.tool_schemas)
+        else:
+            schemas = build_tool_schemas(raw_tools)
+            if self.tool_schemas is None:
+                self.tool_schemas = copy.deepcopy(schemas)
+                self._frozen_tools_key = tools_key
+
+        workspace_dir = self.meta.get("workspace_dir", "")
+        model_id = self.meta.get("model", "")
+        map_key = (tools_key, workspace_dir, model_id, bool(supports_image))
+        if self._frozen_tool_map is not None and self._frozen_tool_map_key == map_key:
+            tool_map = dict(self._frozen_tool_map)
+        else:
+            tool_map = build_tool_map(
+                raw_tools,
+                session_id=self.id,
+                shell_outputs_dir=self.shell_outputs_dir,
+                workspace_dir=workspace_dir,
+                model_id=model_id,
+                supports_image=supports_image,
+            )
+            if self._frozen_tools_key == tools_key:
+                self._frozen_tool_map = dict(tool_map)
+                self._frozen_tool_map_key = map_key
+
+        return schemas, tool_map
+
     def add_cost(self, amount) -> bool:
         """只增不减累加真实花费至 total_cost 并原子保存 meta.json；无效或非正数跳过"""
         cost = _valid_cost(amount)
@@ -124,11 +175,13 @@ class Session:
 
     def update_config(self, cfg: dict):
         """更新当前对话设置并落盘保存 meta.json"""
+        from ms_harness.tools import build_tool_schemas, validate_tool_names
+
         baseline = self.meta.get("baseline_effort", "")
         updates = {
             k: v
             for k, v in cfg.items()
-            if k not in ("effort", "baseline_effort", "total_cost")
+            if k not in ("effort", "baseline_effort", "total_cost", "tool_schemas")
         }
 
         has_effort = "effort" in cfg
@@ -148,6 +201,16 @@ class Session:
                     f"effort={raw_effort!r} 非法（合法值：{list(VALID_EFFORTS)}）。"
                 )
 
+        next_frozen_schemas: list[dict] | None = None
+        next_tools_key: tuple[str, ...] | None = None
+        if "tools" in cfg:
+            validated_tools = validate_tool_names(cfg["tools"])
+            updates["tools"] = validated_tools
+            if validated_tools != self.meta.get("tools") or self.tool_schemas is None:
+                next_frozen_schemas = build_tool_schemas(validated_tools)
+                updates["tool_schemas"] = next_frozen_schemas
+                next_tools_key = tuple(validated_tools)
+
         self.meta.update(updates)
         if has_effort:
             if baseline == "":
@@ -155,11 +218,19 @@ class Session:
             elif next_effort:
                 self.meta["effort"] = next_effort
 
+        if next_frozen_schemas is not None:
+            self.tool_schemas = copy.deepcopy(next_frozen_schemas)
+            self._frozen_tools_key = next_tools_key
+        self._frozen_tool_map = None
+        self._frozen_tool_map_key = None
+
         self.save_meta()
 
     @classmethod
     def create(cls, cfg: dict, title: str = ""):
         """新建对话：初始化目录并写入 meta.json、ui_messages.json、api_messages.json"""
+        from ms_harness.tools import build_tool_schemas, validate_tool_names
+
         raw_effort = cfg.get("effort")
         if raw_effort is None:
             effort = DEFAULT_EFFORT
@@ -178,6 +249,10 @@ class Session:
                 f"effort={raw_effort!r} 非法（合法值：{list(VALID_EFFORTS)}）。"
             )
 
+        raw_tools = cfg["tools"] if "tools" in cfg else []
+        validated_tools = validate_tool_names(raw_tools)
+        frozen_schemas = build_tool_schemas(validated_tools)
+
         time_str = datetime.now().strftime("%Y%m%d_%H%M%S")
         session_id = f"{time_str}_{uuid.uuid4()}"
         title = title or make_default_title(session_id)
@@ -185,7 +260,7 @@ class Session:
         rest_cfg = {
             k: v
             for k, v in cfg.items()
-            if k not in ("effort", "baseline_effort", "total_cost")
+            if k not in ("effort", "baseline_effort", "total_cost", "tools", "tool_schemas")
         }
 
         meta = {
@@ -194,6 +269,8 @@ class Session:
             "effort": effort,
             "baseline_effort": effort,
             "total_cost": 0.0,
+            "tools": validated_tools,
+            "tool_schemas": frozen_schemas,
             **rest_cfg,
         }
         session = cls(meta, ui_messages=[], api_messages=[])

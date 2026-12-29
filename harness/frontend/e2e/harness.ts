@@ -70,6 +70,7 @@ function killTree(child: ChildProcess): void {
 
 export interface HarnessOptions {
   handoffTokens?: number;
+  toolsDir?: string;
 }
 
 export async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
@@ -95,6 +96,9 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
   ];
   if (options.handoffTokens !== undefined) {
     configLines.push(`handoff_tokens: ${options.handoffTokens}`);
+  }
+  if (options.toolsDir !== undefined) {
+    configLines.push(`tools_dir: '${options.toolsDir}'`);
   }
   write("config.yaml", configLines);
   write("agents.yaml", [

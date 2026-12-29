@@ -25,6 +25,7 @@ from ms_harness.handoff import (
 )
 from ms_harness.session import Session
 from ms_harness.tool_stream import ToolCallThrottle
+from ms_harness.tools import BUILTIN_TOOLS
 from ms_harness.tools.utils import (
     ERROR_PREFIX,
     TOOL_STOPPED_RESULT,
@@ -95,9 +96,7 @@ def _is_resumable(session: Session) -> bool:
 
 
 def build_request(session: Session) -> tuple[dict, dict, bool]:
-    """根据当前会话 meta 配置，校验模型模态能力并动态组装请求体外壳与工具映射表"""
-    from ms_harness.tools import build_tools
-
+    """根据当前会话 meta 配置，校验模型模态能力并复用会话冻结的 Tool Schema 与工具映射表"""
     meta = session.meta
     model_id = meta["model"]
     modalities = catalog.get_model_modalities(model_id)
@@ -123,14 +122,7 @@ def build_request(session: Session) -> tuple[dict, dict, bool]:
         if model_id.lstrip("~").startswith("anthropic/"):
             body["cache_control"] = {"type": "ephemeral"}
 
-    tools, tool_map = build_tools(
-        tool_names=meta["tools"],
-        session_id=session.id,
-        shell_outputs_dir=session.shell_outputs_dir,
-        workspace_dir=meta["workspace_dir"],
-        model_id=model_id,
-        supports_image=supports_image,
-    )
+    tools, tool_map = session.get_frozen_tools(supports_image=supports_image)
     if tools:
         body["tools"] = tools
 
@@ -816,14 +808,23 @@ async def run_agent_loop(
                     except Exception as e:
                         full_tb = traceback.format_exc()
                         session.save_error(full_tb)
-                        compact_tb = _format_compact_traceback(e)
-                        tool_result = (
-                            f"{UNCAUGHT_EXCEPTION_PREFIX} 工具 '{func_name}' 抛出 {type(e).__name__}:\n"
-                            f"{compact_tb}\n\n"
-                            "处理指引：若属调用参数名、类型或格式有误，请修正参数后重试（切勿原样重复调用）；"
-                            "若属工具内部实现缺陷，在不阻塞当前主线任务时可改用其他可行途径继续完成工作并在最终回复中附带说明该异常，"
-                            "仅当主线任务受阻无法推进时中止并向调用方上报异常摘要。"
-                        )
+                        if func_name not in BUILTIN_TOOLS:
+                            detail = str(e).strip()
+                            if detail.startswith(ERROR_PREFIX):
+                                tool_result = detail
+                            elif detail:
+                                tool_result = f"{ERROR_PREFIX}{type(e).__name__}: {detail}"
+                            else:
+                                tool_result = f"{ERROR_PREFIX}{type(e).__name__}"
+                        else:
+                            compact_tb = _format_compact_traceback(e)
+                            tool_result = (
+                                f"{UNCAUGHT_EXCEPTION_PREFIX} 工具 '{func_name}' 抛出 {type(e).__name__}:\n"
+                                f"{compact_tb}\n\n"
+                                "处理指引：若属调用参数名、类型或格式有误，请修正参数后重试（切勿原样重复调用）；"
+                                "若属工具内部实现缺陷，在不阻塞当前主线任务时可改用其他可行途径继续完成工作并在最终回复中附带说明该异常，"
+                                "仅当主线任务受阻无法推进时中止并向调用方上报异常摘要。"
+                            )
                         tool_status = "failed"
 
                 if not isinstance(tool_result, ToolResult):

@@ -1,6 +1,6 @@
 # Harness 工具开发与接入契约
 
-本文档记录 Harness 内置工具的扁平化架构边界、同步/异步双模函数签名、Google Docstring 自动 Schema 解析规则、`ToolResult` 双字段返回契约，以及文件系统三原语（`read` / `write` / `edit`）、统一本地终端（`shell`）、子会话编排（`subagent`）与插件插槽（`skill`）的实现规范。
+本文档记录 Harness 内置工具与 `tools_dir` 外部原生工具的扁平化架构边界、同步/异步双模函数签名、Google Docstring 自动 Schema 解析规则、`ToolResult` 双字段返回契约，以及文件系统三原语（`read` / `write` / `edit`）、统一本地终端（`shell`）、子会话编排（`subagent`）、`agentskills.io` 只读技能加载（`skill`）与 `tools_dir` 外部原生工具导入的实现规范。
 
 ---
 
@@ -12,10 +12,12 @@
 
 1. **宿主机文件系统三原语**：`read`、`write`、`edit`（恒定作用于宿主机 `HostFS`）
 2. **统一本地终端原语**：`shell`（启动时按 `sys.platform` 静态绑定 Windows PowerShell 7 或 Linux Bash）
-3. **编排与扩展原语**：`subagent`、`skill`
+3. **编排与知识原语**：`subagent`、`skill`
 
-- **独立挂载与无包袱兼容**：每个工具在 `agents.yaml`、Web UI 右侧边栏及 `subagent(..., tools=[...])` 中逐一独立开关；`normalize_tool_names()` 统一将旧名 `pwsh` 映射为 `shell`、静默忽略旧名 `bash` 并保序去重；`build_tools()` 遇到不在 `BUILTIN_TOOLS` 中的其他未知或历史名称（如 `base`、`image`、`powershell`、`web_search`、`web_fetch`）直接静默忽略。
-- **扩展边界**：内置工具表不再扩充垂直领域工具；未来任何新增垂直能力（含外置沙箱）一律通过 **`skill`** 插槽（外部 Skill / CLI 桥接）接入。
+- **独立挂载与统一 Fail-closed 校验（Clean Cut）**：每个工具在 `agents.yaml`、Web UI 设置栏、`subagent(..., tools=[...])` 与 `msh --task` 中逐一独立开关。后端通过单一入口 `validate_tool_names()` 执行严格精确校验：拒绝非列表、非字符串、空串或含首尾空白、重复项以及不在 `BUILTIN_TOOLS ∪ tools_dir 外部工具` 集合中的任何未知/历史工具名（不再内置 `pwsh` / `bash` 旧名映射或静默忽略垫片）。
+- **双轨扩展边界**：内置工具表不再扩充垂直领域工具；未来扩展能力按形态走两条零侵入通道：
+  - **声明式知识与工作流规范**：通过遵循 `agentskills.io` 开放标准的 **`skill`** 只读工具按需加载（零代码执行入口）；
+  - **垂直领域函数 / 原生能力**：通过 `config.yaml` 的 **`tools_dir`** 外部原生 Python 工具目录按需导入（零 SDK 依赖，与内置工具共享同一 `tools: string[]` 列表与 Schema 编译链路）。
 
 ### 1.2 同步 / 异步双模与上下文闭包注入
 
@@ -63,10 +65,12 @@ async def shell(command: str, timeout: int = 30) -> str:
 - **预期内的业务错误（返回 `ToolError`）**：`ToolError` 是 `str` 子类（定义于 `tools/utils.py`），模型收到的文本不变，内核据此把 UI 工具块标为 `failed`。除 `shell` 非零退出报文（`exit_code: N\noutput:\n...`）与 `subagent` 状态报文（`session_id: ...\nstatus: error\n\n...`）保留既有键值结构外，其余内置工具与 `loop.py` 未知工具的失败文案统一使用 `ERROR_PREFIX`（`错误：`）开头。失败分支须显式返回：
   - `read` / `write` / `edit`：所有 `错误：…` 分支（`read` 对不支持图像模型的 `[图片已省略：…]` 提示不算失败）；
   - `shell`：平台不支持、可执行文件缺失、超时、命令 `exit_code != 0`（文本格式不变）；
-  - `skill`：`skills_dir` 未配置或不存在、非法技能名（路径穿越 / 非单纯一级子目录名）、目标技能缺失（附可用清单提示）、`SKILL.md` 读取失败或路径越界；
+  - `skill`：`skills_dir` 未配置或不存在、传 `path` 但未传 `name`、非法技能名（路径穿越 / 非单纯一级子目录名）、目标技能缺失（附可用清单提示）、`path` 不在 `SKILL.md` 或 `scripts/` / `references/` / `assets/` 非隐藏白名单内、路径/软链越界、目标文件缺失、含 `\x00` 二进制文件或非 UTF-8 编码；
   - `subagent`：所有前置校验拒绝（统一剥离内层重复 `错误：` 后输出 `错误：子会话未启动（前置校验未通过）：…`），以及回执 `status: error`（查阅手册、`completed`、`handoff`、`async_launched`、`queued`、`running`、`stopped`、`max_steps` 不算失败）。
 - **系统元提示统一采用半角方括号 `[...]`**：模态省略（`[图片已省略：…]`）、附件溯源与读取失败降级（`[附件: …]`、`[附件读取失败: …]`）、分页与正文截断以及子会话状态说明均统一使用 `[...]` 包裹。
-- **非预期的代码异常（`loop.py` 兜底捕获）**：若工具函数内部抛出未捕获异常，`loop.py` 将完整堆栈落盘至 `session.save_error(full_tb)`（`error.txt`），同时经 `_format_compact_traceback()` 过滤最外层调度帧并裁剪中间栈帧（超过 6 帧仅留前 2 后 4、全文上限 2400 字符），以 `UNCAUGHT_EXCEPTION_PREFIX` 开头回传精简堆栈与弹性处理指引（区分参数错误与工具内部缺陷：不阻塞主线时可改用其他途径继续并在最终回复中附带说明，仅主线受阻时中止并向调用方上报摘要）。
+- **非预期的代码异常（`loop.py` 兜底捕获，不捕获 `asyncio.CancelledError`）**：若工具函数内部抛出未捕获 `Exception`，`loop.py` 一律先将完整堆栈落盘至 `session.save_error(full_tb)`（`error.txt`），并标记该工具块为 `status="failed"`、作为 `role: "tool"` 写回协议轨，绝不打断或崩溃会话循环；回传文案按来源分流：
+  - **内置工具**：经 `_format_compact_traceback()` 过滤最外层调度帧并裁剪中间栈帧（超过 6 帧仅留前 2 后 4、全文上限 2400 字符），以 `UNCAUGHT_EXCEPTION_PREFIX` 开头回传精简堆栈与弹性处理指引；
+  - **非内置外部工具（`tools_dir`）**：统一格式化为 `错误：<ExceptionType>: <detail>`（若异常文本已以 `错误：` 开头则原样保留，空详情仅输出 `错误：<ExceptionType>`），便于模型直接理解失败原因并自纠，同时保留完整堆栈在 `error.txt` 中供排查。
 
 ### 2.2 `ToolResult` 双字段契约
 
@@ -99,7 +103,7 @@ async def shell(command: str, timeout: int = 30) -> str:
 
 ### 3.2 本地终端命令执行契约（`tools/shell.py`）
 
-`shell` 是唯一的内置终端原语，模块加载时按 `sys.platform` 静态判定运行平台并绑定对应执行器与静态 Docstring（保护 Prompt Cache 前缀；其他未支持平台仍注册 Schema，调用时返回明确 `ToolError`）。旧配置中的 `pwsh` / `bash` 由 `tools/__init__.py` 的 `normalize_tool_names()` 统一兼容映射与静默忽略。
+`shell` 是唯一的内置终端原语，模块加载时按 `sys.platform` 静态判定运行平台并绑定对应执行器与静态 Docstring（保护 Prompt Cache 前缀；其他未支持平台仍注册 Schema，调用时返回明确 `ToolError`）。
 
 | 工具名 | 执行环境 | 参数签名 | 传参机制与输出落盘目录 |
 | --- | --- | --- | --- |
@@ -131,12 +135,12 @@ async def shell(command: str, timeout: int = 30) -> str:
    - 模型 ID、支持模态（对不支持 `"image"` 的纯文本模型显式提示勿派看图任务）、上下文窗口（如 `1.05M` / `1M` / `200K`）、配置的 `provider` 与默认 `effort`（如 `默认 effort: \`max\`` 或 `默认 effort: \`medium\``）；
    - 真实单价（`$/1M`，优先取匹配 `provider` 端点的折扣价如 `google-ai-studio/flex`，未命中或失败时静默回退顶层模型价），若存在 `pricing.overrides[].min_prompt_tokens` 长上下文涨价悬崖则紧跟警示（如 `⚠️ >272K 涨至 In $16.00 / Out $60.00`）；
    - 自定义 `note` 与精简后的官方 `description`（去 Markdown / URL 噪音，截断在 160 字符以内）；
-   - 若处于离线环境或非 OpenRouter 渠道，100% 优雅回退为基础展示，绝不报错或阻塞主事件循环；同时输出 `format_tools_doc()` 提取的内置工具职责清单、`effort` 与 `workspace_dir` 规则、**本地工作区相对路径交接铁律**以及调用模式与前后台速查。
+   - 若处于离线环境或非 OpenRouter 渠道，100% 优雅回退为基础展示，绝不报错或阻塞主事件循环；同时输出 `format_tools_doc()` 提取的内置工具职责清单（若配置了 `tools_dir` 外部工具，在内置 6 原语后紧凑追加外部工具列表 `- "<name>": <description>`）、`effort` 与 `workspace_dir` 规则、**本地工作区相对路径交接铁律**以及调用模式与前后台速查。
 3. **四分支路由、`effort` / `workspace_dir` 可选参数与类 HTTP 报文回传**：
    - 根据入参路由为：**查阅手册**（全空参）、**新建会话**（`session_id` 空 + `prompt` + `model`）、**多轮追问**（已有 `session_id` + 非空 `prompt`）或**中断续跑**（已有 `session_id` + 空 `prompt`；对已正常完成且无排队/后台子任务的会话，以及停在 `reason="handoff"` 的已交接原会话，均直接幂等返回结果、无任何写入；其余中断则继续运行以恢复或消费队列）。
    - **`effort` 可选参数**：接受 OpenRouter 7 档（`max` / `xhigh` / `high` / `medium` / `low` / `minimal` / `none`）；去首尾空白后非空且不在 7 档内（含 `"default"`）一律返回前置校验 `ToolError`（列出 7 档，不创建/不修改会话）。新建留空采用 `subagents.yaml` 预设或默认 `medium`；唤醒已有会话留空保持不变，传入有效 7 档时若目标为历史 `baseline_effort == ""` 旧存档则返回 `ToolError` 拒绝修改，否则经 `_preflight` 预检后随 `update_config` 落盘。
    - **`workspace_dir` 可选参数**：子会话独立工作区目录路径（决定 `read` / `write` / `edit` 相对路径根目录与 `shell` 默认工作目录）；去首尾空白后非空时先 `expanduser()`，相对路径相对于**当前父会话 `workspace_dir`** 解析（`(Path(parent_workspace_dir) / p).resolve()`），绝对路径直接 `.resolve()`，必须存在且为目录（否则返回前置校验 `ToolError`）。新建留空继承父会话工作区；唤醒已有会话留空保持子会话原工作区不变，非空则经 `_preflight` 预检后随 `update_config` 落盘。
-   - 子会话拥有独立的 `child_session_id` 与独立上下文；传入 `tools` 时先经 `normalize_tool_names()` 归一化（旧名 `pwsh` 映射为 `shell`、`bash` 静默忽略）后再校验合法性并落盘。
+   - 子会话拥有独立的 `child_session_id` 与独立上下文；传入 `tools` 时经 `validate_tool_names()` 严格 Fail-closed 校验（支持内置 6 原语与 `tools_dir` 外部工具，拒绝未知/重复/非法名称）后落盘并冻结 `tool_schemas`。
    - 执行完毕后统一按 **`session_id: <id>\nstatus: <completed|handoff|max_steps|error|stopped|async_launched|queued|running>\n\n<body>`** 格式回传：正常完成时提纯最后一轮最后一个 `text` 正文块；触发 `handoff` 时保留并回传交接总结正文、接力新会话 `next_session_id` 及直接唤醒接力新会话的调用指引。
 4. **前台 / 后台与只读查询**（`run_in_background`、`status_only`，均默认 `False`；调度细节见 [内核契约](./kernel.md) §3.4）：
 
@@ -153,22 +157,42 @@ async def shell(command: str, timeout: int = 30) -> str:
 
    “忙碌”指运行中，或正被某调用方同步等待。
 
-### 3.4 `skill` 插件插槽工具契约（`tools/skill.py`）
+### 3.4 `skill` 独立只读技能工具契约（`tools/skill.py`，遵循 `agentskills.io` 开放标准）
 
-`skill(name="")` 是面向外部技能扩展包的统一内置入口，采用**单一全局 `skills_dir` + 策略 B 静态范畴锚点 + 两跳渐进自省**设计（会话中途增删 Skill 热生效，且绝不动态改写工具 Schema 以 100% 保护 Prompt Cache）：
+`skill(name="", path="")` 是严格遵循 **`agentskills.io` 开放标准**的独立只读技能知识加载工具，**零代码执行入口、不依赖 `read` 或 `shell` 工具即可独立完成技能全量知识查阅**，采用单一全局 `skills_dir` 与渐进自省设计（会话中途增删 Skill 热生效，且绝不动态改写工具 Schema 以 100% 保护 Prompt Cache）：
 
 1. **单一全局大本营（`_get_skill_roots(cfg)`）**：仅读取 `config.yaml` 中配置的全局 `skills_dir`（为空则返回 `[]`），绝不扫描任何项目工作区下的隐式 `.skills` 目录；兼容目录软链接与 Windows Junction。
-2. **静态范畴锚点 Docstring**：首句固定列明外部技能覆盖范畴（联网搜索与网页抓取、领域知识库、批处理与专用工作流等），`name` 标注为 `optional`（`required: []`），消除中小模型发现盲区同时支持无参调用。
-3. **第 1 跳（空参 `skill()`，目录自省）**：未配置或目录不存在时返回 `ToolError`；实时扫描一级非隐藏子目录中含 `SKILL.md` 的目录，用 `ruamel.yaml` 的 `YAML(typ="safe")` 解析顶部 frontmatter（`--- ... ---`）并将 `description` 压平为单行（缺失或 YAML 损坏时容错回退正文首段非空文本，不崩溃）；清单始终以**实际子目录文件夹名**为权威标识符（按目录名排序），空目录返回明确提示文本。
-4. **第 2 跳（带参 `skill(name="...")`，加载全文）**：严格拒绝包含 `/`、`\`、`..`、`:`、`\x00`、隐藏前缀 `.` 或非单纯一级子目录名的非法 `name`，并确保 `SKILL.md` 解析后未越出所在 `skill_dir`（允许 `skill_dir` 本身为目录软链接 / Junction）；未命中时返回 `ToolError` 并附上当前可用技能名列表以便一轮自纠；命中后返回以正斜杠 `skill_dir.resolve().as_posix()` 为定位头的 `# Skill: <name>\nskill_dir: <posix_path>\n\n<SKILL.md 完整内容>`，随后模型按指南借用终端或 `read` 工具执行。
+2. **纯静态 Docstring**：`name` 与 `path` 均标注为 `optional`（`required: []`），明确声明只读语义与 `agentskills.io` 标准目录白名单。
+3. **第 1 跳（空参 `skill()`，目录自省）**：未配置或目录不存在时返回 `ToolError`（若 `name` 为空却传入了 `path` 亦返回 `ToolError`）；实时扫描一级非隐藏子目录中含 `SKILL.md` 的目录，用 `ruamel.yaml` 的 `YAML(typ="safe")` 解析顶部 frontmatter（`--- ... ---`）并将 `description` 压平为单行（缺失或 YAML 损坏时容错回退正文首段非空文本，不崩溃）；清单始终以**实际子目录文件夹名**为权威标识符（按目录名排序），空目录返回明确提示文本。
+4. **第 2 跳（仅传 `skill(name="...")`，加载主文档与附属清单）**：严格拒绝包含 `/`、`\`、`..`、`:`、`\x00`、隐藏前缀 `.` 或非单纯一级子目录名的非法 `name`，并确保 `SKILL.md` 解析后未越出所在 `skill_dir`（允许 `skill_dir` 本身为目录软链接 / Junction）；未命中时返回 `ToolError` 并附上当前可用技能名列表；命中后返回以正斜杠 `skill_dir.resolve().as_posix()` 为定位头的 `# Skill: <name>\nskill_dir: <posix_path>\n\n<SKILL.md 内容>`。若技能包下存在 `agentskills.io` 标准子目录（`scripts/`、`references/`、`assets/`），`_scan_standard_files()` 递归列出其中非隐藏常规文件（跳过 `.` 开头、`__pycache__` 及越界软链），在末尾追加 `## 包内附属文件（可通过 skill(name="<name>", path="<rel_path>") 读取纯文本）` 清单。
+5. **第 3 跳（带参 `skill(name="...", path="...")`，标准白名单只读文件读取）**：`_normalize_skill_rel_path()` 将反斜杠归一化为正斜杠并仅放行 `SKILL.md` 或 `scripts/`、`references/`、`assets/` 下的非隐藏相对路径（拒绝绝对路径、`..`、隐藏段、冒号、`\x00` 及标准子目录外的任意路径如 `README.md` / `secrets.txt`），随后通过 `resolve().is_relative_to(skill_dir)` 阻断软链越界。所有读取走 `_read_utf8_text_file()`：拒绝含 `\x00` 的二进制文件与非 UTF-8 文件，按 `utf-8-sig` 解码并统一归一化为 LF（`\n`）换行，超过 `SKILL_MAX_CHARS = 50000` 字符时截断并在末尾附 `[文件共 N 字符，超出 50000 字符上限，仅展示前 50000 字符]` 提示。
+
+### 3.5 `tools_dir` 外部原生工具导入契约（`tools/external.py`）
+
+当垂直能力需要直接暴露为原生 Function Calling 工具（零 CLI 胶水、零 Harness SDK 依赖）时，可在 `config.yaml` 中配置全局 `tools_dir`，由 `tools/external.py` 动态扫描并编译为 `ExternalToolEntry(name, func, schema, description, source)`：
+
+1. **零 SDK 依赖与发现规则**：
+   - `tools_dir` 未配置或目录不存在时静默返回空映射 `{}`（不影响内置工具）。
+   - 目录存在时按名称字典序扫描两类入口（跳过以 `.` 或 `_` 开头的隐藏项及 `__pycache__`）：
+     - 一级包目录 `<pkg>/__init__.py`（注册至隔离命名空间 `msh_ext_tools.<pkg>` 并设置 `submodule_search_locations`，天然支持包内 `from .helper import ...` 相对导入）；
+     - 顶层单文件模块 `<mod>.py`。
+   - 合法性校验：模块短名必须为合法 Python 标识符且不可与同目录其他包/文件重名；模块必须显式定义顶层 `TOOLS`（类型为 `list` 或 `tuple`），其元素须全部为可调用对象且函数名为合法标识符。
+2. **冲突阻断与 Schema 严检**：
+   - **禁止覆盖内置工具**（与 `BUILTIN_TOOLS` 同名直接抛 `ValueError`）；
+   - **禁止外部工具之间重名**（跨模块/同模块重名直接抛 `ValueError`）；
+   - **严格 Docstring 与签名完整性校验**：必须具备非空 Google 风格 Docstring 与有效 `short_description`，复用 `function_to_tool()` 编译 OpenAI Schema，并校验函数签名中所有位置/关键字形参均已在 Docstring `Args:` 中声明，防止生成残缺 Schema。
+3. **热缓存与会话级 Schema 冻结**：
+   - `load_external_tools()` 基于 `tools_dir` 绝对路径、内置工具名集合与所有候选 `.py` 文件的 `(rel_path, st_mtime_ns, st_size)` 指纹做进程级线程安全热缓存（提供 `clear_external_tools_cache()` 供测试或手动重置）；修改或增删外部工具文件后自动重新加载。
+   - 外部工具勾选后与内置工具合入同一个 `meta.tools` 数组，并在 `Session.create()` / `Session.update_config()` 时连同内置工具一起编译冻结为 `meta.json` 中的 `tool_schemas`（详见 [session.md](./session.md) §2），保证会话运行期 KV Cache 稳定。
+   - 支持同步 `def`（`asyncio.to_thread`）与异步 `async def`（直接 `await`）双模执行，未捕获异常由 `loop.py` 自动兜底转为 `错误：...` + `failed`（见 §2.1）。
 
 ---
 
 ## 4. 内置原语调整对齐清单（维护参考）
 
-日常扩展垂直能力请优先通过 **`skill`** 插槽实现，保持内置原语稳定。若未来确需调整内置原语本身，按序对齐以下 4 处即可：
+日常扩展声明式知识与工作流优先通过 **`skill`**（`agentskills.io`），扩展原生函数工具优先通过 **`tools_dir`**，保持 6 大内置原语稳定。若未来确需调整内置原语本身，按序对齐以下 4 处即可：
 
 1. **工具实现模块（`harness/backend/src/ms_harness/tools/<module>.py`）**：编写带规范 Google Docstring 的函数及闭包工厂函数。
-2. **工具注册表与组装闸门（`harness/backend/src/ms_harness/tools/__init__.py`）**：同步更新 `BUILTIN_TOOLS`、`normalize_tool_names()` 旧名映射表、`format_tools_doc()` 与 `build_tools()`（`subagent` 空参手册的工具清单会自动随之更新）。
-3. **前端工具清单**：设置栏勾选项由后端 `init_state.tools`（即 `BUILTIN_TOOLS`）动态下发，无需改 HTML；同步 `harness/frontend/src/agent-preset.ts` 的回退清单 `DEFAULT_TOOLS` 与旧名归一化 `normalizeTools()`。
-4. **前端消息流工具展示（`harness/frontend/src/messages/tool-block.ts`）**：对齐图标、动作文案与参数生成期文案（`drafting`）字典及摘要字段 `TARGET_KEYS`（缺省回退为通用扳手图标），并按需更新同目录 `types.ts` 的工具名类型。
+2. **工具注册表与组装闸门（`harness/backend/src/ms_harness/tools/__init__.py`）**：同步更新 `BUILTIN_TOOLS`、`format_tools_doc()`、`build_tool_schemas()` 与 `build_tool_map()`（`subagent` 空参手册的工具清单与 `validate_tool_names()` 会自动随之更新）。
+3. **前端工具清单**：内置勾选项由后端 `init_state.tools`（即 `BUILTIN_TOOLS`）动态下发、外部工具由 `init_state.external_tools` 动态下发，无需改 HTML；同步 `harness/frontend/src/agent-preset.ts` 的回退清单 `DEFAULT_TOOLS`（`normalizeTools()` 仅做保序去重）。
+4. **前端消息流工具展示（`harness/frontend/src/messages/tool-block.ts`）**：内置工具对齐图标、动作文案、参数生成期文案（`drafting`）与 `TARGET_KEYS`；所有非内置外部工具自动走通用 `Wrench` 扳手分支与通用入参摘要，无需硬编码。

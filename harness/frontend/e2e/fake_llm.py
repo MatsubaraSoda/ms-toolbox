@@ -204,9 +204,9 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b": keep-alive\n\n")
             self.wfile.flush()
 
-    def _tool_call(self, call_id: str, name: str, args: dict):
+    def _tool_call(self, call_id: str, name: str, args: dict, index: int = 0):
         self._send({"tool_calls": [{
-            "index": 0, "id": call_id, "type": "function",
+            "index": index, "id": call_id, "type": "function",
             "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
         }]})
 
@@ -342,6 +342,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._stream("content", "三个步骤全部完成。")
             else:
                 self._streamed_tool_calls(stream[1])
+                finish = "tool_calls"
+        elif "[ext]" in prompt:
+            if after_tool:
+                self._stream("content", "外部工具调用与异常兜底均已完成。")
+            else:
+                self._tool_call("call_ext_ok", "ext_lookup", {"keyword": "agentskills"}, index=0)
+                self._tool_call("call_ext_err", "ext_boom", {"reason": "上游限流"}, index=1)
                 finish = "tool_calls"
         elif "[dollar]" in prompt:
             if after_tool:

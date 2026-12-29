@@ -508,31 +508,50 @@ def test_status_only_summarizes_running_tool_args_with_fold_and_cap(router, pare
     asyncio.run(case())
 
 
-def test_subagent_normalizes_legacy_shell_tools_on_create_and_update(router, parent):
+def test_subagent_strictly_validates_tools_on_create_and_update(router, parent):
+    from ms_harness.tools.utils import ToolError
+
     async def case():
         session = parent()
         tool = _tool(session)
-        router.script("旧工具兼容任务", "第一轮完成", "第二轮完成")
+        router.script("严格工具校验任务", "第一轮完成", "第二轮完成")
+
+        # Clean Cut：历史旧名 pwsh / bash、重复工具名、非字符串项与未知工具名一律显式报错
+        for bad_tools, expected_frag in [
+            (["read", "pwsh"], "pwsh"),
+            (["bash"], "bash"),
+            (["read", "read"], "重复"),
+            (["unknown_tool"], "unknown_tool"),
+            ([123], "非字符串"),
+        ]:
+            bad = await tool(prompt="非法工具", model="test-subagent", tools=bad_tools)
+            assert isinstance(bad, ToolError)
+            assert expected_frag in bad
 
         res1 = await tool(
-            prompt="旧工具兼容任务",
+            prompt="严格工具校验任务",
             model="test-subagent",
-            tools=["read", "pwsh", "bash"],
+            tools=["read", "shell"],
         )
         assert "status: completed" in res1 and "第一轮完成" in res1
-        child_id = _id_of("旧工具兼容任务")
+        child_id = _id_of("严格工具校验任务")
+        assert Session.load(child_id).meta["tools"] == ["read", "shell"]
+
+        bad_update = await tool(
+            session_id=child_id,
+            prompt="非法追问更新工具",
+            tools=["pwsh"],
+        )
+        assert isinstance(bad_update, ToolError) and "pwsh" in bad_update
         assert Session.load(child_id).meta["tools"] == ["read", "shell"]
 
         res2 = await tool(
             session_id=child_id,
             prompt="追问更新工具",
-            tools=["pwsh", "shell", "bash"],
+            tools=["shell"],
         )
         assert "status: completed" in res2 and "第二轮完成" in res2
         assert Session.load(child_id).meta["tools"] == ["shell"]
-
-        bad = await tool(prompt="非法工具", model="test-subagent", tools=["unknown_tool"])
-        assert "未知工具名" in bad and "unknown_tool" in bad
 
     asyncio.run(case())
 

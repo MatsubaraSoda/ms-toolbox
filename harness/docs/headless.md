@@ -42,8 +42,8 @@ model: "google/gemini-4-hydrogen"     # 新建必填：任意 OpenRouter 模型 
 provider: ""                          # 可选：锁定单一上游渠道 slug（留空自动路由；唤醒显式 "" 可清空锁定）
 effort: "medium"                      # 可选：max / xhigh / high / medium / low / minimal / none（新建默认 medium）
 workspace_dir: "."                    # 可选：新建默认 os.getcwd()；相对路径 resolve 后校验目录存在
-tools:                                # 可选：内置 6 原语（read / write / edit / shell / subagent / skill）
-  - read                              #       旧名 pwsh 自动映射为 shell，bash 静默忽略，未知工具报 exit 2
+tools:                                # 可选：内置 6 原语（read / write / edit / shell / subagent / skill）与 tools_dir 外部工具
+  - read                              #       严格 Fail-closed 校验：未知、重复或非法工具名直接报 exit 2
   - write
   - edit
   - shell
@@ -63,7 +63,7 @@ prompt: |                             # 新建必填；已有会话留空可原�
 | `provider` | `str`（可选） | 新建默认 `""`；更新时显式 `""` 表示清空渠道锁定（恢复自动路由） |
 | `effort` | `str`（可选） | 统一 OpenRouter 7 档 `VALID_EFFORTS = ("max", "xhigh", "high", "medium", "low", "minimal", "none")`（不再支持 `"default"`）。新建时省略 / `null` / `""` 归一为默认 `"medium"`，传 `"default"` 或其他非法值报 `exit 2`；更新已有会话时省略 / `null` 保持不变，显式传 `""` / `"default"` / 非法值报 `exit 2`，对历史 `baseline_effort == ""` 旧存档尝试改档触发锁定报错 `exit 2`（见 [session.md](./session.md) §2） |
 | `workspace_dir` | `str`（可选） | 新建缺省取 `os.getcwd()`；相对路径按 `Path(raw).expanduser().resolve()` 解析，必须 `is_dir()`；更新时显式传空串报 `exit 2` |
-| `tools` | `list[str]`（可选） | 新建默认 `[]`；先经 `normalize_tool_names` 归一（`pwsh -> shell`、忽略 `bash`），再校验所有元素均属于 `BUILTIN_TOOLS`（`read`、`write`、`edit`、`shell`、`subagent`、`skill`） |
+| `tools` | `list[str]`（可选） | 新建默认 `[]`；直接经 `validate_tool_names()` 严格 Fail-closed 校验，所有元素须不重复且属于 `BUILTIN_TOOLS` 或当前 `tools_dir` 已加载的外部原生工具（不再内置 `pwsh`/`bash` 旧名映射），非法或未知报 `exit 2` |
 | `system_prompt` | `str`（可选） | 新建默认 `""`；保留原文换行；更新时省略或 `null` 保持不变，显式 `""` 可清空 |
 | `title` | `str`（可选） | 去首尾空白；新建留空用默认时间戳标题；更新时非空才覆盖 |
 

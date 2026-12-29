@@ -14,6 +14,7 @@ import type {
   AgentPreset,
   Draft,
   DraftToolCall,
+  ExternalToolInfo,
   QueueItem,
   RetryState,
   ServerMessage,
@@ -48,6 +49,7 @@ export interface State {
   activeId: string | null;
   agents: AgentPreset[];
   tools: string[];
+  externalTools: ExternalToolInfo[];
   sessions: SessionSummary[];
   running: string[];
   loaded: Record<string, SessionState>;
@@ -83,6 +85,7 @@ export const initialState: State = {
   activeId: null,
   agents: [],
   tools: [],
+  externalTools: [],
   sessions: [],
   running: [],
   loaded: {},
@@ -289,6 +292,7 @@ export function reduce(state: State, action: Action): State {
         ...state,
         agents: share(state.agents, action.agents),
         tools: share(state.tools, action.tools),
+        externalTools: share(state.externalTools, action.external_tools ?? []),
         sessions: share(state.sessions, action.sessions),
         running: share(state.running, action.running_sessions),
         // 会话已不存在的孤儿待确认项永远等不到对账
@@ -422,7 +426,13 @@ export function reduce(state: State, action: Action): State {
       };
     }
     case "agents_updated":
-      return { ...state, agents: share(state.agents, action.agents) };
+      return {
+        ...state,
+        agents: share(state.agents, action.agents),
+        ...(action.external_tools !== undefined && {
+          externalTools: share(state.externalTools, action.external_tools),
+        }),
+      };
     case "error":
       if (action.request_type === "submit_chat") return rejectSubmit(state, action.message);
       if (action.request_type === "update_config") return { ...state, saving: undefined };

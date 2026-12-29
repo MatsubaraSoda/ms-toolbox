@@ -13,7 +13,7 @@ const run = (state: State, ...actions: Action[]) => actions.reduce(reduce, state
 const inA = run(initialState, { type: "select", id: "a" }, loaded);
 const failed: ServerMessage = { type: "workspace_error", message: "文件夹不存在" };
 
-test("预设只覆盖已声明字段，默认 effort 为 medium，遵守历史旧存档锁定与旧终端名归一化", () => {
+test("预设只覆盖已声明字段，默认 effort 为 medium，遵守历史旧存档锁定与精确工具去重", () => {
   expect(DEFAULT_TOOLS).toEqual(["read", "write", "edit", "shell", "subagent", "skill"]);
   expect(DEFAULT_EFFORT).toBe("medium");
   expect(EMPTY_CONFIG.effort).toBe("medium");
@@ -27,10 +27,9 @@ test("预设只覆盖已声明字段，默认 effort 为 medium，遵守历史�
   expect(applyPreset({ ...config, effort: "" }, { name: "x", effort: "high" }, { locked: true }).effort).toBe("");
   expect(applyPreset(config, { name: "x", effort: "" }).effort).toBe("low");
   expect(applyPreset(config, { name: "x", effort: "xhigh" }).effort).toBe("xhigh");
-  expect(applyPreset(config, { name: "x", tools: ["pwsh", "bash"] }).tools).toEqual(["shell"]);
-  expect(normalizeTools(["read", "pwsh", "bash"])).toEqual(["read", "shell"]);
-  expect(normalizeTools(["pwsh", "shell", "read", "pwsh"])).toEqual(["shell", "read"]);
-  expect(normalizeTools(["bash"])).toEqual([]);
+  expect(applyPreset(config, { name: "x", tools: ["shell", "ext_lookup"] }).tools).toEqual(["shell", "ext_lookup"]);
+  expect(normalizeTools(["read", "shell", "ext_lookup", "read"])).toEqual(["read", "shell", "ext_lookup"]);
+  expect(normalizeTools(["pwsh", "bash"])).toEqual(["pwsh", "bash"]);
 });
 
 test("复制：认出副本而非同时出现的其他会话", () => {
@@ -59,8 +58,8 @@ test("workspace_error 归属发起方，不丢草稿", () => {
 });
 
 test("预设局部覆盖不引入未声明字段（含 title）", () => {
-  expect(applyPreset(config, { name: "x", tools: ["pwsh"] })).toEqual({ ...config, tools: ["shell"] });
-  expect(applyPreset(config, { name: "x", tools: ["bash"] })).toEqual({ ...config, tools: [] });
+  expect(applyPreset(config, { name: "x", tools: ["shell"] })).toEqual({ ...config, tools: ["shell"] });
+  expect(applyPreset(config, { name: "x", tools: ["ext_lookup"] })).toEqual({ ...config, tools: ["ext_lookup"] });
 });
 
 test("#draft 标题独立于配置保存，建会话后清空", () => {

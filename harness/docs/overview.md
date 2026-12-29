@@ -39,7 +39,8 @@ max_steps: 0                              # 单次最大循环步数（留空默
 handoff_tokens: 256000                    # 自动上下文交接水位基线（默认 256000，设为 0 关闭；遇 OpenRouter 涨价悬崖按 85%、小窗口按 80% 自动收紧）
 stream: true                              # 是否启用流式输出（启动时读取一次，留空默认 true；设为 false 则等待完整响应后一次性渲染）
 shell_max_output_chars: 50000             # `shell` 工具单次返回的最大字符数（留空默认 50000）
-skills_dir: D:/path/to/skills             # 单一全局 Skills 目录（可选，供 skill 工具扫描加载）
+skills_dir: D:/path/to/skills             # 单一全局 Skills 目录（可选，供 skill 工具按 agentskills.io 标准只读加载）
+tools_dir: ""                             # 全局外部原生 Python 工具目录（可选，扫描包目录与顶层 *.py 的 TOOLS）
 api_key: sk-or-v1-xxx                     # API Key
 url: https://openrouter.ai/api/v1/chat/completions
 ```
@@ -80,7 +81,7 @@ url: https://openrouter.ai/api/v1/chat/completions
 
 ## 主要特性
 
-- **极简扁平 6 原语微内核架构**：全面取消工具组与内核内置容器耦合，内置 6 个独立一等原语（`read`、`write`、`edit`、`shell`、`subagent`、`skill`），未来新增垂直能力（含外置沙箱）一律通过 **`skill`** 插件插槽扩展。文件系统三原语 `read` / `write` / `edit` 恒定基于宿主机 `HostFS`（不设人为路径栅栏）；终端原语 `shell` 按运行平台自动绑定 Windows PowerShell 7 或 Linux Bash。
+- **极简扁平 6 原语微内核与双轨扩展架构**：全面取消工具组与内核内置容器耦合，内置 6 个独立一等原语（`read`、`write`、`edit`、`shell`、`subagent`、`skill`）。垂直扩展按形态走两条零侵入通道：声明式知识与工作流通过遵循 `agentskills.io` 开放标准的只读 **`skill`** 工具加载（零代码执行入口，不依赖 `read`/`shell`）；垂直领域原生函数通过 `config.yaml` 的 **`tools_dir`** 动态导入（零 SDK 依赖，与内置工具共享同一 `tools` 列表与会话级冻结 Schema）。文件系统三原语 `read` / `write` / `edit` 恒定基于宿主机 `HostFS`（不设人为路径栅栏）；终端原语 `shell` 按运行平台自动绑定 Windows PowerShell 7 或 Linux Bash。
 - **多会话并发、空参懒加载手册与 Subagent 编排**：所有会话均由内核全局活跃进程表统一托管；`subagent` 工具采用极简纯静态常驻 Schema（100% 保护主会话 KV 缓存），支持前台同步与后台异步（`run_in_background=True`，完工自动通知、停止父会话不受影响）两种模式，首次调用可通过空参 `subagent()` 动态获取完整使用手册（自动标注各可用模型支持的多模态能力、本地环境规则与工作区相对路径交接规范）。派生的子会话实时浮现在左侧边栏，支持随时点开围观流式推理或人工无缝接管。
 - **流式输出、思考强度切换与富文本渲染**：支持模型思考链（`reasoning`）与正文的 SSE 实时流式输出（可通过 `stream` 配置切换），支持配置思考强度（`effort`）顶层基线并通过 `configuration_update` 在不破坏前缀 KV 缓存的前提下中途变档；内置本地 `markdown-it` 与 `MathJax 4`，支持折叠查看思考过程与工具调用详情，支持离线渲染 LaTeX 数学公式。
 - **多模态图片读取与双层降级保护**：支持选择本地图片、剪贴板粘贴截图，以及通过 `read` 工具按文件头二进制魔数直接读取 PNG / JPEG / GIF / WEBP / BMP 光栅图片（纯内存等比缩放至 `1568x1568` WebP 回传）；同时基于 OpenRouter `/api/v1/models` 缓存精确识别当前模型模态能力，对纯文本模型提供双层保护（`read` 工具内温和提示省略画面 + 请求发送前内存副本动态替换历史图片块），确保会话中途切换纯文本模型绝不触发 `400` 报错，切回视觉模型时历史图片依然完好。
@@ -89,7 +90,7 @@ url: https://openrouter.ai/api/v1/chat/completions
 
 ## 内置工具
 
-右侧边栏与 `agents.yaml` / `subagent` 支持按会话逐一独立勾选以下 6 个内置原语（旧配置中的 `pwsh` 自动映射为 `shell`、`bash` 静默忽略）：
+右侧边栏与 `agents.yaml` / `subagent` / `msh --task` 支持按会话逐一独立勾选以下 6 个内置原语，以及 `config.yaml` 中 `tools_dir` 导入的外部原生工具（统一经 `validate_tool_names()` 严格 Fail-closed 校验）：
 
 | 工具名 | 作用域 / 环境 | 说明 |
 | --- | --- | --- |
@@ -98,7 +99,7 @@ url: https://openrouter.ai/api/v1/chat/completions
 | `edit` | 宿主机 `HostFS`（跟随 `workspace_dir`） | 通过精确查找 `old_str`（要求唯一命中 1 次）并替换为 `new_str` 对纯文本文件进行局部修改，自动嗅探并保留原文件 CRLF / LF 换行风格 |
 | `shell` | 宿主机本地终端（Windows PowerShell 7 / Linux Bash） | 在当前工作区根目录执行本地命令（启动时按 `sys.platform` 静态绑定执行器与 Docstring；通过 `MSH_CMD` 环境变量传参 + `stdin=DEVNULL`，透传退出码，超长输出落盘 `shell_outputs/`，超时或停止时终止整棵子进程树 / 进程组） |
 | `subagent` | 独立子会话编排 | 创建或唤醒独立子会话执行子任务（支持纯空参 `subagent()` 懒加载完整手册、新建会话、多轮追问与中断续跑、后台异步运行与只读状态查询），仅提纯最终结论带回当前对话 |
-| `skill` | 宿主进程（单一全局 `skills_dir`） | 发现并加载外部技能扩展包（两跳渐进自省：空参列出已安装技能清单，带参返回目标 `SKILL.md` 全文与正斜杠 `skill_dir` 绝对路径，兼容目录软链接 / Windows Junction，固定静态范畴描述保护 Prompt Cache） |
+| `skill` | 宿主进程（单一全局 `skills_dir`） | 遵循 `agentskills.io` 开放标准的只读技能知识加载工具（零代码执行入口，不依赖 `read`/`shell`）：空参列出已安装技能清单，传 `name` 返回 `SKILL.md`、`skill_dir` 与标准附属目录文件列表，传 `name` + `path` 读取 `SKILL.md` 或 `scripts/`、`references/`、`assets/` 下非隐藏 UTF-8 纯文本（超 50000 字符截断） |
 
 > 环境前提：启用 `shell` 时，Windows 宿主机需安装 PowerShell 7（确保 `pwsh` 已加入系统 `PATH`），Linux 宿主机需提供 `bash`；Harness 内核不再依赖 Docker。
 
@@ -134,14 +135,15 @@ url: https://openrouter.ai/api/v1/chat/completions
   向上游屏蔽流式与非流式接口差异，对外统一提供 `fetch_llm(request_body, on_delta)`（流式时经 `StreamAssembler` 拼装响应、透传 `choice.error` / `native_finish_reason` / `delta.refusal` 并回调思考、正文与工具调用增量；连接超时 15s、有效数据帧超时 180s——空行与 `: OPENROUTER PROCESSING` 心跳不重置超时；主动取消或超时退出时在 `iter_sse_chunks` 与 `finally` 立即对底层套接字执行 `shutdown(SHUT_RDWR)` + `response.close()` 释放上游连接；提前断开且无结束标志或错误时抛 `ConnectionError`）与历史图片内存降级函数 `strip_unsupported_images()`。
 - **`session.py`（纯同步会话存档管理）**
   不依赖异步事件循环与网络通信，纯粹负责本地 `sessions/{session_id}/` 下三件套存档与双轨状态维护（见 [会话存档与双轨消息契约](./session.md)）：包括会话增删改查、配置同步、附件落盘、`shell_outputs/` 路径管理、原始流水与错误留痕、安全中断块读写及 `rewind_to` 双轨回溯截断。
-- **`tools/`（自动 Schema 解析与内置工具实现）**
+- **`tools/`（自动 Schema 解析、内置原语与外部原生工具加载）**
   （工具签名规范、`ToolResult` 返回值契约与各原语实现边界见 [工具开发与接入契约](./tools.md)）
-  - `__init__.py`：定义 `BUILTIN_TOOLS`（6 原语）与 `normalize_tool_names()` 旧名兼容，在 `build_tools()` 单一入口完成旧名映射/忽略与 `HostFS` 注入，并提供 `format_tools_doc()` 动态提取工具首句简述。
+  - `__init__.py`：定义 `BUILTIN_TOOLS`（6 原语），统一提供 Fail-closed `validate_tool_names()`、`get_external_tools()`、`list_external_tools_meta()`、`build_tool_schemas()`、`build_tool_map()`、`build_tools()`，以及同时覆盖内置与外部工具清单的 `format_tools_doc()`。
+  - `external.py`：外部原生 Python 工具动态加载器，扫描 `config.yaml` 中 `tools_dir` 下一级非隐藏包目录（注册 `msh_ext_tools` 命名空间支持包内相对导入）与顶层 `*.py`，严格校验显式 `TOOLS`、禁止覆盖内置或重名、校验 Google Docstring 与签名完整性，并按文件 `mtime_ns`/`size` 做线程安全热缓存。
   - `utils.py`：提供双字段 `ToolResult`、业务失败标记 `ToolError`、纯内存 Pillow WebP 压缩编码 `encode_image_bytes()`、超长输出序号落盘 `save_full_output()` 以及基于 Google Docstring 自动生成 JSON Schema 的 `function_to_tool()`。
   - `fs.py`：实现无路径栅栏的宿主机文件系统后端 `HostFS`、二进制文件头魔数识图与防呆拦截，以及 `read`、`write`、`edit` 文件三原语。
   - `shell.py`：跨平台本地终端工具，按 `sys.platform` 静态绑定 Windows PowerShell 7 (`pwsh`) 或 Linux Bash (`bash`) 执行器与静态 Docstring；通过 `MSH_CMD` 环境变量传参 + `stdin=DEVNULL` 执行命令（含退出码透传、UTF-8/GBK 编码兼容、输出流合并、超长输出落盘 `shell_outputs/`、超时与手动停止时进程树 / 进程组强杀）。
-  - `skill.py`：内置插件插槽工具，从单一全局 `skills_dir`（`_get_skill_roots`）实时扫描 `<dir_name>/SKILL.md`（兼容目录软链接 / Windows Junction），提供空参清单自省与带参全文加载（含路径穿越拦截与正斜杠 `skill_dir` 返回）。
-  - `subagent.py`：异步协程工具，支持空参 `subagent()` 懒加载动态完整手册，基于真实 `session_id` 寻址前台通过 `await kernel.run(session)`、后台通过 `kernel.launch_background()` 驱动子会话，采用第一人称沟通提示并以类 HTTP 报文回传最终结论或中断状态。
+  - `skill.py`：遵循 `agentskills.io` 开放标准的独立只读技能工具（零执行入口，不依赖 `read`/`shell`），从单一全局 `skills_dir` 实时扫描 `<dir_name>/SKILL.md`（兼容目录软链接 / Windows Junction），提供空参清单、`name` 加载主文档与附属清单，以及 `name` + `path` 白名单读取 `SKILL.md` / `scripts/` / `references/` / `assets/` 下的非隐藏 UTF-8 纯文本。
+  - `subagent.py`：异步协程工具，支持空参 `subagent()` 懒加载动态完整手册，基于真实 `session_id` 寻址前台通过 `await kernel.run(session)`、后台通过 `kernel.launch_background()` 驱动子会话，以调用方中立文案与类 HTTP 报文回传最终结论或中断状态。
 - **`harness/frontend/`（前端源码，Vite + TypeScript + Tailwind CSS v4）**
   位于 [`harness/frontend/`](../frontend/)，在该目录执行 `npm ci && npm run build` 后产出到 `harness/backend/src/ms_harness/webdist/`（不入库，随 wheel 分发），由 `webui.py` 托管；从源码运行 `msh` 前需先构建一次。视图架构见 [前端架构与视图规范](./frontend.md)。
 
@@ -153,7 +155,7 @@ url: https://openrouter.ai/api/v1/chat/completions
 | --- | --- |
 | **[内核调度与执行循环契约](./kernel.md)** | LLM OS 四层边界、`build_request` 前置模态校验、纯文本模型内存图像降级、`run_agent_loop` 循环、`running_tasks` 取消穿透与三端 `interrupt` 对称矩阵 |
 | **[会话存档与双轨消息契约](./session.md)** | `sessions/` 三件套（`meta` / `ui_messages` / `api_messages`）与 `shell_outputs/` 输出目录结构、四类内容块、上游协议兼容写入约定及 `rewind_to` 双轨锚点回溯 |
-| **[工具开发与接入契约](./tools.md)** | 6 原语扁平架构、Google Docstring 自动 Schema 解析、`ToolResult` 双字段契约、`HostFS` 文件三原语、`shell` 环境变量传参与落盘规范及 `subagent` 懒加载手册契约 |
+| **[工具开发与接入契约](./tools.md)** | 6 原语扁平架构、`agentskills.io` 只读 `skill`、`tools_dir` 外部原生工具导入、Google Docstring 自动 Schema 解析、`ToolResult` 双字段契约与 `subagent` 懒加载手册契约 |
 | **[HTTP + WebSocket 通信协议契约](./protocol.md)** | `webui.py` 单端口托管与内核挂载、静态资源与会话附件访问边界、WebSocket 三类消息协议 |
 | **[无头 CLI 契约](./headless.md)** | `msh --webui` / `msh --task` 入口用法、`task.yaml` 白名单校验、与 `subagent` 同构的四分支 + `status_only` 路由、纯净输出与 `0/1/2` 退出码 |
 | **[前端架构与视图规范](./frontend.md)** | `harness/frontend` 单向数据流、状态约定、消息流与设置面板视图规范、E2E 离线验收体系 |

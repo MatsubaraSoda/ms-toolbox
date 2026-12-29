@@ -3,7 +3,14 @@ import { iconButton } from "./ui";
 import { ArrowDownToLine, Check, Pencil, X } from "lucide";
 import { createSelect } from "./select";
 import { applyPreset, DEFAULT_EFFORT, DEFAULT_TOOLS, normalizeTools } from "./agent-preset";
-import type { AgentPreset, Effort, EffortLevel, SessionConfig, SessionMeta } from "./protocol";
+import type {
+  AgentPreset,
+  Effort,
+  EffortLevel,
+  ExternalToolInfo,
+  SessionConfig,
+  SessionMeta,
+} from "./protocol";
 
 export interface SessionSettingsOptions {
   onSaveConfig: (config: SessionConfig, title: string) => void;
@@ -148,17 +155,26 @@ export function createSessionSettings({
     providerInput
   );
 
-  // 内置工具
+  // 工具选择区：内置 6 工具 + 可选外部原生工具（来自 tools_dir）
   const toolsFieldset = el(
     "fieldset",
-    "shrink-0 flex min-w-0 flex-col gap-1.5",
+    "shrink-0 flex min-w-0 flex-col gap-2",
     el("legend", `mb-1.5 ${LABEL_TEXT_CLASS}`, "tools")
   );
   const toolsGrid = el("div", "grid grid-cols-2 sm:grid-cols-4 gap-1.5");
+  const externalToolsGrid = el("div", "grid grid-cols-2 sm:grid-cols-4 gap-1.5");
+  const externalToolsSection = el(
+    "div",
+    "flex min-w-0 flex-col gap-1.5 pt-1 border-t border-foreground/10",
+    el("span", "text-xs tracking-tight text-muted-foreground", "外部工具"),
+    externalToolsGrid
+  );
+  externalToolsSection.dataset.externalToolsSection = "";
+  externalToolsSection.hidden = true;
   let toolCheckboxes: HTMLInputElement[] = [];
 
-  function createToolOption(tool: string) {
-    const toolInput = el("input", "size-4 accent-foreground");
+  function createToolOption(tool: string, description?: string) {
+    const toolInput = el("input", "size-4 shrink-0 accent-foreground");
     toolInput.type = "checkbox";
     toolInput.name = "tools";
     toolInput.value = tool;
@@ -171,12 +187,17 @@ export function createSessionSettings({
     });
     toolCheckboxes.push(toolInput);
 
-    return el(
+    const option = el(
       "label",
-      "flex min-h-9 items-center gap-2 rounded-lg border border-foreground/10 bg-background px-2.5 text-sm text-foreground cursor-pointer transition-colors hover:border-foreground/20 hover:bg-foreground/5 has-checked:border-foreground/20 has-checked:bg-foreground/10 has-disabled:cursor-not-allowed has-disabled:border-foreground/5 has-disabled:bg-foreground/5 has-disabled:text-foreground/60 has-disabled:hover:border-foreground/5 has-disabled:hover:bg-foreground/5 has-disabled:has-checked:border-foreground/15 has-disabled:has-checked:bg-foreground/10 has-disabled:has-checked:text-foreground/85",
+      "flex min-h-9 min-w-0 items-center gap-2 rounded-lg border border-foreground/10 bg-background px-2.5 text-sm text-foreground cursor-pointer transition-colors hover:border-foreground/20 hover:bg-foreground/5 has-checked:border-foreground/20 has-checked:bg-foreground/10 has-disabled:cursor-not-allowed has-disabled:border-foreground/5 has-disabled:bg-foreground/5 has-disabled:text-foreground/60 has-disabled:hover:border-foreground/5 has-disabled:hover:bg-foreground/5 has-disabled:has-checked:border-foreground/15 has-disabled:has-checked:bg-foreground/10 has-disabled:has-checked:text-foreground/85",
       toolInput,
-      tool
+      el("span", "min-w-0 truncate", tool)
     );
+    if (description) {
+      option.title = description;
+      option.dataset.externalTool = tool;
+    }
+    return option;
   }
 
   function setSelectedTools(tools: string[]) {
@@ -184,9 +205,18 @@ export function createSessionSettings({
     for (const box of toolCheckboxes) box.checked = selectedTools.includes(box.value);
   }
 
-  function setTools(tools: string[]) {
+  function setTools(tools: string[], externalTools: ExternalToolInfo[] = []) {
     toolCheckboxes = [];
-    toolsGrid.replaceChildren(...(tools.length ? tools : DEFAULT_TOOLS).map(createToolOption));
+    toolsGrid.replaceChildren(...(tools.length ? tools : DEFAULT_TOOLS).map((tool) => createToolOption(tool)));
+    if (externalTools.length > 0) {
+      externalToolsSection.hidden = false;
+      externalToolsGrid.replaceChildren(
+        ...externalTools.map((ext) => createToolOption(ext.name, ext.description || ext.name))
+      );
+    } else {
+      externalToolsSection.hidden = true;
+      externalToolsGrid.replaceChildren();
+    }
   }
 
   /** 刷新预设下拉，保留当前选中项；不改动表单 */
@@ -197,7 +227,7 @@ export function createSessionSettings({
     agentSelect.value = agents.some((agent) => agent.name === selected) ? selected : (agents[0]?.name ?? "");
     syncUI();
   }
-  toolsFieldset.append(toolsGrid);
+  toolsFieldset.append(toolsGrid, externalToolsSection);
 
   // 系统提示词
   const systemPromptTextarea = el(

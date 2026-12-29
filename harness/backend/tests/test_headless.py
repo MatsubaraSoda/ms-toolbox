@@ -250,8 +250,7 @@ effort: "high"
 workspace_dir: "{ws.as_posix()}"
 tools:
   - read
-  - pwsh
-  - bash
+  - shell
 system_prompt: "保持简洁"
 prompt: |
   执行检查任务

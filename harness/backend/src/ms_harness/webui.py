@@ -18,7 +18,7 @@ from ms_harness.config import (
 )
 from ms_harness.handoff import compute_effective_handoff_limit
 from ms_harness.session import Session, list_sessions, make_default_title
-from ms_harness.tools import BUILTIN_TOOLS
+from ms_harness.tools import BUILTIN_TOOLS, list_external_tools_meta
 
 # 前端构建产物目录：在 harness/frontend 执行 `npm run build` 生成（不入库，随 wheel 分发）
 WEBDIST_DIR = (Path(__file__).parent / "webdist").resolve()
@@ -283,15 +283,23 @@ async def ws_handler(websocket):
             agents = get_agents()
         except (RuntimeError, OSError) as e:
             agents_error = str(e)
+        external_tools, ext_error = [], None
+        try:
+            external_tools = list_external_tools_meta()
+        except (ValueError, RuntimeError, OSError) as e:
+            ext_error = str(e)
         await send_fn({
             "type": "init_state",
             "agents": agents,
             "tools": list(BUILTIN_TOOLS),
+            "external_tools": external_tools,
             "sessions": list_sessions(),
             "running_sessions": kernel.get_busy_sessions(),
         })
         if agents_error:
             await send_error("reload_agents", agents_error)
+        if ext_error:
+            await send_error("init_state", ext_error)
 
     webui_clients.add(websocket)
     try:
@@ -431,7 +439,7 @@ async def ws_handler(websocket):
                 session = Session.load(session_id)
                 try:
                     session.update_config(cfg)
-                except ValueError as e:
+                except (ValueError, RuntimeError, OSError) as e:
                     await send_error(msg_type, str(e))
                     continue
                 if title is not None:
@@ -475,7 +483,7 @@ async def ws_handler(websocket):
                     title = _pop_title(data, cfg)
                     try:
                         session = Session.create(cfg, title=title or "")
-                    except ValueError as e:
+                    except (ValueError, RuntimeError, OSError) as e:
                         await send_error(msg_type, str(e))
                         continue
                     await send_fn({
@@ -612,10 +620,18 @@ async def ws_handler(websocket):
                 except (RuntimeError, OSError) as e:
                     await send_error(msg_type, str(e))
                     continue
+                external_tools, ext_error = [], None
+                try:
+                    external_tools = list_external_tools_meta()
+                except (ValueError, RuntimeError, OSError) as e:
+                    ext_error = str(e)
                 await send_fn({
                     "type": "agents_updated",
                     "agents": agents,
+                    "external_tools": external_tools,
                 })
+                if ext_error:
+                    await send_error(msg_type, ext_error)
 
             else:
                 await send_error(str(msg_type), f"未知的请求类型: {msg_type}")
