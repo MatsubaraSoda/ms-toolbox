@@ -94,10 +94,10 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 - **运行指示灯**：`running_sessions` 中的会话（含后台子会话）在侧栏显示脉冲圆点。
 - **更多菜单**：`copy_session` / `rename_session{title}` / `delete_session`；运行中禁用复制、改名与删除。`session_copied` 只带列表，`findCopiedSession` 按「原标题 (n)」认出副本并切入；删除当前会话回到 `#draft`。
 - **应用目录**：左下角按钮发 `open_app_dir`，由后端在资源管理器打开数据根目录（`config.yaml`、`agents.yaml` 均在此）。E2E 须拦截该消息，避免弹出真实窗口。
-- **设置面板布局**：分割线上方是不影响请求体与 KV 缓存的 `title` / `agent`；下方依次为 `model` · `provider` · `effort`、`workspace_dir`、`tools`、`system_prompt`。多列按面板宽度（容器查询 `@lg`）切换。
+- **设置面板布局**：除面板标题外，整个设置面板仅有唯一一条水平分割线，用于划分上方「纯会话壳元数据（`title` / `agent`，不进入请求 Payload、不影响 KV 缓存与 Agent 上下文认知）」与下方「影响请求 Payload / KV 缓存前缀或 Agent 运行环境认知的参数（`model` · `provider` · `effort`、`workspace_dir`、`tools` / `external_tools`、`system_prompt`）」，下方各参数区块之间严禁再添加分割线。多列按面板宽度（容器查询 `@lg`）切换。
 - **标题**：`#draft` 的标题单独存于 `newTitle`，非空时作为 `submit_chat.title`，建会话后清空；已有会话保存时 `update_config.title` 恒带上（空串恢复默认标题）。`session_renamed` / `config_updated` 经 `withSessions()` 同步 `meta.title`；仅标题变化不打断正在进行的编辑。
 - **下拉框**：`popover="auto"` 菜单位于 top layer；焦点留在触发按钮（`role="combobox"`），方向键 / Home / End / Enter / Space / Escape 可用，页面滚动、缩放或离开设置页时收起；菜单高度收敛到视口可用空间。表单字段仅在值变化时回写，不打断光标与输入法。
-- **工具清单与外部工具区**：内置工具来自 `init_state.tools`（缺省用 `DEFAULT_TOOLS`）；当后端下发非空 `external_tools`（`init_state` / `agents_updated`）时，在内置工具网格下方渲染「外部工具」勾选区（`[data-external-tools-section]`、`label[data-external-tool]`、`title={description}`），勾选状态与内置工具合入同一个 `tools: string[]` 数组提交。`normalizeTools()` 已做 Clean Cut 仅执行保序去重（不再映射 `pwsh` / 忽略 `bash`；消息流卡片仍保留 `pwsh`/`bash` 条目以只读兼容历史存档展示）。
+- **工具清单与外部工具区**：内置工具来自 `init_state.tools`（缺省用 `DEFAULT_TOOLS`）；当后端下发非空 `external_tools`（`init_state` / `agents_updated`）时，在内置工具网格下方渲染 `external_tools` 标签勾选区（名称与后端协议字段 `external_tools` 1:1 对应，样式对齐 `tools` 等 snake_case 标签，`[data-external-tools-section]`、`label[data-external-tool]`、`title={description}`），勾选状态与内置工具合入同一个 `tools: string[]` 数组提交；数量为 0 时整个区块隐藏不占额外空间。`normalizeTools()` 已做 Clean Cut 仅执行保序去重（不再映射 `pwsh` / 忽略 `bash`；消息流卡片仍保留 `pwsh`/`bash` 条目以只读兼容历史存档展示）。
 - **思考强度（`effort`）与历史旧存档兼容**：新建对话与正常 7 档会话下，下拉框仅展示 OpenRouter 7 档（`max` / `xhigh` / `high` / `medium` / `low` / `minimal` / `none`，新建默认 `medium`），编辑态可自由切档；打开磁盘历史旧存档（`baseline_effort === ""`）时，下拉框只读回显 `legacy / 未指定` 并永久禁用，保存其他字段不篡改双空 `effort`。
 - **预设**（`agent-preset.ts`）：点「导入预设」才生效，仅覆盖条目中声明的键（`Object.hasOwn`），从不改 `title`，遵守历史旧存档 `baseline_effort === ""` 锁定且不写入空串 `effort`。窗口 `focus` 时发 `reload_agents`，刷新下拉不改动表单。
 - **草稿配置**：`newConfig` 为 `null` 时跟随 `agents[0]`，修改后保存在内存，随首条 `submit_chat` 提交，建会话后清空。

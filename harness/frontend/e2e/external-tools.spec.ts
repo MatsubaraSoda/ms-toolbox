@@ -91,10 +91,12 @@ test("外部工具勾选区、合入 config.tools、通用扳手卡片与异常�
   await page.goto(`${harness.url}/#draft`);
   await expect(field(page, "model")).toHaveValue("test/mock-model");
 
-  // 1. 外部工具勾选区可见且展示 description tooltip
+  // 1. external_tools 勾选区可见、无顶部分割线且展示 description tooltip
   const extSection = page.locator("[data-external-tools-section]");
   await expect(extSection).toBeVisible();
-  await expect(extSection.getByText("外部工具")).toBeVisible();
+  await expect(extSection.getByText("external_tools", { exact: true })).toBeVisible();
+  await expect(extSection).not.toHaveClass(/border-t/);
+  await expect(extSection).toHaveCSS("border-top-width", "0px");
   await expect(extSection.locator('label[data-external-tool="ext_lookup"]')).toHaveAttribute(
     "title",
     "按关键字检索外部示例词条"

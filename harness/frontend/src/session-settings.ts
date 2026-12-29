@@ -165,8 +165,8 @@ export function createSessionSettings({
   const externalToolsGrid = el("div", "grid grid-cols-2 sm:grid-cols-4 gap-1.5");
   const externalToolsSection = el(
     "div",
-    "flex min-w-0 flex-col gap-1.5 pt-1 border-t border-foreground/10",
-    el("span", "text-xs tracking-tight text-muted-foreground", "外部工具"),
+    FIELD_CLASS,
+    el("span", LABEL_TEXT_CLASS, "external_tools"),
     externalToolsGrid
   );
   externalToolsSection.dataset.externalToolsSection = "";
