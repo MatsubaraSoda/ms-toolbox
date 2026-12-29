@@ -19,6 +19,7 @@ from ms_harness.config import (
 from ms_harness.handoff import compute_effective_handoff_limit
 from ms_harness.session import Session, list_sessions, make_default_title
 from ms_harness.tools import BUILTIN_TOOLS, list_external_tools_meta
+from ms_harness.tools.media import detect_media
 
 # 前端构建产物目录：在 harness/frontend 执行 `npm run build` 生成（不入库，随 wheel 分发）
 WEBDIST_DIR = (Path(__file__).parent / "webdist").resolve()
@@ -109,8 +110,27 @@ def _serve_session_asset(rel_path: str) -> Response:
         return _error_response(HTTPStatus.FORBIDDEN)
     if not file_path.is_file():
         return _error_response(HTTPStatus.NOT_FOUND)
-    # 附件内容不可信：直接打开 HTML / SVG 时禁止其以本站身份执行脚本
-    return _file_response(file_path, [("Content-Security-Policy", "sandbox")])
+
+    raw_bytes = file_path.read_bytes()
+    info = detect_media(raw_bytes, filename=file_path.name)
+    if info is None:
+        # 未知二进制兜底：强制下载并施加 sandbox 隔离
+        return _http_response(
+            HTTPStatus.OK,
+            "application/octet-stream",
+            raw_bytes,
+            [
+                ("Content-Security-Policy", "sandbox"),
+                ("Content-Disposition", "attachment"),
+            ],
+        )
+    if info.modality == "text":
+        # 所有合法 UTF-8 文本附件（含 .html/.svg/.js/.ts/.py/.md 等）统一按 text/plain 返回，
+        # 配合全局 X-Content-Type-Options: nosniff，杜绝同源脚本执行且支持新标签页直接阅读源码
+        return _http_response(HTTPStatus.OK, "text/plain; charset=utf-8", raw_bytes)
+    # 已知五模态媒体（5 种光栅图 / PDF / 音频 / 视频）不加 CSP sandbox，
+    # 避免 Chromium 拦截内置 PDFium 阅读器与原生音视频播放器
+    return _http_response(HTTPStatus.OK, info.mime_type, raw_bytes)
 
 
 def serve_site(_, request):

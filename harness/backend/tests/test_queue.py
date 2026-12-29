@@ -374,7 +374,11 @@ def test_persistence_copy_delete_and_assets(make_session):
 
     reloaded = Session.load(session.id)
     queue.drain(session.id, reloaded.add_queued_messages)
-    assert reloaded.api_messages[-1]["content"][1]["type"] == "image_url"
+    user_parts = reloaded.api_messages[-1]["content"]
+    assert user_parts[0] == {"type": "text", "text": "带图"}
+    assert user_parts[1]["type"] == "text"
+    assert "[用户附件: a.png | path:" in user_parts[1]["text"]
+    assert user_parts[2]["type"] == "image_url"
 
     queue.enqueue(session.id, _user("x"))
     Session.delete(session.id)

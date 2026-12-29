@@ -1,21 +1,28 @@
-import struct
 from pathlib import Path
 
 from PIL import UnidentifiedImageError
 
-from ms_harness.tools.utils import (
-    ToolError,
-    ToolResult,
+from ms_harness.tools.media import (
+    DEFAULT_MODALITIES,
+    MAX_FILE_BYTES,
+    detect_image_mime,
+    detect_media,
+    encode_audio_block,
     encode_image_bytes,
+    encode_pdf_block,
+    encode_video_block,
+    format_file_size,
+    format_pdf_page_desc,
     get_image_dimensions,
+    inspect_pdf_pages,
+    slice_pdf_bytes,
 )
+from ms_harness.tools.utils import ToolError, ToolResult
 
 READ_MAX_LINES = 2000
 READ_MAX_CHARS = 50000
-# 非图片文件超过该体积时拒绝整体读入内存
-READ_MAX_BYTES = 20 * 1024 * 1024
-# 嗅探图片魔数所需的文件头长度
-_HEADER_BYTES = 32
+# 单文件统一体积上限（与 media.MAX_FILE_BYTES 同源，所有模态均不再豁免超限读入）
+READ_MAX_BYTES = MAX_FILE_BYTES
 
 
 def _too_large(path: str) -> RuntimeError:
@@ -44,9 +51,7 @@ class HostFS:
         if not p.is_file():
             raise RuntimeError(f"错误：'{path}' 不是普通文件。")
         if p.stat().st_size > READ_MAX_BYTES:
-            with p.open("rb") as f:
-                if detect_image_mime(f.read(_HEADER_BYTES)) is None:
-                    raise _too_large(path)
+            raise _too_large(path)
         return p.read_bytes()
 
     def write_bytes(self, path: str, data: bytes) -> None:
@@ -57,53 +62,24 @@ class HostFS:
         p.write_bytes(data)
 
 
-def _is_valid_bmp(data: bytes) -> bool:
-    """校验 BMP DIB 文件头结构，防止以 'BM' 开头的普通英文纯文本被误判为图片"""
-    if len(data) < 26:
-        return False
-    file_size, _, pixel_offset, dib_size = struct.unpack_from("<IIII", data, 2)
-    if (file_size != 0 and file_size < 26) or pixel_offset < 14 + dib_size:
-        return False
-    if file_size != 0 and pixel_offset >= file_size:
-        return False
-    if dib_size == 12:
-        planes, bpp = struct.unpack_from("<HH", data, 22)
-    elif 40 <= dib_size <= 124 and len(data) >= 30:
-        planes, bpp = struct.unpack_from("<HH", data, 26)
-    else:
-        return False
-    return planes == 1 and bpp in (1, 4, 8, 16, 24, 32)
-
-
-def detect_image_mime(data: bytes) -> str | None:
-    """仅依据文件头二进制魔数识别支持的光栅图片格式（PNG/JPEG/GIF/WEBP/BMP）"""
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if data.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if data.startswith((b"GIF87a", b"GIF89a")):
-        return "image/gif"
-    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp"
-    if data.startswith(b"BM") and _is_valid_bmp(data):
-        return "image/bmp"
-    return None
-
-
 def create_fs_tools(
     fs: HostFS,
     model_id: str = "",
-    supports_image: bool = True,
+    modalities: set[str] | frozenset[str] | None = None,
 ) -> dict:
-    def read(path: str, offset: int = 1, limit: int = 2000) -> ToolResult | str:
-        """读取文件内容（支持 UTF-8 文本文件与 PNG/JPEG/GIF/WEBP/BMP 光栅图片）。
+    active_modalities = DEFAULT_MODALITIES if modalities is None else frozenset(modalities)
+
+    def read(path: str, offset: int = 1, limit: int = 2000, pages: str = "") -> ToolResult | str:
+        """读取文件内容（支持 UTF-8 文本、光栅图片、PDF、音频与视频，单文件上限 20MB）。
 
         SVG 按纯文本读取。文本单次上限 2000 行或 50000 字符（先到为准），大文件用 offset/limit 分页续读。
+        PDF 10 页以内可省略 pages 直读，超过 10 页须传入 pages（1-indexed，如 "1-10" 或 "1-5,8"，单次最多 20 页）。
 
         Args:
             path (str): 文件路径（相对或绝对路径）。
-            offset (int, optional): 起始行号（1-indexed），默认 1。
-            limit (int, optional): 最大读取行数，默认 2000。
+            offset (int, optional): 起始行号（1-indexed，仅适用于文本文件），默认 1。
+            limit (int, optional): 最大读取行数（仅适用于文本文件），默认 2000。
+            pages (str, optional): PDF 页码或范围（1-indexed，仅适用于 PDF，如 "5"、"1-10"、"1-5,8"，单次最多 20 页）。
         """
         if not path or not path.strip():
             return ToolError("错误：文件路径 path 不能为空。")
@@ -113,15 +89,31 @@ def create_fs_tools(
         except (FileNotFoundError, IsADirectoryError, RuntimeError, OSError) as e:
             return ToolError(e if str(e).startswith("错误：") else f"错误：{e}")
 
-        mime_type = detect_image_mime(raw_bytes)
-        if mime_type is not None:
-            if not supports_image:
+        pages_str = pages.strip() if isinstance(pages, str) else (str(pages).strip() if pages is not None else "")
+        info = detect_media(raw_bytes, filename=path)
+
+        if pages_str and (info is None or info.modality != "file"):
+            return ToolError("错误：pages 参数仅适用于 PDF 文件；文本文件请使用 offset 与 limit 分页。")
+
+        if info is None:
+            if b"\x00" in raw_bytes[:8192]:
+                return ToolError(
+                    f"错误：文件 '{path}' 为不支持的二进制文件；"
+                    "read 支持 UTF-8 文本、PNG/JPEG/GIF/WEBP/BMP 图片、PDF、主流音频与视频。"
+                )
+            return ToolError(
+                f"错误：文件 '{path}' 不是有效的 UTF-8 文本；"
+                "read 支持 UTF-8 文本、PNG/JPEG/GIF/WEBP/BMP 图片、PDF、主流音频与视频。"
+            )
+
+        if info.modality == "image":
+            if "image" not in active_modalities:
                 try:
                     width, height = get_image_dimensions(raw_bytes)
                 except (UnidentifiedImageError, OSError, ValueError):
                     return ToolError(f"错误：图片文件 '{path}' 已损坏或无法解析。")
                 return (
-                    f"[图片已省略：'{path}' ({mime_type}, {width}x{height})，"
+                    f"[图片已省略：'{path}' ({info.mime_type}, {width}x{height})，"
                     f"当前模型 '{model_id}' 不支持图像输入]"
                 )
 
@@ -131,9 +123,9 @@ def create_fs_tools(
                 return ToolError(f"错误：图片文件 '{path}' 已损坏或无法解析。")
 
             return ToolResult(
-                result=f"已加载图片 '{path}' ({mime_type}, {width}x{height})，图像内容附于本轮工具回执后的附件消息中。",
+                result=f"已加载图片 '{path}' ({info.mime_type}, {width}x{height})，图像内容附于本轮工具回执后的附件消息中。",
                 pending_user_content=[
-                    {"type": "text", "text": f"[附件: {path} ({mime_type}, {width}x{height})]"},
+                    {"type": "text", "text": f"[附件: {path} ({info.mime_type}, {width}x{height})]"},
                     {
                         "type": "image_url",
                         "image_url": {"url": data_url, "detail": "auto"},
@@ -141,19 +133,65 @@ def create_fs_tools(
                 ],
             )
 
-        if b"\x00" in raw_bytes[:8192]:
-            return ToolError(
-                f"错误：文件 '{path}' 为二进制文件；"
-                "read 仅支持 UTF-8 文本与 PNG/JPEG/GIF/WEBP/BMP 图片。"
+        if info.modality == "file":
+            if "file" not in active_modalities:
+                try:
+                    total_pages = inspect_pdf_pages(raw_bytes)
+                except ValueError as e:
+                    return ToolError(f"错误：{e}")
+                page_desc = f"共 {total_pages} 页"
+                return (
+                    f"[PDF已省略：'{path}' (application/pdf, {page_desc})，"
+                    f"当前模型 '{model_id}' 不支持文件输入]"
+                )
+
+            try:
+                pdf_bytes, total_pages, selected_pages = slice_pdf_bytes(raw_bytes, pages_str)
+            except ValueError as e:
+                return ToolError(f"错误：{e}")
+
+            page_desc = format_pdf_page_desc(selected_pages, total_pages)
+            filename = Path(path).name or "document.pdf"
+            return ToolResult(
+                result=f"已加载 PDF '{path}' (application/pdf, {page_desc})，文件内容附于本轮工具回执后的附件消息中。",
+                pending_user_content=[
+                    {"type": "text", "text": f"[附件: {path} (application/pdf, {page_desc})]"},
+                    encode_pdf_block(pdf_bytes, filename),
+                ],
             )
 
-        try:
-            text = raw_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            return ToolError(
-                f"错误：文件 '{path}' 不是有效的 UTF-8 文本；"
-                "read 仅支持 UTF-8 文本与 PNG/JPEG/GIF/WEBP/BMP 图片。"
+        if info.modality == "audio":
+            size_desc = format_file_size(len(raw_bytes))
+            if "audio" not in active_modalities:
+                return (
+                    f"[音频已省略：'{path}' ({info.mime_type}, {size_desc})，"
+                    f"当前模型 '{model_id}' 不支持音频输入]"
+                )
+            return ToolResult(
+                result=f"已加载音频 '{path}' ({info.mime_type}, {size_desc})，音频内容附于本轮工具回执后的附件消息中。",
+                pending_user_content=[
+                    {"type": "text", "text": f"[附件: {path} ({info.mime_type}, {size_desc})]"},
+                    encode_audio_block(raw_bytes, info.audio_format),
+                ],
             )
+
+        if info.modality == "video":
+            size_desc = format_file_size(len(raw_bytes))
+            if "video" not in active_modalities:
+                return (
+                    f"[视频已省略：'{path}' ({info.mime_type}, {size_desc})，"
+                    f"当前模型 '{model_id}' 不支持视频输入]"
+                )
+            return ToolResult(
+                result=f"已加载视频 '{path}' ({info.mime_type}, {size_desc})，视频内容附于本轮工具回执后的附件消息中。",
+                pending_user_content=[
+                    {"type": "text", "text": f"[附件: {path} ({info.mime_type}, {size_desc})]"},
+                    encode_video_block(raw_bytes, info.mime_type),
+                ],
+            )
+
+        # UTF-8 文本分支
+        text = raw_bytes.decode("utf-8")
 
         if limit < 1:
             return ToolError("错误：limit 必须为正整数。")
@@ -280,3 +318,13 @@ def create_fs_tools(
         "write": write,
         "edit": edit,
     }
+
+
+__all__ = [
+    "HostFS",
+    "READ_MAX_BYTES",
+    "READ_MAX_CHARS",
+    "READ_MAX_LINES",
+    "create_fs_tools",
+    "detect_image_mime",
+]

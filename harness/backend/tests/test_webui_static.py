@@ -34,7 +34,7 @@ def session_dir(tmp_path, monkeypatch):
         "pwsh_outputs/00001.txt",
     ):
         (session / name).write_text("secret", encoding="utf-8")
-    (session / "assets" / "图 1.png").write_bytes(b"png")
+    (session / "assets" / "图 1.png").write_bytes(b"\x89PNG\r\n\x1a\nfake-png-body")
     monkeypatch.setattr(webui, "get_sessions_dir", lambda: sessions)
     return session
 
@@ -81,9 +81,10 @@ def test_static_traversal_blocked(webdist, path):
 def test_session_asset_allowed(session_dir):
     response = _get("/sessions/s1/assets/%E5%9B%BE%201.png?t=1")
     assert response.status_code == 200
-    assert response.body == b"png"
+    assert response.body == b"\x89PNG\r\n\x1a\nfake-png-body"
     assert response.headers["Content-Type"] == "image/png"
-    assert response.headers["Content-Security-Policy"] == "sandbox"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert "Content-Security-Policy" not in response.headers
 
 
 @pytest.mark.parametrize("path", [

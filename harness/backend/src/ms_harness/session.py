@@ -8,30 +8,99 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+from PIL import UnidentifiedImageError
+
 from ms_harness.config import (
     DEFAULT_EFFORT,
     VALID_EFFORTS,
     _atomic_write,
     get_sessions_dir,
 )
-from ms_harness.tools.utils import to_image_url
+from ms_harness.tools.fs import READ_MAX_CHARS
+from ms_harness.tools.media import (
+    DEFAULT_MODALITIES,
+    MAX_FILE_BYTES,
+    PDF_INLINE_MAX_PAGES,
+    PDF_SLICE_MAX_PAGES,
+    detect_media,
+    encode_audio_block,
+    encode_image_bytes,
+    encode_pdf_block,
+    encode_video_block,
+    get_image_dimensions,
+    inspect_pdf_pages,
+    safe_text_suffix,
+    slice_pdf_bytes,
+)
 
 # 会话待处理队列文件名（读写逻辑见 queue.py）
 QUEUE_FILENAME = "queue.json"
 
 
 def save_asset_files(assets_dir: Path, files: list[dict]) -> list[dict]:
-    """将前端传来的 Base64 文件落盘到指定 assets/ 目录，返回文件元数据"""
+    """校验前端传来的 Base64 附件（非空、<=20MB、魔数、图片完整性、PDF 未加密且 <=10 页）并落盘，返回元数据"""
+    if not isinstance(files, list):
+        raise TypeError("files 必须为列表。")
+
+    prepared: list[tuple[str, str, bytes]] = []
+    for f in files:
+        if not isinstance(f, dict):
+            raise TypeError("附件项必须为对象。")
+        orig_name = f["name"]
+        if not isinstance(orig_name, str) or not orig_name.strip():
+            raise ValueError("附件文件名不能为空。")
+        data_url = f["data_url"]
+        if not isinstance(data_url, str) or "," not in data_url:
+            raise ValueError(f"附件 '{orig_name}' 缺少有效的 data_url。")
+
+        _, b64_data = data_url.split(",", 1)
+        try:
+            raw_bytes = base64.b64decode("".join(b64_data.split()), validate=True)
+        except ValueError as e:
+            raise ValueError(f"附件 '{orig_name}' Base64 解码失败：{e}") from e
+
+        if not raw_bytes:
+            raise ValueError(f"附件 '{orig_name}' 不能为空文件。")
+        if len(raw_bytes) > MAX_FILE_BYTES:
+            raise ValueError(
+                f"附件 '{orig_name}' 超过 {MAX_FILE_BYTES // (1024 * 1024)}MB 大小上限。"
+            )
+
+        info = detect_media(raw_bytes, filename=orig_name)
+        if info is None:
+            raise ValueError(
+                f"附件 '{orig_name}' 为不支持的文件格式（仅支持 UTF-8 文本、PNG/JPEG/GIF/WEBP/BMP 图片、PDF 及主流音视频）。"
+            )
+
+        if info.modality == "image":
+            try:
+                get_image_dimensions(raw_bytes)
+            except (UnidentifiedImageError, OSError, ValueError) as e:
+                raise ValueError(f"图片附件 '{orig_name}' 已损坏或无法解析。") from e
+            suffix = info.ext
+        elif info.modality == "file":
+            total_pages = inspect_pdf_pages(raw_bytes)
+            if total_pages > PDF_INLINE_MAX_PAGES:
+                raise ValueError(
+                    f"PDF 附件 '{orig_name}' 共 {total_pages} 页，超过直传上限（{PDF_INLINE_MAX_PAGES} 页）；"
+                    f'请放入工作区目录并让 Agent 使用 read(path, pages="1-{PDF_SLICE_MAX_PAGES}") 分页读取。'
+                )
+            suffix = info.ext
+        elif info.modality in ("audio", "video"):
+            suffix = info.ext
+        else:
+            suffix = safe_text_suffix(orig_name)
+
+        saved_name = f"{uuid.uuid4()}{suffix}"
+        prepared.append((saved_name, orig_name, raw_bytes))
+
     assets_dir.mkdir(parents=True, exist_ok=True)
     saved = []
-    for f in files:
-        suffix = Path(f["name"]).suffix or ".png"
-        saved_name = f"{uuid.uuid4()}{suffix}"
-        _, b64_data = f["data_url"].split(",", 1)
-        (assets_dir / saved_name).write_bytes(base64.b64decode(b64_data))
+    for saved_name, orig_name, raw_bytes in prepared:
+        (assets_dir / saved_name).write_bytes(raw_bytes)
         saved.append({
             "saved_name": saved_name,
-            "orig_name": f["name"],
+            "orig_name": orig_name,
         })
     return saved
 
@@ -126,7 +195,10 @@ class Session:
         self._frozen_tool_map: dict | None = None
         self._frozen_tool_map_key: tuple | None = None
 
-    def get_frozen_tools(self, supports_image: bool = True) -> tuple[list[dict], dict]:
+    def get_frozen_tools(
+        self,
+        modalities: set[str] | frozenset[str] | None = None,
+    ) -> tuple[list[dict], dict]:
         """返回当前会话冻结的 (tool_schemas, tool_map)，避免每步循环重复解析 Docstring。"""
         from ms_harness.tools import build_tool_map, build_tool_schemas, validate_tool_names
 
@@ -145,7 +217,8 @@ class Session:
 
         workspace_dir = self.meta.get("workspace_dir", "")
         model_id = self.meta.get("model", "")
-        map_key = (tools_key, workspace_dir, model_id, bool(supports_image))
+        active_modalities = DEFAULT_MODALITIES if modalities is None else frozenset(modalities)
+        map_key = (tools_key, workspace_dir, model_id, active_modalities)
         if self._frozen_tool_map is not None and self._frozen_tool_map_key == map_key:
             tool_map = dict(self._frozen_tool_map)
         else:
@@ -155,7 +228,7 @@ class Session:
                 shell_outputs_dir=self.shell_outputs_dir,
                 workspace_dir=workspace_dir,
                 model_id=model_id,
-                supports_image=supports_image,
+                modalities=active_modalities,
             )
             if self._frozen_tools_key == tools_key:
                 self._frozen_tool_map = dict(tool_map)
@@ -456,10 +529,6 @@ class Session:
         extra: dict | None = None,
     ):
         """向双轨追加一条 user 消息（不含 assistant 占位、不落盘）"""
-        user_content = []
-        if prompt:
-            user_content.append({"type": "text", "text": prompt})
-
         user_ui_msg = {
             "role": "user",
             "content": prompt,
@@ -467,23 +536,83 @@ class Session:
             **(extra or {}),
         }
 
+        text_refs: list[str] = []
+        media_blocks: list[dict] = []
+
         if assets:
             user_ui_msg["assets"] = assets
             for asset in assets:
-                img_path = (self.assets_dir / asset["saved_name"]).as_posix()
+                orig_name = asset["orig_name"]
+                asset_path = (self.assets_dir / asset["saved_name"]).resolve()
+                abs_posix = asset_path.as_posix()
                 try:
-                    url = to_image_url(img_path)
+                    raw_bytes = asset_path.read_bytes()
+                    if not raw_bytes or len(raw_bytes) > MAX_FILE_BYTES:
+                        raise ValueError("附件为空或超过大小上限")
+                    info = detect_media(raw_bytes, filename=orig_name)
+                    if info is None:
+                        raise ValueError("不支持的附件类型")
+
+                    if info.modality == "text":
+                        text = raw_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+                        if len(text) > READ_MAX_CHARS:
+                            total_chars = len(text)
+                            text = (
+                                f"{text[:READ_MAX_CHARS]}\n"
+                                f"[文件共 {total_chars} 字符，超出 {READ_MAX_CHARS} 字符内联上限，"
+                                f"仅展示前 {READ_MAX_CHARS} 字符；完整文件位于 {abs_posix}，可用 read 分页读取]"
+                            )
+                        text_refs.append(f"Content from @{orig_name} (path: {abs_posix}):\n{text}")
+                    elif info.modality == "image":
+                        data_url, _, _ = encode_image_bytes(raw_bytes)
+                        media_blocks.append({
+                            "type": "text",
+                            "text": f"[用户附件: {orig_name} | path: {abs_posix}]",
+                        })
+                        media_blocks.append({
+                            "type": "image_url",
+                            "image_url": {"url": data_url, "detail": "auto"},
+                        })
+                    elif info.modality == "file":
+                        pdf_bytes, _, _ = slice_pdf_bytes(raw_bytes)
+                        media_blocks.append({
+                            "type": "text",
+                            "text": f"[用户附件: {orig_name} | path: {abs_posix}]",
+                        })
+                        media_blocks.append(encode_pdf_block(pdf_bytes, orig_name))
+                    elif info.modality == "audio":
+                        media_blocks.append({
+                            "type": "text",
+                            "text": f"[用户附件: {orig_name} | path: {abs_posix}]",
+                        })
+                        media_blocks.append(encode_audio_block(raw_bytes, info.audio_format))
+                    elif info.modality == "video":
+                        media_blocks.append({
+                            "type": "text",
+                            "text": f"[用户附件: {orig_name} | path: {abs_posix}]",
+                        })
+                        media_blocks.append(encode_video_block(raw_bytes, info.mime_type))
                 except Exception:
-                    # 损坏附件降级为文字说明，避免整批排队消息永远无法被吸纳
-                    user_content.append({
+                    # 缺失/损坏附件降级为文字说明，避免整批排队消息永远无法被吸纳
+                    media_blocks.append({
                         "type": "text",
-                        "text": f"[附件读取失败: {asset['orig_name']}]",
+                        "text": f"[附件读取失败: {orig_name}]",
                     })
-                    continue
-                user_content.append({
-                    "type": "image_url",
-                    "image_url": {"url": url, "detail": "auto"},
-                })
+
+        user_content: list[dict] = []
+        if text_refs:
+            ref_body = "\n\n".join(text_refs)
+            ref_section = (
+                "--- Content from referenced files ---\n\n"
+                f"{ref_body}\n\n"
+                "--- End of content ---"
+            )
+            first_text = f"{prompt}\n\n{ref_section}" if prompt else ref_section
+            user_content.append({"type": "text", "text": first_text})
+        elif prompt:
+            user_content.append({"type": "text", "text": prompt})
+
+        user_content.extend(media_blocks)
 
         self.api_messages.append({"role": "user", "content": user_content})
         self.ui_messages.append(user_ui_msg)

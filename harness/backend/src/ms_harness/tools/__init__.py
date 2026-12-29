@@ -138,7 +138,7 @@ def build_tool_map(
     shell_outputs_dir: Path,
     workspace_dir: str,
     model_id: str = "",
-    supports_image: bool = True,
+    modalities: set[str] | frozenset[str] | None = None,
     *,
     external_tools: dict[str, ExternalToolEntry] | None = None,
 ) -> dict:
@@ -155,7 +155,7 @@ def build_tool_map(
         fs_tools = create_fs_tools(
             HostFS(workspace_dir),
             model_id=model_id,
-            supports_image=supports_image,
+            modalities=modalities,
         )
 
     tool_map: dict = {}
@@ -180,7 +180,7 @@ def build_tools(
     shell_outputs_dir: Path,
     workspace_dir: str,
     model_id: str = "",
-    supports_image: bool = True,
+    modalities: set[str] | frozenset[str] | None = None,
 ) -> tuple[list[dict], dict]:
     """严格校验工具名并构建 (tool_schemas, tool_map)。"""
     ext = get_external_tools()
@@ -192,7 +192,7 @@ def build_tools(
         shell_outputs_dir=shell_outputs_dir,
         workspace_dir=workspace_dir,
         model_id=model_id,
-        supports_image=supports_image,
+        modalities=modalities,
         external_tools=ext,
     )
     return schemas, tool_map

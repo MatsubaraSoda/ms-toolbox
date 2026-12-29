@@ -1,4 +1,4 @@
-"""大模型 HTTP / SSE 传输层：统一封装流式与非流式请求、SSE 拼装与纯文本图像降级。"""
+"""大模型 HTTP / SSE 传输层：统一封装流式与非流式请求、SSE 拼装与多模态降级。"""
 
 import _socket
 import asyncio
@@ -85,20 +85,36 @@ async def fetch_generation_cost(gen_id: str, timeout: float = GENERATION_TIMEOUT
     return None
 
 
-def strip_unsupported_images(messages: list[dict], supports_image: bool) -> list[dict]:
-    """若当前模型不支持图像输入，仅在当次内存请求副本中将历史 image_url 内容块替换为占位文本"""
-    if supports_image:
+_PART_MODALITY_OMISSION = {
+    "image_url": ("image", "[图片已省略：当前模型不支持图像输入]"),
+    "file": ("file", "[PDF已省略：当前模型不支持文件输入]"),
+    "input_audio": ("audio", "[音频已省略：当前模型不支持音频输入]"),
+    "video_url": ("video", "[视频已省略：当前模型不支持视频输入]"),
+}
+
+
+def strip_unsupported_modalities(
+    messages: list[dict],
+    modalities: set[str] | frozenset[str],
+) -> list[dict]:
+    """仅在当次内存请求副本中将当前模型不支持的多模态内容块替换为温和占位文本"""
+    unsupported = {
+        part_type: placeholder
+        for part_type, (mod, placeholder) in _PART_MODALITY_OMISSION.items()
+        if mod not in modalities
+    }
+    if not unsupported:
         return messages
 
     result = []
     for msg in messages:
         content = msg.get("content")
         if isinstance(content, list) and any(
-            isinstance(part, dict) and part.get("type") == "image_url" for part in content
+            isinstance(part, dict) and part.get("type") in unsupported for part in content
         ):
             new_content = [
-                {"type": "text", "text": "[图片已省略：当前模型不支持图像输入]"}
-                if isinstance(part, dict) and part.get("type") == "image_url"
+                {"type": "text", "text": unsupported[part["type"]]}
+                if isinstance(part, dict) and part.get("type") in unsupported
                 else part
                 for part in content
             ]

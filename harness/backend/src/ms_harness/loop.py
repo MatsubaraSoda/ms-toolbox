@@ -95,12 +95,11 @@ def _is_resumable(session: Session) -> bool:
     return last["role"] != "assistant" or bool(last.get("tool_calls"))
 
 
-def build_request(session: Session) -> tuple[dict, dict, bool]:
+def build_request(session: Session) -> tuple[dict, dict, frozenset[str]]:
     """根据当前会话 meta 配置，校验模型模态能力并复用会话冻结的 Tool Schema 与工具映射表"""
     meta = session.meta
     model_id = meta["model"]
-    modalities = catalog.get_model_modalities(model_id)
-    supports_image = "image" in modalities
+    modalities = frozenset(catalog.get_model_modalities(model_id))
 
     body = {"model": model_id}
 
@@ -122,11 +121,11 @@ def build_request(session: Session) -> tuple[dict, dict, bool]:
         if model_id.lstrip("~").startswith("anthropic/"):
             body["cache_control"] = {"type": "ephemeral"}
 
-    tools, tool_map = session.get_frozen_tools(supports_image=supports_image)
+    tools, tool_map = session.get_frozen_tools(modalities=modalities)
     if tools:
         body["tools"] = tools
 
-    return body, tool_map, supports_image
+    return body, tool_map, modalities
 
 
 def _extract_usage_cost(response_body: dict) -> float | None:
@@ -523,7 +522,7 @@ async def _perform_handoff_step(
     session: Session,
     ui_assistant: dict,
     request_base: dict,
-    supports_image: bool,
+    modalities: set[str] | frozenset[str],
     on_delta=None,
     hooks: LoopHooks | None = None,
     gen_tracker: dict | None = None,
@@ -545,7 +544,7 @@ async def _perform_handoff_step(
     })
     session.save_messages()
 
-    api_messages = llm.strip_unsupported_images(session.api_messages, supports_image)
+    api_messages = llm.strip_unsupported_modalities(session.api_messages, modalities)
     request_body = {
         **request_base,
         "messages": [
@@ -678,7 +677,7 @@ async def run_agent_loop(
         try:
             raw_steps = get_harness_config().get("max_steps")
             max_steps = 0 if raw_steps in (None, "") else int(raw_steps)
-            request_base, tool_map, supports_image = await asyncio.to_thread(build_request, session)
+            request_base, tool_map, modalities = await asyncio.to_thread(build_request, session)
         except Exception as e:
             err = traceback.format_exc()
             print(err)
@@ -702,7 +701,7 @@ async def run_agent_loop(
 
         while True:
             step += 1
-            api_messages = llm.strip_unsupported_images(session.api_messages, supports_image)
+            api_messages = llm.strip_unsupported_modalities(session.api_messages, modalities)
             request_body = {
                 **request_base,
                 "messages": [
@@ -756,7 +755,7 @@ async def run_agent_loop(
                         session,
                         ui_assistant,
                         request_base,
-                        supports_image,
+                        modalities,
                         on_delta,
                         hooks,
                         gen_tracker=active_gen_tracker,
@@ -872,7 +871,7 @@ async def run_agent_loop(
                     session,
                     ui_assistant,
                     request_base,
-                    supports_image,
+                    modalities,
                     on_delta,
                     hooks,
                     gen_tracker=active_gen_tracker,

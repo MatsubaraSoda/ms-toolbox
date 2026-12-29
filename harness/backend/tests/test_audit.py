@@ -1,8 +1,11 @@
 """后端审计问题的回归测试：忙碌锁定、存档健壮性、回溯清理、配置容错、工具保护与后台结算。"""
 
 import asyncio
+import base64
+import io
 import json
 
+from PIL import Image
 import pytest
 from websockets.asyncio.client import connect as ws_connect
 from websockets.asyncio.server import serve as ws_serve
@@ -159,7 +162,10 @@ def test_rewind_restores_effort_and_drops_old_timeline(make_session):
         "result": "session_id: kept\nstatus: async_launched\n\nok", "status": "completed",
     })
     session.meta["effort"] = "low"
-    session.add_user_message("two", files=[{"name": "a.png", "data_url": "data:image/png;base64,AAAA"}])
+    buf = io.BytesIO()
+    Image.new("RGB", (2, 2), color=(255, 0, 0)).save(buf, format="PNG")
+    png_data_url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    session.add_user_message("two", files=[{"name": "a.png", "data_url": png_data_url}])
     session.save_meta()
     assets = session.ui_messages[2]["assets"]
     kernel.background_jobs.update({"kept": session.id, "dropped": session.id, "other": "someone"})
@@ -244,7 +250,7 @@ def test_workspace_change_and_delete_session(make_session, tmp_path):
 # ---------- 工具保护 ----------
 
 
-def test_read_rejects_oversized_text_but_not_images(tmp_path, monkeypatch):
+def test_read_rejects_oversized_files(tmp_path, monkeypatch):
     monkeypatch.setattr(fs_tools, "READ_MAX_BYTES", 16)
     (tmp_path / "big.log").write_text("x\n" * 40, encoding="utf-8")
     (tmp_path / "big.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 40)
@@ -252,8 +258,9 @@ def test_read_rejects_oversized_text_but_not_images(tmp_path, monkeypatch):
 
     result = read("big.log")
     assert isinstance(result, ToolError) and "超过" in result
-    # 图片放行到解码阶段（此处内容是假的，报损坏而非超限）
-    assert "损坏" in read("big.png")
+    # M2：所有模态统一 20 MiB 体积守卫，超大光栅图不再豁免读入内存
+    img_result = read("big.png")
+    assert isinstance(img_result, ToolError) and "超过" in img_result
 
 
 def test_non_stream_non_json_success_page(monkeypatch):
