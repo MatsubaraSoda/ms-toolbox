@@ -25,7 +25,7 @@
 
 - **普通同步函数（`def`）**：适用于文件 I/O、子进程执行或同步 HTTP 请求，内核统一通过 `asyncio.to_thread()` 放入工作线程执行，不阻塞事件循环。
 - **异步协程函数（`async def`）**：适用于直接调度内核协程的工具（`subagent`）以及必须响应停止的长耗时命令（`shell`），内核直接在当前事件循环中 `await` 调用。同步工具被停止时只能放弃等待，线程本身仍会跑完，因此会启动子进程的工具应写成协程，并在 `CancelledError` 时自行清理。
-- **上下文闭包注入**：大模型无需感知的会话级环境参数（如文件系统后端实例 `fs`、`session_id`、`workspace_dir`、`shell_outputs_dir`、`model_id`、`supports_image`），统一通过外层工厂函数（如 `create_fs_tools(...)`、`create_shell_tool(...)`）以闭包形式绑定，**不出现在工具函数的形参列表中**，保证暴露给模型的 Schema 最简正交。
+- **上下文闭包注入**：大模型无需感知的会话级环境参数（如文件系统后端实例 `fs`、`session_id`、`workspace_dir`、`shell_outputs_dir`、`model_id`、`modalities`），统一通过外层工厂函数（如 `create_fs_tools(...)`、`create_shell_tool(...)`）以闭包形式绑定，**不出现在工具函数的形参列表中**，保证暴露给模型的 Schema 最简正交。
 
 ### 1.3 Google 风格 Docstring 契约
 
@@ -63,40 +63,55 @@ async def shell(command: str, timeout: int = 30) -> str:
 
 - **统一协议常量（`tools/utils.py`）**：导出 `ERROR_PREFIX = "错误："`、`TOOL_STOPPED_RESULT = "工具执行已中止。"` 与 `UNCAUGHT_EXCEPTION_PREFIX = "[Harness 工具内部未捕获异常]"` 作为单一事实来源，供 `loop.py`、`handoff.py` 与各工具模块共享引用（禁止硬编码复制）。
 - **预期内的业务错误（返回 `ToolError`）**：`ToolError` 是 `str` 子类（定义于 `tools/utils.py`），模型收到的文本不变，内核据此把 UI 工具块标为 `failed`。除 `shell` 非零退出报文（`exit_code: N\noutput:\n...`）与 `subagent` 状态报文（`session_id: ...\nstatus: error\n\n...`）保留既有键值结构外，其余内置工具与 `loop.py` 未知工具的失败文案统一使用 `ERROR_PREFIX`（`错误：`）开头。失败分支须显式返回：
-  - `read` / `write` / `edit`：所有 `错误：…` 分支（`read` 对不支持图像模型的 `[图片已省略：…]` 提示不算失败）；
+  - `read` / `write` / `edit`：所有 `错误：…` 分支（`read` 对不支持对应模态模型的 `[图片已省略：…]` / `[PDF已省略：…]` / `[音频已省略：…]` / `[视频已省略：…]` 提示不算失败）；
   - `shell`：平台不支持、可执行文件缺失、超时、命令 `exit_code != 0`（文本格式不变）；
   - `skill`：`skills_dir` 未配置或不存在、传 `path` 但未传 `name`、非法技能名（路径穿越 / 非单纯一级子目录名）、目标技能缺失（附可用清单提示）、`path` 不在 `SKILL.md` 或 `scripts/` / `references/` / `assets/` 非隐藏白名单内、路径/软链越界、目标文件缺失、含 `\x00` 二进制文件或非 UTF-8 编码；
   - `subagent`：所有前置校验拒绝（统一剥离内层重复 `错误：` 后输出 `错误：子会话未启动（前置校验未通过）：…`），以及回执 `status: error`（查阅手册、`completed`、`handoff`、`async_launched`、`queued`、`running`、`stopped`、`max_steps` 不算失败）。
-- **系统元提示统一采用半角方括号 `[...]`**：模态省略（`[图片已省略：…]`）、附件溯源与读取失败降级（`[附件: …]`、`[附件读取失败: …]`）、分页与正文截断以及子会话状态说明均统一使用 `[...]` 包裹。
+- **系统元提示统一采用半角方括号 `[...]`**：模态省略（`[图片已省略：…]` / `[PDF已省略：…]` / `[音频已省略：…]` / `[视频已省略：…]`）、附件溯源与读取失败降级（`[附件: …]`、`[用户附件: …]`、`[附件读取失败: …]`）、分页与正文截断以及子会话状态说明均统一使用 `[...]` 包裹。
 - **非预期的代码异常（`loop.py` 兜底捕获，不捕获 `asyncio.CancelledError`）**：若工具函数内部抛出未捕获 `Exception`，`loop.py` 一律先将完整堆栈落盘至 `session.save_error(full_tb)`（`error.txt`），并标记该工具块为 `status="failed"`、作为 `role: "tool"` 写回协议轨，绝不打断或崩溃会话循环；回传文案按来源分流：
   - **内置工具**：经 `_format_compact_traceback()` 过滤最外层调度帧并裁剪中间栈帧（超过 6 帧仅留前 2 后 4、全文上限 2400 字符），以 `UNCAUGHT_EXCEPTION_PREFIX` 开头回传精简堆栈与弹性处理指引；
   - **非内置外部工具（`tools_dir`）**：统一格式化为 `错误：<ExceptionType>: <detail>`（若异常文本已以 `错误：` 开头则原样保留，空详情仅输出 `错误：<ExceptionType>`），便于模型直接理解失败原因并自纠，同时保留完整堆栈在 `error.txt` 中供排查。
 
 ### 2.2 `ToolResult` 双字段契约
 
-当工具除基础文本外还需要**向大模型回传多模态附件（如光栅图片）**时，返回 `ToolResult(result, pending_user_content)`：
+当工具除基础文本外还需要**向大模型回传多模态附件（图片、PDF、音频或视频）**时，返回 `ToolResult(result, pending_user_content)`：
 
 | 字段 | 类型 | 作用范围 | 契约说明 |
 | --- | --- | --- | --- |
 | `result` | `str` | 模型轨 + 前端轨 | 基础文本结果：在 `api_messages` 中包裹为 `{"result": ...}` 发给模型，在 `ui_messages` 中写入 `tool` 块的 `result` 字段展示于 `<pre>` 内 |
-| `pending_user_content` | `list[dict]`（默认 `[]`） | 仅模型轨 | 存放 `chat/completions` 格式的多模态内容块（`read` 加载图片时在 `image_url` 前置 `{"type": "text", "text": "[附件: <path> (<mime>, <w>x<h>)]"}` 以便多图并发时精确溯源）。待当前轮次所有 `tool_calls` 闭合后，由 `loop.py` 统一借道追加一条以 `TOOL_MULTIMODAL_HEADER`（`"[工具加载的多模态附件]"`）开头的 `role: "user"` 消息传给模型查看 |
+| `pending_user_content` | `list[dict]`（默认 `[]`） | 仅模型轨 | 存放 OpenRouter `chat/completions` 格式的多模态内容块（`read` 加载图片 / PDF / 音频 / 视频时均先置一条 `{"type": "text", "text": "[附件: <path> (<mime>, <meta>)]"}` 便于多附件并发溯源，再附 `image_url` / `file` / `input_audio` / `video_url` 块）。待当前轮次所有 `tool_calls` 闭合后，由 `loop.py` 统一借道追加一条以 `TOOL_MULTIMODAL_HEADER`（`"[工具加载的多模态附件]"`）开头的 `role: "user"` 消息传给模型查看 |
 
 ---
 
 ## 3. 核心原语实现契约
 
-### 3.1 宿主机文件系统后端与文件三原语（`tools/fs.py`）
+### 3.1 宿主机文件系统后端、五模态感知与文件三原语（`tools/fs.py` + `tools/media.py`）
 
-文件系统工具不设人为路径越界栅栏（允许自由访问工作区、`~` 或超长输出落盘目录等任意宿主机路径），文件三原语恒定作用于宿主机 `HostFS`：
+文件系统工具不设人为路径越界栅栏（允许自由访问工作区、`~` 或超长输出落盘目录等任意宿主机路径），文件三原语恒定作用于宿主机 `HostFS`；五模态二进制魔数嗅探、体积守卫、PDF 分页切片与协议块编码全部收口于单一模块 **`tools/media.py`**（由 `tools/fs.py`、`session.py` 与 `webui.py` 三处同源复用，杜绝重复白名单）：
+
+#### 业界参考标准与设计溯源
+
+所有多模态格式边界、阈值与编码规范均对标业界成熟 Coding Agent Harness 实证标准：
+
+| 模态 | 核心规则与阈值 | 业界参考来源 |
+| --- | --- | --- |
+| **光栅图片** | 魔数识别 5 种光栅图（`PNG`/`JPEG`/`GIF`/`WEBP`/`BMP` 含 DIB 结构校验）；内存中经 Pillow 统一色彩模式并等比缩放至 `1568×1568` 框内编码为 `WEBP` Base64 Data URL（`detail: "auto"`）；`.svg` 始终按纯文本处理 | **Anthropic Claude Vision / Claude Code** 视觉缩放规范 |
+| **PDF 文档** | 魔数 `%PDF-` 识别 + 纯 Python `pypdf`（零外部系统二进制依赖）校验未加密且至少 1 页；**直读上限 `10` 页**（`≤10` 页可省略 `pages` 整份直传，`>10` 页强制 `pages` 参数），**单次切片上限 `20` 页**；以 OpenRouter 原生 `type: "file"` 直传（绝不挂载 `file-parser` OCR 插件） | **Anthropic Claude Code `Read` 工具**（`10` 页直读 / `>10` 页强制分页 / 单次 `≤20` 页） |
+| **音频与视频** | 严格二进制魔数 / 帧同步头识别（零 `ffmpeg` 有损转码，原字节 Base64 直传）：音频支持 `WAV` / `AIFF` / `FLAC` / `OGG` / `MP3`（ID3 或 MPEG 帧同步头）/ `AAC`（ADTS）/ `M4A`（ISO BMFF `ftyp`），编码为 OpenRouter `input_audio`（**纯 Base64，无 `data:` 前缀**）；视频支持 `MP4` / `MOV` / `WebM` / `MPEG`，编码为 `video_url`（刻意不识别裸 `.ts` 以防 TypeScript 代码误判）；**单文件统一硬上限 `MAX_FILE_BYTES = 20 MiB`**（所有模态均不再豁免超限读入） | **Google Gemini CLI**（`MAX_FILE_SIZE_MB = 20`、魔数防 `.ts` 误判、零转码直传）与 **OpenCode**（`MAX_MEDIA_INGEST_BYTES = 20 MiB`） |
+| **UTF-8 文本 / 代码** | 未命中上述二进制媒体魔数、前 8192 字节不含 `\x00` 且可按 UTF-8 解码（含 `.py`、`.ts`、`.tsx`、`.md`、`.json`、`.svg`、`.html`、`Dockerfile` 等）；其余未知二进制一律 Fail-closed 报错拒绝 | 与用户附件 `--- Content from referenced files ---` 模板同源（见 [session.md](./session.md) §4） |
+
+#### 实现契约细节
 
 1. **恒定注入 `HostFS(workspace_dir)`**：
-   - 在 `build_tools()` 中，只要启用了 `read` / `write` / `edit` 任一原语，恒定注入 **`HostFS(workspace_dir)`**（以宿主机 `workspace_dir` 为相对路径锚点读写宿主机文件）。
+   - 在 `build_tool_map()` 中，只要启用了 `read` / `write` / `edit` 任一原语，恒定注入 **`HostFS(workspace_dir)`**（以宿主机 `workspace_dir` 为相对路径锚点读写宿主机文件），并透传当前模型的 `modalities` 集合。
    - `HostFS` 暴露极简双原语接口：`read_bytes(path) -> bytes` 与 `write_bytes(path, data)`。
-   - `read_bytes` 拒绝非普通文件；超过 `READ_MAX_BYTES`（20MB）且文件头不是光栅图的文件直接报错（`read` 与 `edit` 共用）。
-2. **`read(path, offset=1, limit=2000)` 多模态与分页契约**：
-   - **只认二进制魔数，不信文件后缀**：嗅探文件头字节精确识别 5 种光栅图（`PNG`、`JPEG`、`GIF`、`WEBP` 以及带 DIB 头部合法性校验的 `BMP`），防止伪装成 `.png` 的 HTML 错误页混入多模态块触发上游 `400` 错误。
-   - **纯内存图片压缩与第一层模态降级**：命中光栅图时在内存中经 Pillow 统一色彩/调色板模式并等比缩放至 `1568x1568` 编码为 `WEBP` Base64 Data URL，并在 `pending_user_content` 中前置 `[附件: {path} ({mime_type}, {width}x{height})]` 文本块便于多图并发溯源；若当前模型不支持 `"image"` 输入，不产出 `pending_user_content`，仅读取图片宽高并返回 `[图片已省略：'{path}' ({mime_type}, {width}x{height})，当前模型 '{model_id}' 不支持图像输入]`。
-   - **未知二进制拦截与纯文本分页**：未命中光栅图但前 8KB 含 `NUL (\x00)` 字节或 UTF-8 解码失败时直接拦截报错；其余合法 UTF-8 文件（包括 `.svg` 源码）按 1-indexed 行号分页返回，受 `READ_MAX_LINES = 2000` 与 `READ_MAX_CHARS = 50000` 双重上限保护，未读完时在末尾附带明确的分页续读调用指引。
+   - `read_bytes` 拒绝非普通文件；超过 `READ_MAX_BYTES = MAX_FILE_BYTES`（`20 MiB`）的文件一律直接报错（所有模态统一执行，不再对大图豁免，`read` 与 `edit` 共用）。
+2. **`read(path, offset=1, limit=2000, pages="")` 五模态感知与分页契约**：
+   - **严格参数互斥（Fail-closed）**：非 PDF 文件若传入非空 `pages` 参数直接返回 `ToolError`（提示文本文件请改用 `offset`/`limit`），避免静默忽略分页参数。
+   - **光栅图片**：模型 `modalities` 含 `"image"` 时经 Pillow 缩放编码为 `1568×1568` WebP 并通过 `pending_user_content` 返回 `[附件: {path} ({mime}, {w}x{h})]` + `image_url`；否则校验尺寸完整性后返回温和省略提示 `[图片已省略：'{path}' ({mime}, {w}x{h})，当前模型 '{model_id}' 不支持图像输入]`（非 `ToolError`）。
+   - **PDF 文档**：模型 `modalities` 含 `"file"` 时经 `slice_pdf_bytes()` 校验与按需内存中无损抽取目标页（1-indexed，支持 `"5"`、`"1-10"`、`"1-5,8"`，未传 `pages` 且 `>10` 页或单次 `>20` 页、越界、加密、损坏均返回 `ToolError`；覆盖全页时复用原字节），产出 `[附件: {path} (application/pdf, {page_desc})]` + `file` 块；不支持 `"file"` 时校验页数并返回 `[PDF已省略：'{path}' (application/pdf, 共 {N} 页)，当前模型 '{model_id}' 不支持文件输入]`。
+   - **音频与视频**：模型 `modalities` 含 `"audio"` / `"video"` 时零转码原字节 Base64 编码为 `input_audio` / `video_url` 块返回；不支持时分别返回 `[音频已省略：'{path}' ({mime}, {size_desc})，当前模型 '{model_id}' 不支持音频输入]` / `[视频已省略：'{path}' ({mime}, {size_desc})，当前模型 '{model_id}' 不支持视频输入]`。
+   - **未知二进制拦截与纯文本分页**：未知二进制或非 UTF-8 文件直接返回 `ToolError`；合法 UTF-8 文本（含 `.svg`）按 1-indexed 行号分页返回，受 `READ_MAX_LINES = 2000` 与 `READ_MAX_CHARS = 50000` 双重上限保护，未读完时附分页续读指引。
 3. **`write(path, content)` 与 `edit(path, old_str, new_str)` 纯文本契约**：
    - `write` 自动创建缺失父目录，统一将换行符规整为 `\n`（LF）并以 UTF-8 写入。
    - `edit` 强制要求 `old_str` 在文件中**唯一命中 1 次**（`0` 次或多次均报错提示补充上下文）；修改前自动嗅探原文件字节流中的 `\r\n` / `\n`，归一化替换后按**原文件换行符风格**还原写回，避免污染既有 CRLF 文件。

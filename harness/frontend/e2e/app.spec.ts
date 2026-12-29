@@ -282,14 +282,30 @@ test("回溯同时截断 UI 轨与协议轨", async ({ page }) => {
   expect(last).not.toContain("第二轮");
 });
 
-test("图片附件：上传、回显与受控访问", async ({ page }) => {
+test("图片附件：统一矩形卡片上传、回显与受控访问", async ({ page }) => {
   await openDraft(page);
   const png = await page.screenshot({ clip: { x: 0, y: 0, width: 260, height: 90 }, scale: "css" });
   await page.locator('input[type="file"]').setInputFiles({ name: "clip.png", mimeType: "image/png", buffer: png });
+  const draftCard = page.locator("[data-draft-file]");
+  await expect(draftCard).toHaveCount(1);
+  await expect(draftCard.locator("[data-file-badge]")).toHaveText("PNG");
+  await expect(draftCard).toContainText("clip.png");
   await expect(page.getByTitle("移除 clip.png")).toBeVisible();
   await send(page, "看看这张图");
-  const image = main(page).getByRole("img", { name: "clip.png" });
-  await expect.poll(() => image.evaluate((e: HTMLImageElement) => e.naturalWidth)).toBe(260);
+  const card = main(page).locator('[data-user-asset][title="clip.png"]');
+  await expect(card).toBeVisible();
+  await expect(card).toHaveAttribute("target", "_blank");
+  await expect(card.locator("[data-file-badge]")).toHaveText("PNG");
+  await expect(main(page).locator("img")).toHaveCount(0);
+  const href = await card.getAttribute("href");
+  expect(href).toMatch(/^\/sessions\/.+\/assets\/.+\.png$/);
+  const res = await page.request.get(`${harness.url}${href}`);
+  expect(res.status()).toBe(200);
+  expect(res.headers()["content-type"]).toBe("image/png");
+  expect((await res.body()).subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  const sid = sessionId(page);
+  const forbidden = await page.request.get(`${harness.url}/sessions/${encodeURIComponent(sid)}/meta.json`);
+  expect(forbidden.status()).toBe(403);
 });
 
 test("后台 Subagent：指示灯、通知唤醒与跳转", async ({ page }) => {
@@ -644,37 +660,31 @@ test("停留在设置页时到达的公式，返回消息页后完成排版", as
   await expect(main(page).locator("mjx-merror")).toHaveCount(0);
 });
 
-test("含多张迟到图片的长会话：切换进入后仍贴底", async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 700 });
+test("含多个附件卡片的长会话：切换进入与冷加载仍贴底", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 500 });
   await openDraft(page);
-  const png = await page.screenshot({ scale: "css" });
+  const png = await page.screenshot({ clip: { x: 0, y: 0, width: 40, height: 40 }, scale: "css" });
   const attach = () =>
     page.locator('input[type="file"]').setInputFiles(
       [1, 2, 3].map((n) => ({ name: `shot${n}.png`, mimeType: "image/png", buffer: png }))
     );
   await attach();
-  await send(page, "三张图");
-  await expect(main(page).getByText("已处理：三张图")).toBeVisible();
+  await send(page, "[math] 三张附件图");
+  await expect(main(page).getByRole("heading", { name: "沉淀与气体符号" })).toBeVisible();
+  await expect(stopButton(page)).toBeHidden();
   await attach();
   await send(page, "再来三张");
   await expect(main(page).getByText("已处理：再来三张")).toBeVisible();
   await expect(stopButton(page)).toBeHidden();
   const long = sessionId(page);
-  const short = await newChat(page, "图片测试的短会话");
-  await expect(main(page).getByText("已处理：图片测试的短会话")).toBeVisible();
+  const short = await newChat(page, "附件测试的短会话");
+  await expect(main(page).getByText("已处理：附件测试的短会话")).toBeVisible();
 
-  // 图片逐张迟到，内容分多次撑高
-  let delay = 0;
-  await page.route("**/sessions/**/assets/**", async (route) => {
-    await new Promise((resolve) => setTimeout(resolve, 200 + 150 * (delay++ % 6)));
-    await route.continue();
-  });
   const gap = () => view(page).evaluate((e) => e.scrollHeight - e.scrollTop - e.clientHeight);
-  const loaded = () =>
-    main(page).locator("img").evaluateAll((images) => images.filter((i) => (i as HTMLImageElement).naturalWidth > 0).length);
   const open = (id: string) => page.evaluate((hash) => (location.hash = hash), `#session/${encodeURIComponent(id)}`);
   const check = async () => {
-    await expect.poll(loaded).toBe(6);
+    await expect(main(page).locator("[data-user-asset]")).toHaveCount(6);
+    await expect.poll(() => main(page).locator("mjx-container").count()).toBeGreaterThan(15);
     await expect.poll(gap).toBeLessThan(2);
   };
   await open(long);
@@ -1065,25 +1075,45 @@ test("#draft 在文本中间插字：光标不跳、输入框不被回写", asyn
   }
 });
 
-test("粘贴或拖入不支持的图片格式被拒绝", async ({ page }) => {
+test("粘贴或拖入空文件、超大文件被前端拦截，SVG 文本正常接收", async ({ page }) => {
   await openDraft(page);
-  for (const [event, type] of [["paste", "image/svg+xml"], ["drop", "image/avif"]]) {
-    await composer(page).evaluate(
-      (e, [event, type]) => {
-        const data = new DataTransfer();
-        data.items.add(new File(["<svg/>"], "bad", { type }));
-        const init = { bubbles: true, cancelable: true };
-        e.dispatchEvent(
-          event === "paste"
-            ? new ClipboardEvent("paste", { ...init, clipboardData: data })
-            : new DragEvent("drop", { ...init, dataTransfer: data })
-        );
-      },
-      [event, type]
-    );
-    await expect(page.getByText("仅支持 PNG / JPEG / GIF / WEBP / BMP 光栅图片").last()).toBeVisible();
-    await expect(page.getByTitle("移除 bad")).toHaveCount(0);
+  for (const event of ["paste", "drop"] as const) {
+    await composer(page).evaluate((e, ev) => {
+      const data = new DataTransfer();
+      data.items.add(new File([], "empty.txt", { type: "text/plain" }));
+      const init = { bubbles: true, cancelable: true };
+      e.dispatchEvent(
+        ev === "paste"
+          ? new ClipboardEvent("paste", { ...init, clipboardData: data })
+          : new DragEvent("drop", { ...init, dataTransfer: data })
+      );
+    }, event);
+    await expect(page.getByText("附件不能为空文件").last()).toBeVisible();
+    await expect(page.locator("[data-draft-file]")).toHaveCount(0);
   }
+
+  // 超过 20MB 的文件直接前端拦截
+  await composer(page).evaluate((e) => {
+    const oversized = new File(["x"], "huge.bin", { type: "application/octet-stream" });
+    Object.defineProperty(oversized, "size", { value: 20 * 1024 * 1024 + 1 });
+    const data = { files: [oversized], types: ["Files"] };
+    const ev = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(ev, "dataTransfer", { value: data });
+    e.dispatchEvent(ev);
+  });
+  await expect(page.getByText("附件大小不能超过 20MB").last()).toBeVisible();
+  await expect(page.locator("[data-draft-file]")).toHaveCount(0);
+
+  // SVG 按合法文本附件放行
+  await composer(page).evaluate((e) => {
+    const data = new DataTransfer();
+    data.items.add(new File(["<svg/>"], "icon.svg", { type: "image/svg+xml" }));
+    e.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: data }));
+  });
+  const card = page.locator("[data-draft-file]");
+  await expect(card).toHaveCount(1);
+  await expect(card.locator("[data-file-badge]")).toHaveText("SVG");
+  await expect(card).toContainText("icon.svg");
 });
 
 test("回溯：effort 回滚、旁观标签页不被回填、秒发不漏图", async ({ page, context }) => {
@@ -1134,7 +1164,7 @@ test("回溯：effort 回滚、旁观标签页不被回填、秒发不漏图", a
   }
 
   await composer(page).press("Enter");
-  await expect(main(page).getByRole("img", { name: "clip.png" })).toBeVisible();
+  await expect(main(page).locator('[data-user-asset][title="clip.png"]')).toBeVisible();
   await expect(main(page).getByText("已处理：带图第二轮")).toBeVisible();
   await expect(composer(page)).toHaveValue("");
   await expect(page.getByTitle("移除 clip.png")).toHaveCount(0);
@@ -1143,14 +1173,15 @@ test("回溯：effort 回滚、旁观标签页不被回填、秒发不漏图", a
   await other.close();
 });
 
-test("运行中禁止复制；纯图片消息没有复制按钮；下拉框随视图切换收起并收敛高度", async ({ page }) => {
+test("运行中禁止复制；纯附件消息没有复制按钮；下拉框随视图切换收起并收敛高度", async ({ page }) => {
   await openDraft(page);
   const png = await page.screenshot({ clip: { x: 0, y: 0, width: 40, height: 40 }, scale: "css" });
   await page.locator('input[type="file"]').setInputFiles({ name: "only.png", mimeType: "image/png", buffer: png });
   await expect(page.getByTitle("移除 only.png")).toBeVisible();
   await sendButton(page).click();
   await expect(page).toHaveURL(/#session/);
-  await expect(main(page).getByRole("img", { name: "only.png" })).toBeVisible();
+  await expect(main(page).locator('[data-user-asset][title="only.png"]')).toBeVisible();
+  await expect(userBubbles(page)).toHaveCount(0);
   await expect(stopButton(page)).toBeHidden();
   // 只剩回复底栏的复制按钮
   await expect(main(page).getByTitle("复制", { exact: true })).toHaveCount(1);

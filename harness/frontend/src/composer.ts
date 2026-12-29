@@ -1,5 +1,6 @@
 import { createContextRing } from "./context-ring";
 import { el } from "./dom";
+import { formatFileBadge } from "./file-badge";
 import { icon, iconButton } from "./ui";
 import { Paperclip, ArrowUp, Square, X } from "lucide";
 import type { ComposerDraft } from "./drafts";
@@ -11,30 +12,38 @@ export interface ComposerCallbacks {
   onAttach: () => (files: UploadFile[]) => void;
   onRemoveFile: (index: number) => void;
   onSend: () => void;
-  /** 粘贴或拖入了不支持的图片格式 */
-  onRejectImage: () => void;
+  /** 附件前置快速校验被拒或读取失败 */
+  onRejectFile: (message: string) => void;
   onStop: () => void;
 }
 
-/** 后端（Pillow）能解码的光栅格式 */
-const ALLOWED_IMAGES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"]);
+/** 与后端 media.MAX_FILE_BYTES 对齐的单文件体积硬上限（20 MiB） */
+export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 
-function readImage(file: File): Promise<UploadFile> {
+function readFile(file: File): Promise<UploadFile> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onload = () => resolve({ name: file.name || "image.png", data_url: String(reader.result) });
+    reader.onload = () =>
+      resolve({
+        name: file.name || (file.type.startsWith("image/") || !file.type ? "image.png" : "attachment"),
+        data_url: String(reader.result),
+      });
     reader.onerror = () => reject(reader.error);
     reader.readAsDataURL(file);
   });
+}
+
+function hasDraggedFiles(event: DragEvent): boolean {
+  return Boolean(event.dataTransfer?.types && [...event.dataTransfer.types].includes("Files"));
 }
 
 /** 输入框永不 disabled：内容完全由会话草稿驱动 */
 export function createComposer(callbacks: ComposerCallbacks) {
   const root = el(
     "div",
-    "w-full max-w-180 flex flex-col rounded-2xl border border-foreground/15 focus-within:border-foreground/25 transition-colors"
+    "w-full max-w-180 flex flex-col rounded-2xl border border-foreground/15 focus-within:border-foreground/25 data-[dragover=true]:border-foreground/35 data-[dragover=true]:ring-2 data-[dragover=true]:ring-foreground/15 data-[dragover=true]:bg-sidebar/50 transition-colors"
   );
-  const previews = el("div", "flex flex-wrap gap-2 px-4 pt-3 empty:hidden");
+  const previews = el("div", "flex flex-wrap gap-1.5 px-4 pt-3 empty:hidden");
 
   const textarea = el(
     "textarea",
@@ -44,11 +53,10 @@ export function createComposer(callbacks: ComposerCallbacks) {
 
   const picker = el("input");
   picker.type = "file";
-  picker.accept = [...ALLOWED_IMAGES].join(",");
   picker.multiple = true;
   picker.hidden = true;
 
-  const attachmentButton = iconButton(Paperclip, "添加图片");
+  const attachmentButton = iconButton(Paperclip, "添加附件");
   const roundClass =
     "flex size-8 shrink-0 items-center justify-center rounded-full cursor-pointer transition-colors disabled:cursor-wait disabled:opacity-40";
   const stopButton = el("button", `${roundClass} border border-foreground/15 hover:bg-foreground/5`, icon(Square, "size-3 fill-current"));
@@ -59,12 +67,32 @@ export function createComposer(callbacks: ComposerCallbacks) {
   sendButton.type = "button";
 
   async function attach(list: Iterable<File>) {
-    const all = [...list].filter((file) => file.type.startsWith("image/"));
-    const images = all.filter((file) => ALLOWED_IMAGES.has(file.type));
-    if (images.length < all.length) callbacks.onRejectImage();
-    if (!images.length) return;
+    const accepted: File[] = [];
+    let emptyRejected = false;
+    let tooLargeRejected = false;
+
+    for (const file of list) {
+      if (file.size === 0) {
+        emptyRejected = true;
+        continue;
+      }
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        tooLargeRejected = true;
+        continue;
+      }
+      accepted.push(file);
+    }
+
+    if (emptyRejected) callbacks.onRejectFile("附件不能为空文件");
+    if (tooLargeRejected) callbacks.onRejectFile("附件大小不能超过 20MB");
+    if (!accepted.length) return;
+
     const add = callbacks.onAttach();
-    add(await Promise.all(images.map(readImage)));
+    try {
+      add(await Promise.all(accepted.map(readFile)));
+    } catch {
+      callbacks.onRejectFile("附件读取失败，请重试");
+    }
   }
 
   attachmentButton.addEventListener("click", () => picker.click());
@@ -74,20 +102,47 @@ export function createComposer(callbacks: ComposerCallbacks) {
   });
   textarea.addEventListener("paste", (event) => {
     const files = [...(event.clipboardData?.files ?? [])];
-    // 只有不支持的格式时放行默认行为，同一剪贴板里的文本照常粘贴
-    if (files.some((file) => ALLOWED_IMAGES.has(file.type))) event.preventDefault();
+    if (!files.length) return;
+    event.preventDefault();
     void attach(files);
   });
-  // 拖入文件：拦下浏览器默认的「打开该文件」（会离开页面、丢失草稿）
+
+  // 拖拽热区严格锁定在 composer.root；计数器与 relatedTarget 协同避免子元素进出闪烁
+  let dragDepth = 0;
+  const setDragOver = (active: boolean) => {
+    if (active) root.dataset.dragover = "true";
+    else delete root.dataset.dragover;
+  };
+  root.addEventListener("dragenter", (event) => {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    dragDepth += 1;
+    setDragOver(true);
+  });
   root.addEventListener("dragover", (event) => {
-    if (event.dataTransfer?.types.includes("Files")) event.preventDefault();
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    setDragOver(true);
+  });
+  root.addEventListener("dragleave", (event) => {
+    if (!hasDraggedFiles(event) && !root.dataset.dragover) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    const next = event.relatedTarget as Node | null;
+    if (dragDepth === 0 || (next !== null && !root.contains(next))) {
+      dragDepth = 0;
+      setDragOver(false);
+    }
   });
   root.addEventListener("drop", (event) => {
+    dragDepth = 0;
+    setDragOver(false);
     const files = [...(event.dataTransfer?.files ?? [])];
     if (!files.length) return;
     event.preventDefault();
     void attach(files);
   });
+
   textarea.addEventListener("input", () => callbacks.onInput(textarea.value));
   sendButton.addEventListener("click", () => callbacks.onSend());
   textarea.addEventListener("keydown", (event) => {
@@ -120,18 +175,31 @@ export function createComposer(callbacks: ComposerCallbacks) {
     files = draft.files;
     previews.replaceChildren(
       ...files.map((file, index) => {
-        const img = el("img", "size-14 rounded-lg border border-foreground/10 object-cover");
-        img.src = file.data_url;
-        img.alt = file.name;
+        const badge = el(
+          "span",
+          "inline-flex h-5 shrink-0 items-center justify-center rounded bg-sidebar px-1.5 font-mono text-[10px] font-semibold tracking-wide text-muted-foreground",
+          formatFileBadge(file.name)
+        );
+        badge.dataset.fileBadge = "";
+        const name = el("span", "min-w-0 truncate text-xs text-foreground", file.name);
         const remove = el(
           "button",
-          "absolute -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full border border-foreground/10 bg-background text-muted-foreground cursor-pointer hover:text-foreground",
+          "flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground cursor-pointer transition-colors hover:bg-foreground/10 hover:text-foreground",
           icon(X, "size-3")
         );
         remove.type = "button";
         remove.title = `移除 ${file.name}`;
         remove.addEventListener("click", () => callbacks.onRemoveFile(index));
-        return el("div", "relative", img, remove);
+        const card = el(
+          "div",
+          "inline-flex max-w-60 items-center gap-2 rounded-lg border border-foreground/15 bg-background py-1.5 pl-2.5 pr-1.5",
+          badge,
+          name,
+          remove
+        );
+        card.title = file.name;
+        card.dataset.draftFile = "";
+        return card;
       })
     );
   }

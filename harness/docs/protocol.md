@@ -20,12 +20,12 @@
 
 ### 1.2 静态托管与访问边界
 
-HTTP 请求路径先剥离 `?query` 再做百分号解码，`Content-Type` 取自 `webui.py` 内的显式映射表（不依赖系统注册表，未知后缀为 `application/octet-stream`）。
+HTTP 请求路径先剥离 `?query` 再做百分号解码，所有响应统一携带 `X-Content-Type-Options: nosniff`。前端站点静态资源（`webdist/`）的 `Content-Type` 取自 `webui.py` 内的显式映射表（不依赖系统注册表）；会话附件（`/sessions/{session_id}/assets/{filename}`）则统一复用 `tools/media.py::detect_media()` 按文件二进制魔数精确判定 `Content-Type`：
 
 | 路径 | 映射目标 | 规则 |
 | --- | --- | --- |
 | `/`、`/<file>` | 包内 `webdist/`（`harness/frontend` 的 `npm run build` 产物） | 越出目录或文件不存在回 `404`；`index.html` 未构建时，`/` 与 `/index.html` 回 `200` 构建引导页 |
-| `/sessions/{session_id}/assets/{filename}` | 会话附件目录 | 唯一放行的会话内容；响应带 `Content-Security-Policy: sandbox`，附件中的脚本不会以本站身份执行 |
+| `/sessions/{session_id}/assets/{filename}` | 会话附件目录 | 唯一放行的会话内容。所有合法 UTF-8 文本附件（含 `.html` / `.svg` / `.js` / `.ts` / `.py` / `.md` 等）一律返回 `text/plain; charset=utf-8`（配合 `nosniff`，杜绝同源脚本执行且支持新标签页直接阅读源码）；已识别的五模态二进制媒体（5 种光栅图 `image/*`、`application/pdf`、主流 `audio/*` 与 `video/*`）返回精确 MIME 且**不施加 `Content-Security-Policy: sandbox`**（避免 Chromium 拦截内置 PDFium 阅读器与原生音视频播放器）；未知二进制兜底返回 `application/octet-stream` 并施加 `Content-Security-Policy: sandbox` 与 `Content-Disposition: attachment` |
 | 其余 `/sessions/...` | 无 | `meta.json`、`api_messages.json`、`http_logs/`、`shell_outputs/` 等一律 `403`；目录穿越回 `403` 或 `404` |
 
 ---
@@ -65,7 +65,7 @@ HTTP 请求路径先剥离 `?query` 再做百分号解码，`Content-Type` 取�
 | `rename_session` | 点击左侧会话菜单中的「重命名」并确认新标题 | `session_id`, `title` | `session_renamed` |
 | `delete_session` | 点击左侧会话菜单中的「删除」并确认 | `session_id` | `session_deleted` |
 | `rewind_session` | 点击用户消息旁的 `↩` 撤销此条及之后的对话 | `session_id`, `ui_index` | `session_rewound` |
-| `submit_chat` | 发送消息（含文本或图片附件），**运行中可用** | `session_id`, `content`, `files`, `client_id`（可选，作为队列项 `id`）, `config`（仅新会话首条携带；`config.tools` 经 `validate_tool_names()` 严格 Fail-closed 校验，非法/重复/未知工具名回 `error`）, `title`（可选，仅新会话生效；留空用默认标题） | 新会话首条先回 `session_loaded`（目录无效回 `workspace_error`，配置校验失败回 `error`）；消息入队后广播 `queue_state`，空闲则启动并广播 `running_state`、`messages`、`stream_delta` |
+| `submit_chat` | 发送消息（含文本或五模态附件），**运行中可用** | `session_id`, `content`, `files`（后端经 `save_asset_files()` 统一执行非空、`≤20 MiB`、魔数识别、图片完整性与 PDF 未加密且 `≤10` 页校验，失败回 `error` 且文案以 `附件无法解析: ` 开头供前端草稿回退）, `client_id`（可选，作为队列项 `id`）, `config`（仅新会话首条携带；`config.tools` 经 `validate_tool_names()` 严格 Fail-closed 校验，非法/重复/未知工具名回 `error`）, `title`（可选，仅新会话生效；留空用默认标题） | 新会话首条先回 `session_loaded`（目录无效回 `workspace_error`，配置校验失败回 `error`）；消息入队后广播 `queue_state`，空闲则启动并广播 `running_state`、`messages`、`stream_delta` |
 | `withdraw_queued` | 撤回尚未被吸纳的排队消息 | `session_id`, `item_id` | `queue_withdrawn`（成功时另广播 `queue_state`） |
 | `stop_chat` | 运行中点击 `⏹` 停止按钮 | `session_id` | 调用 `kernel.stop()`，触发 `messages` 与 `running_state` |
 | `continue_chat` | 点击中断提示框的「继续执行 / 点击重试」 | `session_id` | 弹出末尾中断块（或在无中断但队列非空时）启动内核，触发 `running_state`、`messages`、`stream_delta`；停在 `handoff` 且空队列时返回 `error` 提示切换至接力新会话或发新消息追问 |

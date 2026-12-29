@@ -142,13 +142,19 @@ class Handler(BaseHTTPRequestHandler):
                 *[
                     {
                         "id": mid,
-                        "architecture": {"input_modalities": ["text", "image"]},
+                        "architecture": {"input_modalities": ["text", "image", "file", "audio", "video"]},
                         # 标称上限大于实际上游窗口：应以 top_provider 为准
                         "context_length": 1_000_000,
                         "top_provider": {"context_length": CONTEXT_LENGTH},
                     }
                     for mid in ("test/mock-model", "test/sub-model")
                 ],
+                {
+                    "id": "test/text-only-model",
+                    "architecture": {"input_modalities": ["text"]},
+                    "context_length": CONTEXT_LENGTH,
+                    "top_provider": {"context_length": CONTEXT_LENGTH},
+                },
                 {
                     "id": "test/cliff-model",
                     "architecture": {"input_modalities": ["text", "image"]},

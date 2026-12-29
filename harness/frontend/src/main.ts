@@ -50,7 +50,7 @@ const composer = createComposer({
   },
   onRemoveFile: (index) => store.dispatch({ type: "draft_remove_file", key: activeKey(), index }),
   onSend: () => void handleSend(),
-  onRejectImage: () => toast("仅支持 PNG / JPEG / GIF / WEBP / BMP 光栅图片"),
+  onRejectFile: (message) => toast(message),
   onStop: () => actOnActive((session_id) => ({ type: "stop_chat", session_id })),
 });
 
@@ -388,6 +388,16 @@ const socket = createSocket({
 
 window.addEventListener("hashchange", () => select(readHash()));
 window.addEventListener("popstate", () => select(readHash()));
+
+// 全局防误跳守卫：仅阻止拖到 composer 外空白处松手时浏览器默认打开文件离开当前页（空白处不高亮、不接附件）
+const isFileDrag = (event: DragEvent): boolean =>
+  Boolean(event.dataTransfer?.types && [...event.dataTransfer.types].includes("Files"));
+window.addEventListener("dragover", (event) => {
+  if (isFileDrag(event)) event.preventDefault();
+});
+window.addEventListener("drop", (event) => {
+  if (isFileDrag(event)) event.preventDefault();
+});
 
 // 外部改完 agents.yaml 切回网页即热更新
 window.addEventListener("focus", () => {

@@ -494,7 +494,9 @@ def get_model_modalities(model_id: str) -> set[str]:
     if not model_id:
         raise ValueError("模型名称（model）不能为空。")
 
-    if "openrouter.ai" not in get_harness_config()["url"]:
+    # 先读取配置，确保 config.yaml 损坏时立即抛出异常
+    get_harness_config()
+    if not _uses_model_catalog():
         return {"text", "image"}
 
     # 命中缓存不进锁：后台目录拉取（离线时可长达超时上限）不拖慢已知模型的请求

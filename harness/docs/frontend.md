@@ -17,7 +17,7 @@ npx playwright test            # 含浏览器 E2E，需先 npm run build，并�
 
 `npm run build` 直接产出到 `harness/backend/src/ms_harness/webdist/`（不入库），由 `msh` 在同一端口托管并随 wheel 分发；本地从源码打包或使用 `msh` 前需先执行前端构建。
 
-`e2e/app.spec.ts` 是常规全场景验收（关闭自动交接），`e2e/handoff.spec.ts` 是 M9 自动交接与水位圆环全链路验收，`e2e/external-tools.spec.ts` 是 `tools_dir` 外部原生工具勾选、调用执行与通用扳手卡片渲染验收：`harness.ts` 建临时 `MSH_HOME`（支持传入 `toolsDir`）并在空闲端口启动真实后端，模型请求指向 `fake_llm.py`（按消息中的关键词回放剧本，全程离线）。后端经 `msh_stub.py` 启动，仅把模型目录指向假 LLM，以便离线获得 `context_length`、`handoff_limit` 与 `pricing_cliff`。截图输出到仓库根的 `tmp/e2e-screenshots/`。
+`e2e/app.spec.ts` 是常规全场景验收（关闭自动交接），`e2e/handoff.spec.ts` 是 M9 自动交接与水位圆环全链路验收，`e2e/external-tools.spec.ts` 是 `tools_dir` 外部原生工具勾选、调用执行与通用扳手卡片渲染验收，`e2e/multimodal.spec.ts` 是 M2 五模态统一矩形附件卡片、静态托管 MIME/CSP、`>10` 页 PDF 拦截、`composer.root` 拖拽高亮、回溯恢复与纯文本模型降级验收：`harness.ts` 建临时 `MSH_HOME`（支持传入 `toolsDir`）并在空闲端口启动真实后端，模型请求指向 `fake_llm.py`（按消息中的关键词回放剧本，全程离线，内置五模态 `test/mock-model` / `test/sub-model` 与纯文本 `test/text-only-model`）。后端经 `msh_stub.py` 启动，仅把模型目录指向假 LLM，以便离线获得 `input_modalities`、`context_length`、`handoff_limit` 与 `pricing_cliff`。截图输出到仓库根的 `tmp/e2e-screenshots/`。
 
 ## 单向数据流
 
@@ -36,6 +36,7 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 | `adapter.ts` | 存档消息 + 流式草稿 → 视图 `Message[]`，含旧存档兼容 |
 | `main.ts` | 路由、动作发送、一次性回执、State → 视图 |
 | `shell.ts` / `sessions.ts` / `session-settings.ts` / `composer.ts` | 视图；不碰 WebSocket 与 store，互不 import |
+| `file-badge.ts` | 附件后缀徽章提取纯函数 `formatFileBadge()`（供 `composer.ts` 与 `user-bubble.ts` 共用） |
 | `select.ts` | 自定义下拉框（替代原生 `<select>`） |
 | `auto-scroll.ts` | 消息区贴底跟随 |
 | `usage.ts` | 用量格式化与上下文占用派生（纯函数） |
@@ -64,7 +65,7 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 - 草稿合成为末条助手消息尾部的临时 `thought` / `text` / `tool`（`status: "streaming"`）块。
 - **工具调用流式上屏**：`stream_delta{block_type:"tool_call"}` 按 `index` 累积到 `draft.tool_calls`；`messages.draft` 带回尚未转正的调用。工具名一到即出现默认折叠的卡片，标题为扫光的生成期文案（`getDraftingLabel`），摘要由 `messages/partial-json.ts` 从未闭合的 JSON 中提取顶层字段（从不 `JSON.parse`）；展开后参数区显示原文与末尾光标，结果区显示「等待参数生成完毕…」。
 - **原地复用**：同一 `call_id` 从 `streaming` 到终态由 `updateToolBlock` 更新同一个 `<details>`。仅状态变化且用户未操作过时改写 `open`（只有 `running` 默认展开）；参数区滚动位置保留（新内容不够高时由浏览器收紧）。
-- 用户气泡用 Markdown 渲染并保留单换行（`breaks`），复制与回溯仍取原始源码；纯图片消息没有复制按钮。
+- 用户气泡用 Markdown 渲染并保留单换行（`breaks`），复制与回溯仍取原始源码；**所有附件（图片、PDF、音视频、文本代码）零分支统一渲染为紧凑矩形卡片**（彻底移除 `<img>` 缩略图特例）：在文字气泡上方横向自动折行排列，每张卡片为 `<a href={asset.url} target="_blank" rel="noopener noreferrer" data-user-asset>`（等宽大写后缀徽章 `formatFileBadge()` + 单行省略号截断原始文件名），点击即调用浏览器原生能力查看/播放；纯附件无文字时不建空文字气泡、不显示文字复制按钮，保留回溯按钮。
 - 用户气泡与 System Prompt 关闭公式解析（`math: false`），裸 `$` 变量原样显示；回复与思考块支持 LaTeX。
 - 工具块仅 `running` 默认展开；`failed` 折叠显示红色标题。
 - **`skill` 工具块**使用 `Puzzle` 图标、`查阅技能` 动词及 `正在准备查阅技能` 生成期文案，摘要优先展示 `name`，当同时传入 `path` 时展示 `name · path`（空参或纯空白时回退为空串，不显示残缺字符）。
@@ -80,9 +81,9 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 
 ## 对话运行链路
 
-- **草稿**（`drafts.ts` + store）：按 `#draft` / `sessionId` 在内存中隔离文本与图片；服务端快照、增量从不改写。输入框永不 `disabled`，运行中发送即入队，并可 `stop_chat`。
+- **草稿**（`drafts.ts` + store）：按 `#draft` / `sessionId` 在内存中隔离文本与待发附件；服务端快照、增量从不改写。输入框待发附件统一渲染为与气泡同款的紧凑矩形卡片 `[data-draft-file]`（`[大写后缀徽章 + 文件名 + ✕]`，无 `<img>` 缩略图）。输入框永不 `disabled`，运行中发送即入队，并可 `stop_chat`。
 - **发送键**：`Enter` 发送，`Shift+Enter` 换行；输入法组字中的回车忽略。
-- **附件**：选择、粘贴或拖入图片，以 `files: [{name, data_url}]` 提交。仅 PNG / JPEG / GIF / WEBP / BMP，其他 `image/*` 拒绝并提示。
+- **全格式附件、拖拽热区与防误跳**：`<input type="file" multiple>` 无 `accept` 限制，支持选择、剪贴板粘贴（无命名截图兜底 `image.png`，纯文本粘贴正常放行）或拖入任意支持格式文件，以 `files: [{name, data_url}]` 提交。前端快速前置校验拦截空文件（`"附件不能为空文件"`）与超大文件（`> 20 MiB`，`"附件大小不能超过 20MB"`，阈值同源对齐 Google Gemini CLI / OpenCode `20 MiB` 上限）；其余文件交由后端权威魔数识别、图片完整性及 PDF `≤10` 页（对齐 Anthropic Claude Code `Read`）校验，被拒时经 `rejectSubmit`（匹配 `"附件"`）自动退回草稿并 Toast 具体原因。拖拽热区严格锁定在 `composer.root`（悬停激活 `data-dragover="true"` 边框高亮环，移出或放下即复位，绝不耦合设置页等其他视图）；`window` 层对含 `Files` 的 `dragover` / `drop` 执行被动 `preventDefault()` 防止热区外松手导致浏览器导航离开当前页。
 - **待确认发送**：`pending` 保留至 `client_id` 出现在队列或 `messages`。`error{request_type:"submit_chat"}` 退回草稿；断线后以重连快照对账，未见到则退回。`#draft` 在新建回执（`session_loaded`）后才清空。
 - **排队托盘**（`queue-tray.ts`）：`withdraw_queued{session_id,item_id}`，撤回内容与附件追加回草稿。附件读回完成前按发送，会等齐后再提交；读取失败则保留草稿。
 - **继续 / 回溯**：`continue_chat{session_id}`；`rewind_session{session_id,ui_index}`（`ui_index` 为 user 条目下标，两段式确认，运行中禁用），回执携带 `content`、`assets` 与回滚后的 `meta`；只有发起标签页收到非空的 `content` / `assets` 并追加回草稿，旁观标签页仅同步历史。连接未就绪时所有操作直接拒绝，不缓存重发。
