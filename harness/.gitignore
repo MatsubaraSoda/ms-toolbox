@@ -1,0 +1,23 @@
+# Build & temporary directories
+build/
+tmp/
+
+# Python-generated files & caches
+__pycache__/
+*.py[oc]
+dist/
+wheels/
+*.egg-info
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+
+# Virtual environments
+.venv
+
+# Local IDE overrides
+.vscode/
+
+# Frontend bundled static assets embedded in backend
+/backend/src/ms_harness/webdist/
