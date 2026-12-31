@@ -13,6 +13,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from .config import ConfigError, get_client, load_environment
 from .deepseek import DeepSeekAPIError
+from .tavily import TavilyAPIError
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,13 @@ def _raise_deepseek_tool_error(exc: DeepSeekAPIError) -> NoReturn:
     raise ToolError(str(exc)) from exc
 
 
+def _raise_tavily_tool_error(exc: TavilyAPIError) -> NoReturn:
+    logger.warning("Tavily HTTP/quota error: status=%s", exc.status_code)
+    # 与 DeepSeek 一致：透传 tavily.py 的官方错误文案（或明确标注的自定义汇总文案），
+    # 不套“暂时失败”外壳，避免额度耗尽/鉴权失败被误读为可立即重试。
+    raise ToolError(str(exc)) from exc
+
+
 @mcp.tool()
 def web_search(query: str) -> str:
     """搜索互联网，返回相关网页的标题、链接与短摘要（JSON 数组，默认 5 条）。
@@ -66,6 +74,8 @@ def web_search(query: str) -> str:
         items = client.search(query, api_key)
     except DeepSeekAPIError as exc:
         _raise_deepseek_tool_error(exc)
+    except TavilyAPIError as exc:
+        _raise_tavily_tool_error(exc)
     except (requests.RequestException, RuntimeError, ValueError) as exc:
         raise _friendly_upstream_error("网页搜索", exc) from exc
     return json.dumps(items, ensure_ascii=False)
@@ -91,6 +101,8 @@ def web_fetch(url: str) -> str:
         content = client.fetch(url, api_key)
     except DeepSeekAPIError as exc:
         _raise_deepseek_tool_error(exc)
+    except TavilyAPIError as exc:
+        _raise_tavily_tool_error(exc)
     except (requests.RequestException, RuntimeError, ValueError) as exc:
         raise _friendly_upstream_error("网页抓取", exc) from exc
 
@@ -104,7 +116,7 @@ def web_fetch(url: str) -> str:
 
 
 # 文案归属补充说明（对照 MCP Python SDK 2.4.1）：
-# 1. 工具内部主动抛出的 ToolError：核心文本来自 config.py / deepseek.py / server.py；
+# 1. 工具内部主动抛出的 ToolError：核心文本来自 config.py / deepseek.py / tavily.py / server.py；
 #    MCP SDK 会在外层自动加上前缀 `Error executing tool <工具名>: `，再封装为 isError=true。
 # 2. MCP SDK 自身还会为「未知工具名、入参 Schema 校验失败」生成标准错误文本，并在 stderr 记录日志。
 # 3. 未预期的代码崩溃由 MCP SDK 统一替换为通用错误提示，原始堆栈只记录在服务端日志中。
