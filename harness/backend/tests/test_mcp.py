@@ -25,7 +25,7 @@ from ms_harness.tools import (
     validate_mcp_servers,
     validate_tool_names,
 )
-from ms_harness.tools.mcp import get_active_mcp_sessions
+from ms_harness.tools.mcp import call_mcp_tool, get_active_mcp_sessions
 from ms_harness.tools.subagent import create_subagent_tool
 from ms_harness.tools.utils import ERROR_PREFIX, ToolError
 
@@ -169,6 +169,8 @@ for raw_line in sys.stdin:
                 "count": counter,
                 "pid": os.getpid(),
                 "token": token_val,
+                "auth": os.environ.get("MCP_AUTH", ""),
+                "openrouter_key": os.environ.get("OPENROUTER_API_KEY"),
                 "cwd": os.getcwd(),
             }
             send({
@@ -798,3 +800,90 @@ def test_webui_protocol_mcp_servers_agents_preset_and_hot_reload(
     )
     with pytest.raises(RuntimeError, match="mcp 不是列表"):
         config.get_agents()
+
+
+def test_mcp_server_env_var_expansion_priority_isolation_and_fail_closed(
+    isolated_msh_home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    script = _write_fake_server(tmp_path)
+    # 确保宿主环境变量中不存在 OPENROUTER_API_KEY，且设置同名冲突变量验证 .env 优先
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("SHARED_SECRET", "from-os-env")
+    monkeypatch.setenv("OS_ONLY_TOKEN", "os-only-val")
+    monkeypatch.setenv("EMPTY_IN_DOTENV", "fallback-os-val")
+    monkeypatch.delenv("MISSING_SECRET", raising=False)
+
+    (isolated_msh_home / ".env").write_text(
+        "OPENROUTER_API_KEY=sk-top-secret-do-not-leak\n"
+        "SHARED_SECRET=from-dotenv\n"
+        "EMPTY_IN_DOTENV=\n",
+        encoding="utf-8",
+    )
+
+    mcp_json = _write_mcp_json(
+        isolated_msh_home,
+        {
+            "demo": {
+                "command": sys.executable,
+                "args": ["-u", str(script)],
+                "env": {
+                    "MCP_TOKEN": "${SHARED_SECRET}",
+                    "MCP_AUTH": "Bearer ${OS_ONLY_TOKEN}:${EMPTY_IN_DOTENV}",
+                },
+            }
+        },
+    )
+
+    async def verify_expanded_and_isolated():
+        try:
+            raw = await call_mcp_tool("sess-env", "demo", "counter_inc", {"step": 1})
+            payload = json.loads(raw)
+            # .env 优先于 os.environ
+            assert payload["token"] == "from-dotenv"
+            # .env 未定义或留空占位时回退 os.environ，支持多占位符拼接
+            assert payload["auth"] == "Bearer os-only-val:fallback-os-val"
+            # 未在 server.env 中显式引用的 .env 密钥绝不注入给 MCP 子进程
+            assert payload["openrouter_key"] is None
+        finally:
+            await close_all_mcp_sessions()
+
+    asyncio.run(verify_expanded_and_isolated())
+
+    # 引用的环境变量在 .env 与 os.environ 均未定义时 Fail-closed 抛清晰 ValueError
+    _write_mcp_json(
+        isolated_msh_home,
+        {
+            "demo": {
+                "command": sys.executable,
+                "args": ["-u", str(script)],
+                "env": {
+                    "MCP_TOKEN": "${MISSING_SECRET}",
+                },
+            }
+        },
+    )
+    _bump_mtime(mcp_json)
+    clear_mcp_cache()
+    with pytest.raises(ValueError, match="MISSING_SECRET"):
+        discover_mcp_servers()
+
+    # .env 仅留空占位且 os.environ 未定义时同样 Fail-closed
+    monkeypatch.delenv("EMPTY_IN_DOTENV", raising=False)
+    _write_mcp_json(
+        isolated_msh_home,
+        {
+            "demo": {
+                "command": sys.executable,
+                "args": ["-u", str(script)],
+                "env": {
+                    "MCP_TOKEN": "${EMPTY_IN_DOTENV}",
+                },
+            }
+        },
+    )
+    _bump_mtime(mcp_json)
+    clear_mcp_cache()
+    with pytest.raises(ValueError, match="EMPTY_IN_DOTENV"):
+        discover_mcp_servers()

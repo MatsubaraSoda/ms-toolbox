@@ -7,7 +7,7 @@ import type {
   AgentPreset,
   Effort,
   EffortLevel,
-  ExternalToolInfo,
+  McpServerInfo,
   SessionConfig,
   SessionMeta,
 } from "./protocol";
@@ -67,6 +67,7 @@ export function createSessionSettings({
   let isLocked = false;
   /** 勾选状态独立于复选框，工具清单重建时不丢 */
   let selectedTools: string[] = [];
+  let selectedMcp: string[] = [];
   // 当前对话设置容器
   // 栅格按面板实际宽度（容器查询）而非视口换列：侧栏占去了 260px
   const root = el("section", "@container w-full max-w-180 h-fit flex flex-col gap-4 py-5 px-4");
@@ -155,25 +156,19 @@ export function createSessionSettings({
     providerInput
   );
 
-  // 工具选择区：内置 6 工具 + 可选外部原生工具（来自 tools_dir）
+  const OPTION_CARD_CLASS =
+    "group flex min-h-9 min-w-0 items-center gap-2 rounded-lg border border-foreground/10 bg-background px-2.5 text-sm text-foreground cursor-pointer transition-colors hover:border-foreground/20 hover:bg-foreground/5 has-checked:border-foreground/20 has-checked:bg-foreground/10 has-disabled:cursor-not-allowed has-disabled:border-foreground/5 has-disabled:bg-foreground/5 has-disabled:text-foreground/60 has-disabled:hover:border-foreground/5 has-disabled:hover:bg-foreground/5 has-disabled:has-checked:border-foreground/15 has-disabled:has-checked:bg-foreground/10 has-disabled:has-checked:text-foreground/85";
+
+  // 工具选择区：仅包含 6 个内置原语
   const toolsFieldset = el(
     "fieldset",
     "shrink-0 flex min-w-0 flex-col gap-2",
     el("legend", `mb-1.5 ${LABEL_TEXT_CLASS}`, "tools")
   );
   const toolsGrid = el("div", "grid grid-cols-2 sm:grid-cols-4 gap-1.5");
-  const externalToolsGrid = el("div", "grid grid-cols-2 sm:grid-cols-4 gap-1.5");
-  const externalToolsSection = el(
-    "div",
-    FIELD_CLASS,
-    el("span", LABEL_TEXT_CLASS, "external_tools"),
-    externalToolsGrid
-  );
-  externalToolsSection.dataset.externalToolsSection = "";
-  externalToolsSection.hidden = true;
   let toolCheckboxes: HTMLInputElement[] = [];
 
-  function createToolOption(tool: string, description?: string) {
+  function createToolOption(tool: string) {
     const toolInput = el("input", "size-4 shrink-0 accent-foreground");
     toolInput.type = "checkbox";
     toolInput.name = "tools";
@@ -187,17 +182,7 @@ export function createSessionSettings({
     });
     toolCheckboxes.push(toolInput);
 
-    const option = el(
-      "label",
-      "flex min-h-9 min-w-0 items-center gap-2 rounded-lg border border-foreground/10 bg-background px-2.5 text-sm text-foreground cursor-pointer transition-colors hover:border-foreground/20 hover:bg-foreground/5 has-checked:border-foreground/20 has-checked:bg-foreground/10 has-disabled:cursor-not-allowed has-disabled:border-foreground/5 has-disabled:bg-foreground/5 has-disabled:text-foreground/60 has-disabled:hover:border-foreground/5 has-disabled:hover:bg-foreground/5 has-disabled:has-checked:border-foreground/15 has-disabled:has-checked:bg-foreground/10 has-disabled:has-checked:text-foreground/85",
-      toolInput,
-      el("span", "min-w-0 truncate", tool)
-    );
-    if (description) {
-      option.title = description;
-      option.dataset.externalTool = tool;
-    }
-    return option;
+    return el("label", OPTION_CARD_CLASS, toolInput, el("span", "min-w-0 truncate", tool));
   }
 
   function setSelectedTools(tools: string[]) {
@@ -205,17 +190,67 @@ export function createSessionSettings({
     for (const box of toolCheckboxes) box.checked = selectedTools.includes(box.value);
   }
 
-  function setTools(tools: string[], externalTools: ExternalToolInfo[] = []) {
+  function setTools(tools: string[]) {
     toolCheckboxes = [];
     toolsGrid.replaceChildren(...(tools.length ? tools : DEFAULT_TOOLS).map((tool) => createToolOption(tool)));
-    if (externalTools.length > 0) {
-      externalToolsSection.hidden = false;
-      externalToolsGrid.replaceChildren(
-        ...externalTools.map((ext) => createToolOption(ext.name, ext.description || ext.name))
-      );
+  }
+
+  // MCP 选择区：4 列同构平铺 Server 卡片（无配置时整体隐藏）
+  const mcpFieldset = el(
+    "fieldset",
+    "shrink-0 flex min-w-0 flex-col gap-2",
+    el("legend", `mb-1.5 ${LABEL_TEXT_CLASS}`, "mcp")
+  );
+  mcpFieldset.dataset.mcpSection = "";
+  mcpFieldset.hidden = true;
+  const mcpGrid = el("div", "grid grid-cols-2 sm:grid-cols-4 gap-1.5");
+  let mcpCheckboxes: HTMLInputElement[] = [];
+
+  function createMcpOption(server: McpServerInfo) {
+    const mcpInput = el("input", "size-4 shrink-0 accent-foreground");
+    mcpInput.type = "checkbox";
+    mcpInput.name = "mcp";
+    mcpInput.value = server.name;
+    mcpInput.checked = selectedMcp.includes(server.name);
+    mcpInput.addEventListener("input", () => {
+      const next = selectedMcp.filter((name) => name !== server.name);
+      if (mcpInput.checked) next.push(server.name);
+      setSelectedMcp(next);
+    });
+    mcpCheckboxes.push(mcpInput);
+
+    const countBadge = el(
+      "span",
+      "inline-flex h-4.5 min-w-5.5 shrink-0 items-center justify-center rounded-full bg-foreground/5 px-1.5 font-mono text-[11px] leading-none text-muted-foreground transition-colors group-has-checked:bg-foreground/10 group-has-checked:text-foreground/75 group-has-disabled:opacity-75",
+      String(server.tool_count)
+    );
+    countBadge.setAttribute("aria-hidden", "true");
+    countBadge.dataset.mcpToolCount = String(server.tool_count);
+
+    const option = el(
+      "label",
+      OPTION_CARD_CLASS,
+      mcpInput,
+      el("span", "min-w-0 flex-1 truncate", server.name),
+      countBadge
+    );
+    option.dataset.mcpServer = server.name;
+    return option;
+  }
+
+  function setSelectedMcp(mcp: string[]) {
+    selectedMcp = normalizeTools(mcp);
+    for (const box of mcpCheckboxes) box.checked = selectedMcp.includes(box.value);
+  }
+
+  function setMcpServers(servers: McpServerInfo[]) {
+    mcpCheckboxes = [];
+    if (servers.length > 0) {
+      mcpFieldset.hidden = false;
+      mcpGrid.replaceChildren(...servers.map((server) => createMcpOption(server)));
     } else {
-      externalToolsSection.hidden = true;
-      externalToolsGrid.replaceChildren();
+      mcpFieldset.hidden = true;
+      mcpGrid.replaceChildren();
     }
   }
 
@@ -227,7 +262,8 @@ export function createSessionSettings({
     agentSelect.value = agents.some((agent) => agent.name === selected) ? selected : (agents[0]?.name ?? "");
     syncUI();
   }
-  toolsFieldset.append(toolsGrid, externalToolsSection);
+  toolsFieldset.append(toolsGrid);
+  mcpFieldset.append(mcpGrid);
 
   // 系统提示词
   const systemPromptTextarea = el(
@@ -245,6 +281,7 @@ export function createSessionSettings({
     el("div", "shrink-0 grid min-w-0 gap-3 @lg:grid-cols-[2fr_1.5fr_1fr]", modelField, providerField, effortField),
     workspaceDirField,
     toolsFieldset,
+    mcpFieldset,
     systemPromptField
   );
   root.append(sessionSettingsTitle, sessionSettingsPreset, sessionSettingsConfig);
@@ -258,6 +295,7 @@ export function createSessionSettings({
     setValue(providerInput, config.provider ?? "");
     setValue(systemPromptTextarea, config.system_prompt ?? "");
     setSelectedTools(config.tools ?? []);
+    setSelectedMcp(config.mcp ?? []);
   }
 
   let effortOptionsMode: "legacy" | "standard" | "" = "";
@@ -279,6 +317,7 @@ export function createSessionSettings({
       model: modelInput.value,
       provider: providerInput.value,
       tools: [...selectedTools],
+      mcp: [...selectedMcp],
       system_prompt: systemPromptTextarea.value,
     };
   }
@@ -384,11 +423,13 @@ export function createSessionSettings({
   });
 
   setTools([]);
+  setMcpServers([]);
   syncUI();
 
   return {
     root,
     setTools,
+    setMcpServers,
     setAgents,
     setupNew,
     setupSaved,

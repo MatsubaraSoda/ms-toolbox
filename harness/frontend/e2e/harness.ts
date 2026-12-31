@@ -31,9 +31,11 @@ function freePort(): Promise<number> {
 
 /** 启动子进程并等待 stdout 匹配 */
 function launch(args: string[], env: NodeJS.ProcessEnv, ready: RegExp) {
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, ...env, PYTHONUNBUFFERED: "1", PYTHONUTF8: "1" };
+  delete childEnv.OPENROUTER_API_KEY;
   const child = spawn("uv", args, {
     cwd: BACKEND_DIR,
-    env: { ...process.env, ...env, PYTHONUNBUFFERED: "1", PYTHONUTF8: "1" },
+    env: childEnv,
     // POSIX 下独立进程组，便于整组终止
     detached: process.platform !== "win32",
   });
@@ -68,9 +70,18 @@ function killTree(child: ChildProcess): void {
   }
 }
 
+export interface McpServerSpec {
+  command: string;
+  args?: string[];
+  env?: Record<string, string>;
+  cwd?: string;
+}
+
 export interface HarnessOptions {
   handoffTokens?: number;
-  toolsDir?: string;
+  mcpServers?: Record<string, McpServerSpec>;
+  envVars?: Record<string, string>;
+  agentsYaml?: (workspace: string) => string[];
 }
 
 export async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
@@ -87,30 +98,46 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
 
   const write = (name: string, lines: string[]) =>
     fs.writeFileSync(path.join(home, name), lines.join("\n") + "\n");
+  const envLines = ["OPENROUTER_API_KEY=sk-e2e"];
+  if (options.envVars) {
+    for (const [k, v] of Object.entries(options.envVars)) {
+      envLines.push(`${k}=${v}`);
+    }
+  }
+  write(".env", envLines);
+
   const configLines = [
     `port: ${port}`,
     "max_steps: 5",
     "stream: true",
-    "api_key: sk-e2e",
     `url: ${llm}/api/v1/chat/completions`,
   ];
   if (options.handoffTokens !== undefined) {
     configLines.push(`handoff_tokens: ${options.handoffTokens}`);
   }
-  if (options.toolsDir !== undefined) {
-    configLines.push(`tools_dir: '${options.toolsDir}'`);
-  }
   write("config.yaml", configLines);
-  write("agents.yaml", [
-    "- name: 通用助手",
-    "  model: test/mock-model",
-    `  workspace_dir: '${workspace}'`,
-    "  tools: [read, shell, subagent]",
-    "  system_prompt: 你是端到端验收助手。",
-    "- name: 精简预设",
-    "  tools: [write, read]",
-    "  system_prompt: 你在精简模式下工作。",
-  ]);
+  if (options.mcpServers) {
+    fs.writeFileSync(
+      path.join(home, "mcp.json"),
+      JSON.stringify({ mcpServers: options.mcpServers }, null, 2) + "\n",
+      "utf-8"
+    );
+  }
+  write(
+    "agents.yaml",
+    options.agentsYaml
+      ? options.agentsYaml(workspace)
+      : [
+          "- name: 通用助手",
+          "  model: test/mock-model",
+          `  workspace_dir: '${workspace}'`,
+          "  tools: [read, shell, subagent]",
+          "  system_prompt: 你是端到端验收助手。",
+          "- name: 精简预设",
+          "  tools: [write, read]",
+          "  system_prompt: 你在精简模式下工作。",
+        ]
+  );
   write("subagents.yaml", ["- model: test/sub-model"]);
 
   let server: ChildProcess;

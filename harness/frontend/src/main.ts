@@ -139,8 +139,9 @@ function render(state: State): void {
     sessions.render(state.sessions, state.activeId, state.running);
   }
   if (!prev || prev.sessions !== state.sessions) sessionMessages.setSessions(state.sessions);
-  if (!prev || prev.tools !== state.tools || prev.externalTools !== state.externalTools) {
-    sessionSettings.setTools(state.tools, state.externalTools);
+  if (!prev || prev.tools !== state.tools) sessionSettings.setTools(state.tools);
+  if (!prev || prev.mcpServers !== state.mcpServers) {
+    sessionSettings.setMcpServers(state.mcpServers);
   }
   if (!prev || prev.agents !== state.agents) sessionSettings.setAgents(state.agents);
 

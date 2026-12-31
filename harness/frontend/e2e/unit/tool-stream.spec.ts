@@ -76,7 +76,7 @@ test("其他工具的摘要字段与通用外部工具兜底", () => {
   expect(getDraftingLabel(drafting("ext_custom", ""))).toBe("正在准备调用 ext_custom");
 });
 
-const meta = { id: "a", title: "A", effort: "" as const, workspace_dir: ".", model: "m", provider: "", tools: [], system_prompt: "" };
+const meta = { id: "a", title: "A", effort: "" as const, workspace_dir: ".", model: "m", provider: "", tools: [], mcp: [], system_prompt: "" };
 const loaded: ServerMessage = {
   type: "session_loaded", session_id: "a", meta, sessions: [{ id: "a", title: "A" }], queue: [], context_length: null,
   messages: [{ role: "assistant", blocks: [] }], draft: null, draft_seq: 0, retry: null,

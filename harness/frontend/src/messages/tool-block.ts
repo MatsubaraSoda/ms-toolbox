@@ -103,11 +103,12 @@ function isManualLookup({ args }: ToolBlock): boolean {
     workspace_dir,
     system_prompt,
     tools,
+    mcp,
     run_in_background,
   } = args;
   return (
     !prompt && !session_id && !title && !model && !effort && !workspace_dir && !run_in_background &&
-    system_prompt == null && !(Array.isArray(tools) && tools.length)
+    system_prompt == null && !(Array.isArray(tools) && tools.length) && !(Array.isArray(mcp) && mcp.length)
   );
 }
 

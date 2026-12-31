@@ -12,6 +12,7 @@ const meta = {
   model: "m",
   provider: "",
   tools: [],
+  mcp: [],
   system_prompt: "",
 };
 

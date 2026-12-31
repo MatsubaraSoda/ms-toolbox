@@ -349,12 +349,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._streamed_tool_calls(stream[1])
                 finish = "tool_calls"
-        elif "[ext]" in prompt:
+        elif "[mcp]" in prompt:
             if after_tool:
-                self._stream("content", "外部工具调用与异常兜底均已完成。")
+                self._stream("content", "MCP 工具调用与异常兜底均已完成。")
             else:
-                self._tool_call("call_ext_ok", "ext_lookup", {"keyword": "agentskills"}, index=0)
-                self._tool_call("call_ext_err", "ext_boom", {"reason": "上游限流"}, index=1)
+                self._tool_call("call_mcp_ok", "web__web_search", {"query": "agentskills"}, index=0)
+                self._tool_call("call_mcp_err", "web__web_fail", {"reason": "上游限流"}, index=1)
                 finish = "tool_calls"
         elif "[dollar]" in prompt:
             if after_tool:

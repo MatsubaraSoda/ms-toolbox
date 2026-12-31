@@ -99,7 +99,7 @@ test("窗口未知或旧存档无用量时隐藏，空会话显示 0%", () => {
 test("usage、context_length 与 handoff 元数据变更触发新引用", () => {
   const meta = {
     id: "a", title: "A", effort: "" as const, workspace_dir: ".", model: "m",
-    provider: "", tools: [], system_prompt: "",
+    provider: "", tools: [], mcp: [], system_prompt: "",
   };
   const snapshot = (value: TurnUsage): Extract<ServerMessage, { type: "messages" }> => ({
     type: "messages", session_id: "a", data: [turn(value)], sessions: [],

@@ -6,7 +6,7 @@ import { createSocket } from "../../src/ws";
 
 const meta: SessionMeta = {
   id: "a", title: "A", effort: "low", baseline_effort: "high",
-  workspace_dir: ".", model: "m", provider: "", tools: [], system_prompt: "",
+  workspace_dir: ".", model: "m", provider: "", tools: [], mcp: [], system_prompt: "",
 };
 const history: StoredMessage[] = [
   { role: "user", content: "hi" },

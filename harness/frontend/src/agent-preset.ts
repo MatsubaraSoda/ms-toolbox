@@ -19,10 +19,11 @@ export const EMPTY_CONFIG: SessionConfig = {
   model: "",
   provider: "",
   tools: [],
+  mcp: [],
   system_prompt: "",
 };
 
-const PRESET_KEYS = ["effort", "workspace_dir", "model", "provider", "system_prompt", "tools"] as const;
+const PRESET_KEYS = ["effort", "workspace_dir", "model", "provider", "system_prompt", "tools", "mcp"] as const;
 
 export interface EffortRule {
   /** 历史旧存档（baseline_effort === ""）：effort 永久锁定 */
@@ -54,7 +55,11 @@ export function applyPreset(
     next[key] = preset[key];
   }
   const result = next as unknown as SessionConfig;
-  return { ...result, tools: normalizeTools(result.tools) };
+  return {
+    ...result,
+    tools: normalizeTools(result.tools ?? []),
+    mcp: normalizeTools(result.mcp ?? []),
+  };
 }
 
 /** 新建对话的初始配置：套用第一项预设 */

@@ -26,7 +26,9 @@ import subprocess
 import threading
 import weakref
 
-from ms_harness.config import get_mcp_json_path
+from dotenv import dotenv_values
+
+from ms_harness.config import get_env_file, get_mcp_json_path
 from ms_harness.tools.shell import IS_WIN, kill_process_tree
 
 PROTOCOL_VERSION = "2025-03-26"
@@ -36,6 +38,7 @@ DISCOVERY_TIMEOUT = 15.0
 CALL_TIMEOUT = 60.0
 
 _SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _STDERR_MAX_LINES = 30
 
 _discovery_lock = threading.RLock()
@@ -190,6 +193,46 @@ def _resolve_command(command: str) -> str:
     return command
 
 
+def _resolve_server_env(server_name: str, raw_env: dict[str, str]) -> dict[str, str]:
+    """按 Claude Code .mcp.json 规范展开 server.env 值中的 ${VAR_NAME}。
+
+    优先从 MSH_HOME/.env（dotenv_values）按名查找非空值，未命中时回退 os.environ；
+    均未定义则 Fail-closed 抛出 ValueError。未显式引用的 .env 密钥绝不注入子进程。
+    """
+    if not raw_env:
+        return {}
+
+    dotenv_vals: dict[str, str | None] | None = None
+    env_file = get_env_file()
+
+    def _lookup(var_name: str, env_key: str) -> str:
+        nonlocal dotenv_vals
+        if dotenv_vals is None:
+            dotenv_vals = (
+                dotenv_values(env_file, encoding="utf-8")
+                if env_file.is_file()
+                else {}
+            )
+        val = dotenv_vals.get(var_name)
+        if val is not None and val != "":
+            return val
+        os_val = os.environ.get(var_name)
+        if os_val is not None:
+            return os_val
+        raise ValueError(
+            f"MCP Server '{server_name}' 的 env.{env_key} 引用了未定义的环境变量 "
+            f"'${{{var_name}}}'，请在 {env_file} 或系统环境变量中配置 {var_name}。"
+        )
+
+    resolved: dict[str, str] = {}
+    for key, value in raw_env.items():
+        if "${" in value:
+            resolved[key] = _ENV_VAR_RE.sub(lambda m: _lookup(m.group(1), key), value)
+        else:
+            resolved[key] = value
+    return resolved
+
+
 class McpStdioProcess:
     """单个 MCP stdio 子进程的纯标准库 JSON-RPC 2.0 传输封装。"""
 
@@ -203,7 +246,8 @@ class McpStdioProcess:
         self._closed = False
         self._stderr_lines: deque[str] = deque(maxlen=_STDERR_MAX_LINES)
 
-        env = {**os.environ, **config.env}
+        resolved_env = _resolve_server_env(config.name, config.env)
+        env = {**os.environ, **resolved_env}
         popen_kwargs: dict = (
             {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
             if IS_WIN
