@@ -1,0 +1,19 @@
+[project]
+name = "web-mcp"
+version = "0.1.0"
+authors = [
+    { name = "MatsubaraSoda", email = "matsubarasoda@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "mcp>=2.4.1,<3",
+    "python-dotenv>=1.2.5",
+    "requests>=2.34.2",
+]
+
+[project.scripts]
+web-mcp = "web_mcp.server:main"
+
+[build-system]
+requires = ["uv_build>=0.12.6,<0.13.0"]
+build-backend = "uv_build"
