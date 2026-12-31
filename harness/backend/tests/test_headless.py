@@ -65,7 +65,7 @@ def test_default_max_steps_is_zero_and_blank_falls_back_to_zero(
 
     # 显式留空 max_steps: 同样视为 0（不限步数），可连续执行 6 步而不触发 max_steps
     (isolated_msh_home / "config.yaml").write_text(
-        "port: 8000\nmax_steps:\nstream: false\napi_key: test\n"
+        "port: 8000\nmax_steps:\nstream: false\n"
         "url: http://127.0.0.1:9/v1/chat/completions\n",
         encoding="utf-8",
     )

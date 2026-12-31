@@ -341,6 +341,7 @@ def create_handoff_session(source: Session, summary_md: str) -> Session:
         "provider": source_meta.get("provider", ""),
         "effort": cloned_effort,
         "tools": list(source_meta.get("tools") or []),
+        "mcp": list(source_meta.get("mcp") or []),
         "system_prompt": source_meta.get("system_prompt", ""),
     }
 

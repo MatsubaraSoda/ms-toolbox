@@ -12,7 +12,11 @@ from ruamel.yaml import YAML
 from ms_harness import kernel
 from ms_harness.config import DEFAULT_EFFORT, VALID_EFFORTS, get_harness_config
 from ms_harness.session import Session
-from ms_harness.tools import validate_tool_names
+from ms_harness.tools import (
+    close_all_mcp_sessions,
+    validate_mcp_servers,
+    validate_tool_names,
+)
 from ms_harness.tools.subagent import (
     _find_session_id,
     _is_finished,
@@ -30,6 +34,7 @@ ALLOWED_TASK_KEYS = (
     "effort",
     "workspace_dir",
     "tools",
+    "mcp",
     "system_prompt",
     "title",
     "status_only",
@@ -106,6 +111,13 @@ def _normalize_tools(raw_tools: object) -> list[str]:
         raise _TaskError(str(e)) from None
 
 
+def _normalize_mcp(raw_mcp: object) -> list[str]:
+    try:
+        return validate_mcp_servers(raw_mcp)
+    except (ValueError, RuntimeError, OSError) as e:
+        raise _TaskError(str(e)) from None
+
+
 def _resolve_workspace_dir(raw_ws: str | None, *, default_cwd: bool) -> str:
     if raw_ws is None or raw_ws == "":
         if not default_cwd:
@@ -142,6 +154,8 @@ def _parse_task(raw: dict) -> dict:
         fields["workspace_dir"] = raw["workspace_dir"].strip()
     if raw.get("tools") is not None:
         fields["tools"] = _normalize_tools(raw["tools"])
+    if raw.get("mcp") is not None:
+        fields["mcp"] = _normalize_mcp(raw["mcp"])
     if raw.get("system_prompt") is not None:
         fields["system_prompt"] = raw["system_prompt"]
     if raw.get("title") is not None:
@@ -166,6 +180,13 @@ def _validate_effort_lock(session: Session, target_effort: str) -> None:
 
 
 async def _execute_task(task: dict) -> str:
+    try:
+        return await _execute_task_inner(task)
+    finally:
+        await close_all_mcp_sessions()
+
+
+async def _execute_task_inner(task: dict) -> str:
     session_id = task["session_id"]
     prompt = task["prompt"]
     has_prompt = bool(prompt.strip())
@@ -194,6 +215,7 @@ async def _execute_task(task: dict) -> str:
             "provider": fields.get("provider", ""),
             "effort": fields.get("effort", DEFAULT_EFFORT),
             "tools": list(fields.get("tools", [])),
+            "mcp": list(fields.get("mcp", [])),
             "system_prompt": fields.get("system_prompt", ""),
         }
         session = Session.create(cfg, title=fields.get("title", ""))
@@ -232,6 +254,8 @@ async def _execute_task(task: dict) -> str:
         updates["effort"] = fields["effort"]
     if "tools" in fields:
         updates["tools"] = list(fields["tools"])
+    if "mcp" in fields:
+        updates["mcp"] = list(fields["mcp"])
     if "system_prompt" in fields:
         updates["system_prompt"] = fields["system_prompt"]
     if fields.get("title"):

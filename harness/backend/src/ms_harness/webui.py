@@ -18,7 +18,13 @@ from ms_harness.config import (
 )
 from ms_harness.handoff import compute_effective_handoff_limit
 from ms_harness.session import Session, list_sessions, make_default_title
-from ms_harness.tools import BUILTIN_TOOLS, list_external_tools_meta
+from ms_harness.tools import (
+    BUILTIN_TOOLS,
+    clear_mcp_cache,
+    close_all_mcp_sessions,
+    close_mcp_session,
+    list_mcp_servers_meta,
+)
 from ms_harness.tools.media import detect_media
 
 # 前端构建产物目录：在 harness/frontend 执行 `npm run build` 生成（不入库，随 wheel 分发）
@@ -303,23 +309,23 @@ async def ws_handler(websocket):
             agents = get_agents()
         except (RuntimeError, OSError) as e:
             agents_error = str(e)
-        external_tools, ext_error = [], None
+        mcp_servers, mcp_error = [], None
         try:
-            external_tools = list_external_tools_meta()
+            mcp_servers = await asyncio.to_thread(list_mcp_servers_meta)
         except (ValueError, RuntimeError, OSError) as e:
-            ext_error = str(e)
+            mcp_error = str(e)
         await send_fn({
             "type": "init_state",
             "agents": agents,
             "tools": list(BUILTIN_TOOLS),
-            "external_tools": external_tools,
+            "mcp_servers": mcp_servers,
             "sessions": list_sessions(),
             "running_sessions": kernel.get_busy_sessions(),
         })
         if agents_error:
             await send_error("reload_agents", agents_error)
-        if ext_error:
-            await send_error("init_state", ext_error)
+        if mcp_error:
+            await send_error("init_state", mcp_error)
 
     webui_clients.add(websocket)
     try:
@@ -422,6 +428,7 @@ async def ws_handler(websocket):
                     await send_error(msg_type, "会话正在运行中，无法删除")
                     continue
 
+                await close_mcp_session(session_id)
                 Session.delete(session_id)
                 kernel.clear_session_state(session_id)
                 await broadcast_to_frontend({
@@ -458,7 +465,7 @@ async def ws_handler(websocket):
                 title = _pop_title(data, cfg)
                 session = Session.load(session_id)
                 try:
-                    session.update_config(cfg)
+                    await asyncio.to_thread(session.update_config, cfg)
                 except (ValueError, RuntimeError, OSError) as e:
                     await send_error(msg_type, str(e))
                     continue
@@ -502,7 +509,7 @@ async def ws_handler(websocket):
                     cfg["workspace_dir"] = workspace_dir
                     title = _pop_title(data, cfg)
                     try:
-                        session = Session.create(cfg, title=title or "")
+                        session = await asyncio.to_thread(Session.create, cfg, title or "")
                     except (ValueError, RuntimeError, OSError) as e:
                         await send_error(msg_type, str(e))
                         continue
@@ -640,18 +647,20 @@ async def ws_handler(websocket):
                 except (RuntimeError, OSError) as e:
                     await send_error(msg_type, str(e))
                     continue
-                external_tools, ext_error = [], None
+                await close_all_mcp_sessions()
+                clear_mcp_cache()
+                mcp_servers, mcp_error = [], None
                 try:
-                    external_tools = list_external_tools_meta()
+                    mcp_servers = await asyncio.to_thread(list_mcp_servers_meta)
                 except (ValueError, RuntimeError, OSError) as e:
-                    ext_error = str(e)
+                    mcp_error = str(e)
                 await send_fn({
                     "type": "agents_updated",
                     "agents": agents,
-                    "external_tools": external_tools,
+                    "mcp_servers": mcp_servers,
                 })
-                if ext_error:
-                    await send_error(msg_type, ext_error)
+                if mcp_error:
+                    await send_error(msg_type, mcp_error)
 
             else:
                 await send_error(str(msg_type), f"未知的请求类型: {msg_type}")
@@ -665,9 +674,12 @@ async def ws_handler(websocket):
 
 
 async def _serve_webui(port: int):
-    async with serve(ws_handler, "localhost", port, process_request=serve_site, max_size=None):
-        print(f"服务 {port} 启动成功: http://localhost:{port}")
-        await asyncio.Future()
+    try:
+        async with serve(ws_handler, "localhost", port, process_request=serve_site, max_size=None):
+            print(f"服务 {port} 启动成功: http://localhost:{port}")
+            await asyncio.Future()
+    finally:
+        await close_all_mcp_sessions()
 
 
 def start_webui(port: int):

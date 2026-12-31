@@ -184,11 +184,24 @@ class Session:
 
         # 会话级 Tool Schema 冻结状态：新会话由 create/update_config 冻结并落盘；
         # 无 tool_schemas 的既有历史存档保持只读无损，首次运行按需编译并冻结于内存实例。
+        raw_mcp = meta.get("mcp")
+        if raw_mcp is None:
+            meta["mcp"] = []
+            raw_mcp = []
+        self.mcp: list[str] = list(raw_mcp) if isinstance(raw_mcp, list) else []
+
         raw_schemas = meta.get("tool_schemas")
         raw_tools = meta.get("tools")
-        if isinstance(raw_schemas, list) and isinstance(raw_tools, list):
+        if (
+            isinstance(raw_schemas, list)
+            and isinstance(raw_tools, list)
+            and isinstance(raw_mcp, list)
+        ):
             self.tool_schemas: list[dict] | None = copy.deepcopy(raw_schemas)
-            self._frozen_tools_key: tuple[str, ...] | None = tuple(raw_tools)
+            self._frozen_tools_key: tuple[tuple[str, ...], tuple[str, ...]] | None = (
+                tuple(raw_tools),
+                tuple(raw_mcp),
+            )
         else:
             self.tool_schemas = None
             self._frozen_tools_key = None
@@ -199,18 +212,26 @@ class Session:
         self,
         modalities: set[str] | frozenset[str] | None = None,
     ) -> tuple[list[dict], dict]:
-        """返回当前会话冻结的 (tool_schemas, tool_map)，避免每步循环重复解析 Docstring。"""
-        from ms_harness.tools import build_tool_map, build_tool_schemas, validate_tool_names
+        """返回当前会话冻结的 (tool_schemas, tool_map)，避免每步循环重复解析 Docstring 或破坏 KV Cache。"""
+        from ms_harness.tools import (
+            build_tool_map,
+            build_tool_schemas,
+            validate_mcp_servers,
+            validate_tool_names,
+        )
 
         raw_tools = self.meta.get("tools", [])
         if not isinstance(raw_tools, list):
             validate_tool_names(raw_tools)
+        raw_mcp = self.meta.get("mcp", [])
+        if not isinstance(raw_mcp, list):
+            validate_mcp_servers(raw_mcp)
 
-        tools_key = tuple(raw_tools)
+        tools_key = (tuple(raw_tools), tuple(raw_mcp))
         if self.tool_schemas is not None and self._frozen_tools_key == tools_key:
             schemas = copy.deepcopy(self.tool_schemas)
         else:
-            schemas = build_tool_schemas(raw_tools)
+            schemas = build_tool_schemas(raw_tools, raw_mcp)
             if self.tool_schemas is None:
                 self.tool_schemas = copy.deepcopy(schemas)
                 self._frozen_tools_key = tools_key
@@ -229,6 +250,7 @@ class Session:
                 workspace_dir=workspace_dir,
                 model_id=model_id,
                 modalities=active_modalities,
+                mcp_names=raw_mcp,
             )
             if self._frozen_tools_key == tools_key:
                 self._frozen_tool_map = dict(tool_map)
@@ -248,7 +270,11 @@ class Session:
 
     def update_config(self, cfg: dict):
         """更新当前对话设置并落盘保存 meta.json"""
-        from ms_harness.tools import build_tool_schemas, validate_tool_names
+        from ms_harness.tools import (
+            build_tool_schemas,
+            validate_mcp_servers,
+            validate_tool_names,
+        )
 
         baseline = self.meta.get("baseline_effort", "")
         updates = {
@@ -275,16 +301,28 @@ class Session:
                 )
 
         next_frozen_schemas: list[dict] | None = None
-        next_tools_key: tuple[str, ...] | None = None
-        if "tools" in cfg:
-            validated_tools = validate_tool_names(cfg["tools"])
-            updates["tools"] = validated_tools
-            if validated_tools != self.meta.get("tools") or self.tool_schemas is None:
-                next_frozen_schemas = build_tool_schemas(validated_tools)
+        next_tools_key: tuple[tuple[str, ...], tuple[str, ...]] | None = None
+        if "tools" in cfg or "mcp" in cfg:
+            cur_tools = list(self.meta.get("tools") or [])
+            cur_mcp = list(self.meta.get("mcp") or [])
+            validated_tools = validate_tool_names(cfg["tools"]) if "tools" in cfg else cur_tools
+            validated_mcp = validate_mcp_servers(cfg["mcp"]) if "mcp" in cfg else cur_mcp
+            if "tools" in cfg:
+                updates["tools"] = validated_tools
+            if "mcp" in cfg:
+                updates["mcp"] = validated_mcp
+            if (
+                validated_tools != cur_tools
+                or validated_mcp != cur_mcp
+                or self.tool_schemas is None
+            ):
+                next_frozen_schemas = build_tool_schemas(validated_tools, validated_mcp)
                 updates["tool_schemas"] = next_frozen_schemas
-                next_tools_key = tuple(validated_tools)
+                next_tools_key = (tuple(validated_tools), tuple(validated_mcp))
 
         self.meta.update(updates)
+        if "mcp" in updates:
+            self.mcp = list(updates["mcp"])
         if has_effort:
             if baseline == "":
                 self.meta["effort"] = ""
@@ -302,7 +340,11 @@ class Session:
     @classmethod
     def create(cls, cfg: dict, title: str = ""):
         """新建对话：初始化目录并写入 meta.json、ui_messages.json、api_messages.json"""
-        from ms_harness.tools import build_tool_schemas, validate_tool_names
+        from ms_harness.tools import (
+            build_tool_schemas,
+            validate_mcp_servers,
+            validate_tool_names,
+        )
 
         raw_effort = cfg.get("effort")
         if raw_effort is None:
@@ -323,8 +365,10 @@ class Session:
             )
 
         raw_tools = cfg["tools"] if "tools" in cfg else []
+        raw_mcp = cfg["mcp"] if "mcp" in cfg else []
         validated_tools = validate_tool_names(raw_tools)
-        frozen_schemas = build_tool_schemas(validated_tools)
+        validated_mcp = validate_mcp_servers(raw_mcp)
+        frozen_schemas = build_tool_schemas(validated_tools, validated_mcp)
 
         time_str = datetime.now().strftime("%Y%m%d_%H%M%S")
         session_id = f"{time_str}_{uuid.uuid4()}"
@@ -333,7 +377,7 @@ class Session:
         rest_cfg = {
             k: v
             for k, v in cfg.items()
-            if k not in ("effort", "baseline_effort", "total_cost", "tools", "tool_schemas")
+            if k not in ("effort", "baseline_effort", "total_cost", "tools", "mcp", "tool_schemas")
         }
 
         meta = {
@@ -343,6 +387,7 @@ class Session:
             "baseline_effort": effort,
             "total_cost": 0.0,
             "tools": validated_tools,
+            "mcp": validated_mcp,
             "tool_schemas": frozen_schemas,
             **rest_cfg,
         }
@@ -382,7 +427,10 @@ class Session:
 
     @classmethod
     def delete(cls, session_id: str):
-        """删除指定对话的本地目录"""
+        """删除指定对话的本地目录并销毁其关联的活跃 MCP 子进程"""
+        from ms_harness.tools.mcp import close_mcp_session_sync
+
+        close_mcp_session_sync(session_id)
         shutil.rmtree(get_sessions_dir() / session_id)
 
     def rename(self, title: str):

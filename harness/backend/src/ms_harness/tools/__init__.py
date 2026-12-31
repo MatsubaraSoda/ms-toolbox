@@ -3,12 +3,21 @@ from pathlib import Path
 
 from docstring_parser import parse
 
-from ms_harness.tools.external import (
-    ExternalToolEntry,
-    clear_external_tools_cache,
-    load_external_tools,
-)
 from ms_harness.tools.fs import HostFS, create_fs_tools
+from ms_harness.tools.mcp import (
+    McpServerConfig,
+    McpServerMeta,
+    McpToolDef,
+    call_mcp_tool,
+    clear_mcp_cache,
+    close_all_mcp_sessions,
+    close_all_mcp_sessions_sync,
+    close_mcp_session,
+    close_mcp_session_sync,
+    discover_mcp_servers,
+    list_mcp_servers_meta,
+    load_mcp_config,
+)
 from ms_harness.tools.shell import create_shell_tool
 # 使用别名导入，避免顶层函数名覆盖 ms_harness.tools.skill 子模块属性
 from ms_harness.tools.skill import skill as _skill_tool
@@ -25,25 +34,8 @@ BUILTIN_TOOLS = (
 _BUILTIN_TOOL_SET = frozenset(BUILTIN_TOOLS)
 
 
-def get_external_tools() -> dict[str, ExternalToolEntry]:
-    """加载并返回当前 config.yaml tools_dir 下已注册的外部原生工具映射。"""
-    return load_external_tools(builtin_names=BUILTIN_TOOLS)
-
-
-def list_external_tools_meta() -> list[dict[str, str]]:
-    """返回供前端展示的外部工具元数据列表：[{\"name\", \"description\"}]。"""
-    return [
-        {"name": entry.name, "description": entry.description}
-        for entry in get_external_tools().values()
-    ]
-
-
-def validate_tool_names(
-    tool_names: object,
-    *,
-    external_tools: dict[str, ExternalToolEntry] | None = None,
-) -> list[str]:
-    """严格 Fail-closed 校验工具列表：拒绝非列表、非字符串、空串、重复项与未知工具名。"""
+def validate_tool_names(tool_names: object) -> list[str]:
+    """严格 Fail-closed 校验内置工具列表：仅允许 6 个内置原语，拒绝非法/重复/未知工具名。"""
     if not isinstance(tool_names, list):
         raise ValueError("tools 必须是字符串列表。")
 
@@ -63,17 +55,56 @@ def validate_tool_names(
     if duplicates:
         raise ValueError(f"tools 包含重复工具名: {duplicates}。")
 
-    ext = external_tools if external_tools is not None else get_external_tools()
-    unknown = [t for t in tool_names if t not in _BUILTIN_TOOL_SET and t not in ext]
+    unknown = [t for t in tool_names if t not in _BUILTIN_TOOL_SET]
     if unknown:
-        available = [*BUILTIN_TOOLS, *ext.keys()]
-        raise ValueError(f"tools 包含未知工具名 {unknown}（当前可用工具：{available}）。")
+        raise ValueError(
+            f"tools 包含未知工具名 {unknown}（仅支持内置工具：{list(BUILTIN_TOOLS)}）。"
+        )
 
     return list(tool_names)
 
 
+def validate_mcp_servers(
+    mcp_names: object,
+    *,
+    servers: dict[str, McpServerMeta] | None = None,
+) -> list[str]:
+    """严格 Fail-closed 校验 MCP Server 名称列表：拒绝非列表、非法名、重复项与未注册 Server。"""
+    if not isinstance(mcp_names, list):
+        raise ValueError("mcp 必须是字符串列表。")
+
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for item in mcp_names:
+        if not isinstance(item, str):
+            raise ValueError(f"mcp 包含非字符串项: {item!r}。")
+        if not item or item != item.strip():
+            raise ValueError(f"mcp 包含非法 Server 名称: {item!r}。")
+        if item in seen:
+            if item not in duplicates:
+                duplicates.append(item)
+        else:
+            seen.add(item)
+
+    if duplicates:
+        raise ValueError(f"mcp 包含重复 Server 名称: {duplicates}。")
+
+    if not mcp_names:
+        return []
+
+    available_map = servers if servers is not None else discover_mcp_servers()
+    unknown = [name for name in mcp_names if name not in available_map]
+    if unknown:
+        available = list(available_map.keys())
+        raise ValueError(
+            f"mcp 包含未在 mcp.json 中注册的 Server {unknown}（当前可用：{available}）。"
+        )
+
+    return list(mcp_names)
+
+
 def format_tools_doc(subagent_func, indent: str = "") -> str:
-    """遍历内置工具与外部原生工具，自动提取函数名与首句简述，生成动态工具清单说明。"""
+    """遍历内置 6 原语，自动提取函数名与首句简述，生成动态工具清单说明。"""
     fs_tools = create_fs_tools(HostFS(""))
     tool_funcs = {
         "read": fs_tools["read"],
@@ -88,36 +119,59 @@ def format_tools_doc(subagent_func, indent: str = "") -> str:
         f = tool_funcs[name]
         desc = parse(f.__doc__).short_description.rstrip("。")
         lines.append(f'{indent}- `"{name}"`: {desc}')
-
-    ext = get_external_tools()
-    if ext:
-        lines.append("")
-        lines.append(f"{indent}外部工具（来自 tools_dir，按需显式加入 tools 列表启用）：")
-        for entry in ext.values():
-            lines.append(f'{indent}- "{entry.name}": {entry.description}')
-
     return "\n".join(lines)
+
+
+def format_mcp_doc(indent: str = "") -> str:
+    """列出当前 mcp.json 中可用的 MCP Server 简表（无配置时返回空串）。"""
+    servers = discover_mcp_servers()
+    if not servers:
+        return ""
+    lines = []
+    for meta in servers.values():
+        tool_names = ", ".join(t.raw_name for t in meta.tools)
+        count = len(meta.tools)
+        unit = "tool" if count == 1 else "tools"
+        suffix = f": {tool_names}" if tool_names else ""
+        lines.append(f'{indent}- `"{meta.name}"` ({count} {unit}){suffix}')
+    return "\n".join(lines)
+
+
+def _make_mcp_tool_caller(session_id: str, server_name: str, raw_name: str):
+    async def _call(**kwargs) -> str:
+        return await call_mcp_tool(session_id, server_name, raw_name, kwargs)
+
+    _call.__name__ = f"{server_name}__{raw_name}"
+    return _call
 
 
 def build_tool_schemas(
     tool_names: list[str],
+    mcp_names: list[str] | None = None,
     *,
-    external_tools: dict[str, ExternalToolEntry] | None = None,
+    servers: dict[str, McpServerMeta] | None = None,
 ) -> list[dict]:
-    """严格校验工具名并编译对应的 OpenAI Tool Schema 列表（供会话创建/配置更新时冻结）。"""
-    ext = external_tools if external_tools is not None else get_external_tools()
-    selected = validate_tool_names(tool_names, external_tools=ext)
-    if not selected:
+    """严格校验内置 tools 与 mcp Server 列表，并编译合并后的 OpenAI Tool Schema（供会话冻结）。"""
+    selected_tools = validate_tool_names(tool_names)
+    raw_mcp = [] if mcp_names is None else mcp_names
+    available_servers = (
+        servers
+        if servers is not None
+        else (discover_mcp_servers() if raw_mcp else {})
+    )
+    selected_mcp = validate_mcp_servers(raw_mcp, servers=available_servers)
+
+    if not selected_tools and not selected_mcp:
         return []
 
     from ms_harness.tools.subagent import create_subagent_tool
 
     fs_tools = None
-    if any(t in ("read", "write", "edit") for t in selected):
+    if any(t in ("read", "write", "edit") for t in selected_tools):
         fs_tools = create_fs_tools(HostFS(""))
 
     schemas: list[dict] = []
-    for name in selected:
+    for name in selected_tools:
         if name in ("read", "write", "edit"):
             schemas.append(function_to_tool(fs_tools[name]))
         elif name == "shell":
@@ -126,8 +180,11 @@ def build_tool_schemas(
             schemas.append(function_to_tool(create_subagent_tool("")))
         elif name == "skill":
             schemas.append(function_to_tool(_skill_tool))
-        else:
-            schemas.append(copy.deepcopy(ext[name].schema))
+
+    for server_name in selected_mcp:
+        meta = available_servers[server_name]
+        for tool_def in meta.tools:
+            schemas.append(copy.deepcopy(tool_def.openai_schema))
 
     return schemas
 
@@ -140,18 +197,26 @@ def build_tool_map(
     model_id: str = "",
     modalities: set[str] | frozenset[str] | None = None,
     *,
-    external_tools: dict[str, ExternalToolEntry] | None = None,
+    mcp_names: list[str] | None = None,
+    servers: dict[str, McpServerMeta] | None = None,
 ) -> dict:
-    """严格校验工具名并构建运行时可执行工具映射 {name: callable}。"""
-    ext = external_tools if external_tools is not None else get_external_tools()
-    selected = validate_tool_names(tool_names, external_tools=ext)
-    if not selected:
+    """严格校验内置 tools 与 mcp Server 列表，并构建运行时可执行工具映射 {name: callable}。"""
+    selected_tools = validate_tool_names(tool_names)
+    raw_mcp = [] if mcp_names is None else mcp_names
+    available_servers = (
+        servers
+        if servers is not None
+        else (discover_mcp_servers() if raw_mcp else {})
+    )
+    selected_mcp = validate_mcp_servers(raw_mcp, servers=available_servers)
+
+    if not selected_tools and not selected_mcp:
         return {}
 
     from ms_harness.tools.subagent import create_subagent_tool
 
     fs_tools = None
-    if any(t in ("read", "write", "edit") for t in selected):
+    if any(t in ("read", "write", "edit") for t in selected_tools):
         fs_tools = create_fs_tools(
             HostFS(workspace_dir),
             model_id=model_id,
@@ -159,7 +224,7 @@ def build_tool_map(
         )
 
     tool_map: dict = {}
-    for name in selected:
+    for name in selected_tools:
         if name in ("read", "write", "edit"):
             tool_map[name] = fs_tools[name]
         elif name == "shell":
@@ -168,8 +233,13 @@ def build_tool_map(
             tool_map[name] = create_subagent_tool(workspace_dir, session_id=session_id)
         elif name == "skill":
             tool_map[name] = _skill_tool
-        else:
-            tool_map[name] = ext[name].func
+
+    for server_name in selected_mcp:
+        meta = available_servers[server_name]
+        for tool_def in meta.tools:
+            tool_map[tool_def.full_name] = _make_mcp_tool_caller(
+                session_id, server_name, tool_def.raw_name
+            )
 
     return tool_map
 
@@ -181,33 +251,47 @@ def build_tools(
     workspace_dir: str,
     model_id: str = "",
     modalities: set[str] | frozenset[str] | None = None,
+    *,
+    mcp_names: list[str] | None = None,
 ) -> tuple[list[dict], dict]:
-    """严格校验工具名并构建 (tool_schemas, tool_map)。"""
-    ext = get_external_tools()
-    selected = validate_tool_names(tool_names, external_tools=ext)
-    schemas = build_tool_schemas(selected, external_tools=ext)
+    """严格校验 tools 与 mcp 并构建 (tool_schemas, tool_map)。"""
+    raw_mcp = [] if mcp_names is None else mcp_names
+    available_servers = discover_mcp_servers() if raw_mcp else {}
+    selected_tools = validate_tool_names(tool_names)
+    selected_mcp = validate_mcp_servers(raw_mcp, servers=available_servers)
+    schemas = build_tool_schemas(selected_tools, selected_mcp, servers=available_servers)
     tool_map = build_tool_map(
-        selected,
+        selected_tools,
         session_id=session_id,
         shell_outputs_dir=shell_outputs_dir,
         workspace_dir=workspace_dir,
         model_id=model_id,
         modalities=modalities,
-        external_tools=ext,
+        mcp_names=selected_mcp,
+        servers=available_servers,
     )
     return schemas, tool_map
 
 
 __all__ = [
     "BUILTIN_TOOLS",
-    "ExternalToolEntry",
+    "McpServerConfig",
+    "McpServerMeta",
+    "McpToolDef",
     "build_tool_map",
     "build_tool_schemas",
     "build_tools",
-    "clear_external_tools_cache",
+    "call_mcp_tool",
+    "clear_mcp_cache",
+    "close_all_mcp_sessions",
+    "close_all_mcp_sessions_sync",
+    "close_mcp_session",
+    "close_mcp_session_sync",
+    "discover_mcp_servers",
+    "format_mcp_doc",
     "format_tools_doc",
-    "get_external_tools",
-    "list_external_tools_meta",
-    "load_external_tools",
+    "list_mcp_servers_meta",
+    "load_mcp_config",
+    "validate_mcp_servers",
     "validate_tool_names",
 ]

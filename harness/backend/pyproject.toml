@@ -16,6 +16,7 @@ dependencies = [
     "websockets>=17.4",
     "pillow>=13.0.0",
     "pypdf>=7.4.2",
+    "python-dotenv>=1.2.5",
 ]
 
 [dependency-groups]

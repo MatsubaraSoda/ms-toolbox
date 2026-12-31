@@ -7,7 +7,12 @@ import re
 from ms_harness import catalog, kernel, queue
 from ms_harness.config import DEFAULT_EFFORT, VALID_EFFORTS, get_sessions_dir, get_subagents
 from ms_harness.session import Session
-from ms_harness.tools import format_tools_doc, validate_tool_names
+from ms_harness.tools import (
+    format_mcp_doc,
+    format_tools_doc,
+    validate_mcp_servers,
+    validate_tool_names,
+)
 from ms_harness.tools.utils import ERROR_PREFIX, ToolError
 
 _MODALITY_ORDER = ("text", "image", "audio", "video", "file")
@@ -246,13 +251,21 @@ def build_subagent_manual(subagent_func) -> str:
         models_section = "\n".join(model_lines)
 
     tools_doc = format_tools_doc(subagent_func)
+    mcp_doc = format_mcp_doc()
+    mcp_section = (
+        "\n\n### 可用 `mcp` Servers（按整组名称传入 `mcp` 参数启用）\n"
+        f"{mcp_doc}"
+        if mcp_doc
+        else ""
+    )
 
     return (
         "# Subagent 委派手册\n\n"
         "## 1. 可用 `model` 清单\n"
         f"{models_section}\n\n"
-        "## 2. 可选 `tools` 与本地环境规则\n"
-        f"{tools_doc}\n\n"
+        "## 2. 可选 `tools`、`mcp` 与本地环境规则\n"
+        f"{tools_doc}"
+        f"{mcp_section}\n\n"
         "- **本地宿主机执行与工作区**：`shell` 在子会话工作区内执行（Windows 为 PowerShell 7，Linux 为 Bash）；"
         "`read` / `write` / `edit` 恒定作用于子会话宿主机工作区。`workspace_dir` 新建留空时继承当前父会话工作区，"
         "也可传独立目录（相对路径以父会话工作区为基准解析，须为已存在目录）。\n"
@@ -264,8 +277,8 @@ def build_subagent_manual(subagent_func) -> str:
         "- **上下文隔离**：新建子会话看不到当前对话历史，`prompt` 须自包含（明确目标范围、输入路径与期望输出）；"
         "能用 `read` 或终端单步直接确认的简单操作勿过度委派。\n"
         "- **调用模式**：\n"
-        "  1. **新建**：`session_id` 留空，必传 `prompt` 与 `model`，按需传 `effort`、`workspace_dir`、`tools`（默认空列表）、`system_prompt`、`title`。\n"
-        "  2. **追问**：传已有 `session_id` 与新 `prompt`（`effort` / `workspace_dir` / `tools` / `system_prompt` 不传则沿用原配置；历史 `baseline_effort` 为空的旧会话不可修改 `effort`）。\n"
+        "  1. **新建**：`session_id` 留空，必传 `prompt` 与 `model`，按需传 `effort`、`workspace_dir`、`tools`（默认空列表）、`mcp`（默认空列表）、`system_prompt`、`title`。\n"
+        "  2. **追问**：传已有 `session_id` 与新 `prompt`（`effort` / `workspace_dir` / `tools` / `mcp` / `system_prompt` 不传则沿用原配置；历史 `baseline_effort` 为空的旧会话不可修改 `effort`）。\n"
         "  3. **续跑**：返回 `status: max_steps` 或瞬态 `status: error` 时，传 `session_id` 且 `prompt` 留空原地续跑；对已完结会话传空 `prompt` 幂等返回原结论。\n"
         "  4. **接力（`status: handoff`）**：子会话达上下文水位后自动静态创建预装现场的接力会话 `next_session_id`，传 `session_id=\"<next_session_id>\"` 与非空 `prompt` 继续推进。\n\n"
         "## 4. 同步等待与后台异步\n"
@@ -424,7 +437,7 @@ def _follow_up_busy(target_id: str, caller_id: str, prompt: str, run_in_backgrou
     return _report(
         target_id,
         "queued",
-        "指令已排入运行中子会话的待处理队列（本次仅入队消息，effort / workspace_dir / tools / system_prompt / title 不变更）。子会话静默后将自动投递通知，请勿轮询。",
+        "指令已排入运行中子会话的待处理队列（本次仅入队消息，effort / workspace_dir / tools / mcp / system_prompt / title 不变更）。子会话静默后将自动投递通知，请勿轮询。",
     )
 
 
@@ -489,6 +502,7 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
         title: str = "",
         system_prompt: str | None = None,
         tools: list[str] | None = None,
+        mcp: list[str] | None = None,
         model: str = "",
         effort: str = "",
         workspace_dir: str = "",
@@ -497,14 +511,15 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
     ) -> str:
         """创建或驱动独立子会话（Subagent）执行子任务，仅回传最终状态与结论。
 
-        子会话拥有独立上下文，看不到当前对话历史。首次委派前若未知可用 `model`、`tools` 环境规则或调用模式，请先空参调用 `subagent()` 获取手册。
+        子会话拥有独立上下文，看不到当前对话历史。首次委派前若未知可用 `model`、`tools`、`mcp` 环境规则或调用模式，请先空参调用 `subagent()` 获取手册。
 
         Args:
             prompt (str, optional): 任务指令或追问内容；查阅手册或中断续跑时留空。
             session_id (str, optional): 目标子会话 ID；新建子会话或查阅手册时留空。
             title (str, optional): 子会话简短标题。
             system_prompt (str, optional): 子会话系统提示词（新建默认空；唤醒不传则保持不变）。
-            tools (list[str], optional): 启用的工具列表（支持内置工具与 tools_dir 外部工具，工具名须精确匹配；新建默认无工具；唤醒不传则保持不变）。
+            tools (list[str], optional): 启用的内置工具列表（read / write / edit / shell / subagent / skill，工具名须精确匹配；新建默认无工具；唤醒不传则保持不变）。
+            mcp (list[str], optional): 启用的 MCP Server 名称列表（按整组挂载，新建默认空；唤醒已有子会话不传则保持不变）。
             model (str, optional): 模型 ID（新建必填，仅新建时生效）。
             effort (str, optional): 思考强度档位（`max` / `xhigh` / `high` / `medium` / `low` / `minimal` / `none`）；新建留空时采用 `subagents.yaml` 预设或默认 `medium`，唤醒已有子会话留空时保持不变。
             workspace_dir (str, optional): 子会话工作区目录路径（决定 `read` / `write` / `edit` 相对路径根目录与 `shell` 默认工作目录）；新建留空时继承当前父会话工作区，唤醒已有子会话留空时保持不变。
@@ -525,6 +540,7 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
             and not title.strip()
             and system_prompt is None
             and tools is None
+            and mcp is None
             and not model
             and not effort
             and not workspace_dir
@@ -558,6 +574,12 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
             except (ValueError, RuntimeError, OSError) as e:
                 return ToolError(f"{ERROR_PREFIX}{e}")
 
+        if mcp is not None:
+            try:
+                mcp = await asyncio.to_thread(validate_mcp_servers, mcp)
+            except (ValueError, RuntimeError, OSError) as e:
+                return ToolError(f"{ERROR_PREFIX}{e}")
+
         if not session_id:
             subagent_map = get_subagents()
             if not subagent_map:
@@ -581,10 +603,11 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
                 "provider": subagent_map[model]["provider"],
                 "effort": resolved_effort,
                 "tools": list(tools) if tools is not None else [],
+                "mcp": list(mcp) if mcp is not None else [],
                 "system_prompt": system_prompt if system_prompt is not None else "",
             }
             try:
-                session = Session.create(cfg, title=title.strip())
+                session = await asyncio.to_thread(Session.create, cfg, title.strip())
             except (ValueError, RuntimeError, OSError) as e:
                 return ToolError(f"{ERROR_PREFIX}{e}")
             session.add_user_message(prompt)
@@ -616,6 +639,8 @@ def create_subagent_tool(workspace_dir: str, session_id: str = ""):
             updates["system_prompt"] = system_prompt
         if tools is not None:
             updates["tools"] = list(tools)
+        if mcp is not None:
+            updates["mcp"] = list(mcp)
         if effort:
             if session.meta.get("baseline_effort", "") == "":
                 return ToolError(

@@ -38,34 +38,36 @@ def _tool_blocks(session_id: str) -> list[dict]:
 
 # ---------- 配置 ----------
 
-def test_concurrent_config_reads_never_reset_api_key(isolated_msh_home):
+def test_concurrent_config_reads_never_reset_custom_values(isolated_msh_home):
     path = isolated_msh_home / "config.yaml"
-    # 只留 api_key，迫使并发读取同时走“补齐缺失键并回写”分支
-    path.write_text("api_key: sk-real-key\n", encoding="utf-8")
+    custom_url = "https://custom-gateway.example/v1/chat/completions"
+    # 只留 url，迫使并发读取同时走“补齐缺失键并回写”分支
+    path.write_text(f"url: {custom_url}\n", encoding="utf-8")
 
     def read(i: int) -> str:
         if i % 25 == 0:
             path_tmp = isolated_msh_home / f"reset_{i}"
             with config._config_lock:
-                path_tmp.write_text("api_key: sk-real-key\n", encoding="utf-8")
+                path_tmp.write_text(f"url: {custom_url}\n", encoding="utf-8")
                 path_tmp.replace(path)
         config.get_agents()
         config.get_subagents()
-        return config.get_harness_config()["api_key"]
+        return config.get_harness_config()["url"]
 
     with ThreadPoolExecutor(max_workers=20) as pool:
-        assert set(pool.map(read, range(400))) == {"sk-real-key"}
+        assert set(pool.map(read, range(400))) == {custom_url}
 
     text = path.read_text(encoding="utf-8")
-    assert "sk-real-key" in text and "sk-xx" not in text
+    assert custom_url in text and "openrouter.ai" not in text
     assert "max_steps" in text
+    assert "api_key" not in text and "tools_dir" not in text
     assert not list(isolated_msh_home.glob("*.tmp"))
 
 
 @pytest.mark.parametrize("broken", [
-    'api_key: sk-real-key\nurl: "未闭合\n',
-    "- api_key: sk-real-key\n",
-    "# 只剩注释 sk-real-key\n",
+    'port: 9000\nurl: "未闭合\n',
+    "- port: 9000\n",
+    "# 只剩注释 custom-secret-token\n",
 ])
 def test_broken_config_raises_and_keeps_file(isolated_msh_home, broken):
     path = isolated_msh_home / "config.yaml"
@@ -73,15 +75,18 @@ def test_broken_config_raises_and_keeps_file(isolated_msh_home, broken):
     before = path.read_bytes()
     with pytest.raises(RuntimeError, match="配置文件解析异常") as exc_info:
         config.get_harness_config()
-    assert "sk-real-key" not in str(exc_info.value)
+    assert "custom-secret-token" not in str(exc_info.value)
     assert path.read_bytes() == before
 
 
 def test_empty_config_is_initialized(isolated_msh_home):
     path = isolated_msh_home / "config.yaml"
     path.write_text("", encoding="utf-8")
-    assert config.get_harness_config()["api_key"] == "sk-xx"
-    assert "sk-xx" in path.read_text(encoding="utf-8")
+    cfg = config.get_harness_config()
+    assert cfg["port"] == 8000
+    assert "api_key" not in cfg and "tools_dir" not in cfg
+    text = path.read_text(encoding="utf-8")
+    assert "api_key" not in text and "tools_dir" not in text
 
 
 def test_broken_config_at_run_time_becomes_error_interrupt(isolated_msh_home, make_session):
@@ -421,7 +426,7 @@ def test_ws_title_on_create_and_update_and_open_app_dir(
                 assert (await update({"title": "内层"}))["title"] == "内层"
                 assert (await update({"title": "内层"}, title="顶层"))["title"] == "顶层"
                 assert (await update(title=""))["title"] == make_default_title(sid)
-                assert all(a.keys() <= {"name", "tools", *config.TEXT_KEYS} for a in config.get_agents())
+                assert all(a.keys() <= {"name", "tools", "mcp", *config.TEXT_KEYS} for a in config.get_agents())
 
                 await ws.send(json.dumps({"type": "open_app_dir"}))
                 for removed in ("open_settings", "open_agents", "pick_dir"):

@@ -15,6 +15,10 @@ os.environ["MSH_HOME"] = _BOOTSTRAP_MSH_HOME.name
 from ms_harness import catalog, kernel, llm, retry  # noqa: E402
 from ms_harness.config import get_harness_config  # noqa: E402
 from ms_harness.session import Session  # noqa: E402
+from ms_harness.tools.mcp import (  # noqa: E402
+    clear_mcp_cache,
+    close_all_mcp_sessions_sync,
+)
 
 
 class FakeLLM:
@@ -108,9 +112,13 @@ def isolated_msh_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     msh_home = tmp_path / "msh_home"
     msh_home.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("MSH_HOME", str(msh_home))
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     # 自动重试零等待
     monkeypatch.setattr(retry, "RETRY_DELAYS", (0.0, 0.0, 0.0))
     monkeypatch.setattr(retry, "RETRY_JITTER", 0.0)
+
+    clear_mcp_cache()
+    close_all_mcp_sessions_sync()
 
     orig_listeners = list(kernel._listeners)
     kernel._listeners.clear()
@@ -132,12 +140,15 @@ def isolated_msh_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     catalog.MODEL_MODALITIES["test-model"] = {"text", "image"}
     catalog.MODEL_MODALITIES["test-subagent"] = {"text", "image"}
 
-    # 初始化隔离目录下的 config.yaml
+    # 初始化隔离目录下的 config.yaml 与 .env，并为测试预设伪造 API Key
     get_harness_config()
+    (msh_home / ".env").write_text("OPENROUTER_API_KEY=sk-test\n", encoding="utf-8")
 
     try:
         yield msh_home
     finally:
+        close_all_mcp_sessions_sync()
+        clear_mcp_cache()
         kernel._listeners[:] = orig_listeners
         kernel.running_tasks.clear()
         kernel._session_drafts.clear()
@@ -171,6 +182,7 @@ def make_session(tmp_path: Path):
         *,
         prompt: str | None = None,
         tools: list[str] | None = None,
+        mcp: list[str] | None = None,
         model: str = "test-model",
         system_prompt: str = "You are a helpful test assistant.",
         title: str = "test-session",
@@ -182,6 +194,7 @@ def make_session(tmp_path: Path):
                 "provider": "",
                 "effort": "",
                 "tools": list(tools or []),
+                "mcp": list(mcp or []),
                 "system_prompt": system_prompt,
             },
             title=title,

@@ -12,7 +12,11 @@ from urllib.parse import urlsplit
 
 import requests
 
-from ms_harness.config import get_harness_config
+from ms_harness.config import (
+    get_env_file,
+    get_harness_config,
+    get_openrouter_api_key,
+)
 
 # 流式传输开关：仅在服务启动加载模块时读取一次（未填写留空时默认为 True）
 _raw_stream = get_harness_config().get("stream")
@@ -59,7 +63,7 @@ async def fetch_generation_cost(gen_id: str, timeout: float = GENERATION_TIMEOUT
     try:
         cfg = get_harness_config()
         api_v1 = _openrouter_api_v1(cfg.get("url", ""))
-        api_key = (cfg.get("api_key") or "").strip()
+        api_key = get_openrouter_api_key()
         if not api_v1 or not api_key:
             return None
         response = await asyncio.to_thread(
@@ -491,8 +495,13 @@ async def fetch_llm(request_body: dict, on_delta=None) -> dict:
     """统一发送大模型请求（自动根据启动时的 STREAM 配置选择流式或非流式），返回完整 response_body"""
     cfg = get_harness_config()
     url = cfg["url"]
+    api_key = get_openrouter_api_key()
+    if not api_key:
+        raise RuntimeError(
+            f"未配置 OPENROUTER_API_KEY：请前往 {get_env_file()} 配置 OPENROUTER_API_KEY=...（或设置进程环境变量 OPENROUTER_API_KEY）。"
+        )
     headers = {
-        "Authorization": f"Bearer {cfg['api_key']}",
+        "Authorization": f"Bearer {api_key}",
         "HTTP-Referer": "https://github.com/MatsubaraSoda/ms-toolbox",
         "X-OpenRouter-Title": "ms-toolbox",
         "Content-Type": "application/json",

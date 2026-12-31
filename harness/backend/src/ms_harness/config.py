@@ -3,6 +3,7 @@ import tempfile
 import threading
 from pathlib import Path
 
+from dotenv import dotenv_values
 from platformdirs import user_config_path
 from ruamel.yaml import YAML
 
@@ -41,11 +42,25 @@ def get_sessions_dir() -> Path:
     return sessions_dir
 
 
+def get_env_file() -> Path:
+    """返回敏感凭据 .env 文件路径（MSH_HOME/.env）"""
+    return get_harness_dir() / ".env"
+
+
+def get_mcp_json_path() -> Path:
+    """返回标准 MCP 配置文件路径（MSH_HOME/mcp.json）"""
+    return get_harness_dir() / "mcp.json"
+
+
 def __getattr__(name: str) -> Path:
     if name == "HARNESS_DIR":
         return get_harness_dir()
     if name == "HARNESS_CONFIG_YAML":
         return get_harness_dir() / "config.yaml"
+    if name == "ENV_FILE":
+        return get_env_file()
+    if name == "MCP_JSON":
+        return get_mcp_json_path()
     if name == "AGENTS_YAML":
         return get_harness_dir() / "agents.yaml"
     if name == "SUBAGENTS_YAML":
@@ -67,6 +82,8 @@ VALID_EFFORTS = (
 )
 DEFAULT_EFFORT = "medium"
 
+DEFAULT_ENV_CONTENT = "OPENROUTER_API_KEY=\n"
+
 DEFAULT_HARNESS_CONFIG_YAML = """
 port: 8000
 max_steps: 0
@@ -74,8 +91,6 @@ handoff_tokens: 256000
 stream: true
 shell_max_output_chars: 50000
 skills_dir:
-tools_dir: ""
-api_key: sk-xx
 url: https://openrouter.ai/api/v1/chat/completions
 """
 
@@ -94,7 +109,7 @@ def _load_yaml(path: Path):
         with path.open("r", encoding="utf-8") as f:
             return _make_yaml().load(f)
     except Exception as e:
-        # 不串联原异常：ruamel 的报错会引用出错行原文，可能带出 api_key
+        # 不串联原异常：ruamel 的报错会引用出错行原文，避免向外泄露敏感配置内容
         mark = getattr(e, "problem_mark", None)
         where = f"第 {mark.line + 1} 行，" if mark else ""
         raise RuntimeError(f"配置文件解析异常: {path}（{where}{type(e).__name__}）") from None
@@ -127,12 +142,33 @@ def _load_list(path: Path) -> list[dict]:
     return items
 
 
+def _ensure_env_file() -> Path:
+    """确保 MSH_HOME/.env 模板存在，绝不覆盖用户已有的 .env 文件"""
+    env_file = get_env_file()
+    if not env_file.exists():
+        _atomic_write(env_file, lambda f: f.write(DEFAULT_ENV_CONTENT))
+    return env_file
+
+
+def get_openrouter_api_key() -> str:
+    """读取 OpenRouter API Key：优先 MSH_HOME/.env，未设置或为空时回退进程环境变量"""
+    env_file = get_env_file()
+    if env_file.is_file():
+        values = dotenv_values(env_file, encoding="utf-8")
+        key = (values.get("OPENROUTER_API_KEY") or "").strip()
+        if key:
+            return key
+    return os.environ.get("OPENROUTER_API_KEY", "").strip()
+
+
 def get_harness_config() -> dict:
     """读取 config.yaml，不存在或为空时生成默认文件，并补齐缺失键。
 
+    初始化 MSH_HOME 时若 .env 不存在则同步生成 OPENROUTER_API_KEY= 模板。
     非空文件解析失败时抛 RuntimeError，绝不用默认值覆盖用户已有配置。
     """
     with _config_lock:
+        _ensure_env_file()
         config_yaml = get_harness_dir() / "config.yaml"
         default_text = DEFAULT_HARNESS_CONFIG_YAML.strip()
         default_cfg = _make_yaml().load(default_text)
@@ -210,6 +246,11 @@ def get_agents() -> list[dict]:
             if not isinstance(tools, list):
                 raise RuntimeError(f"配置文件解析异常: {agents_yaml}（{agent['name']} 的 tools 不是列表）")
             agent["tools"] = list(tools)
+        if "mcp" in item:
+            mcp = item["mcp"] or []
+            if not isinstance(mcp, list):
+                raise RuntimeError(f"配置文件解析异常: {agents_yaml}（{agent['name']} 的 mcp 不是列表）")
+            agent["mcp"] = list(mcp)
         agents.append(agent)
 
     return agents

@@ -279,8 +279,9 @@ def test_generation_cost_backfill_on_cancel_and_disconnect(make_session, monkeyp
     monkeypatch.setattr(
         llm,
         "get_harness_config",
-        lambda: {"url": "https://openrouter.ai/api/v1/chat/completions", "api_key": "sk-test"},
+        lambda: {"url": "https://openrouter.ai/api/v1/chat/completions"},
     )
+    monkeypatch.setattr(llm, "get_openrouter_api_key", lambda: "sk-test")
     get_calls = []
 
     class _GenResponse:
@@ -339,7 +340,7 @@ def test_generation_cost_backfill_on_cancel_and_disconnect(make_session, monkeyp
     monkeypatch.setattr(
         llm,
         "get_harness_config",
-        lambda: {"url": "http://127.0.0.1:9999/v1/chat/completions", "api_key": "sk-test"},
+        lambda: {"url": "http://127.0.0.1:9999/v1/chat/completions"},
     )
     assert asyncio.run(llm.fetch_generation_cost("gen-local")) is None
 
