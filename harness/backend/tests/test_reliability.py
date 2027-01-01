@@ -426,7 +426,7 @@ def test_ws_title_on_create_and_update_and_open_app_dir(
                 assert (await update({"title": "内层"}))["title"] == "内层"
                 assert (await update({"title": "内层"}, title="顶层"))["title"] == "顶层"
                 assert (await update(title=""))["title"] == make_default_title(sid)
-                assert all(a.keys() <= {"name", "tools", "mcp", *config.TEXT_KEYS} for a in config.get_agents())
+                assert all(a.keys() <= {"name", "tools", "skills", "mcp", *config.TEXT_KEYS} for a in config.get_agents())
 
                 await ws.send(json.dumps({"type": "open_app_dir"}))
                 for removed in ("open_settings", "open_agents", "pick_dir"):

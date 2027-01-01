@@ -4,7 +4,7 @@ import type { Block, Message } from "../../src/messages/types";
 import type { ServerMessage } from "../../src/protocol";
 import { initialState, reduce } from "../../src/store";
 
-const meta = { id: "a", title: "A", effort: "" as const, workspace_dir: ".", model: "m", provider: "", tools: [], mcp: [], system_prompt: "" };
+const meta = { id: "a", title: "A", effort: "" as const, workspace_dir: ".", model: "m", provider: "", tools: [], skills: [], mcp: [], system_prompt: "" };
 const retry = { attempt: 1, max_attempts: 3 };
 const loaded: ServerMessage = {
   type: "session_loaded", session_id: "a", meta, sessions: [{ id: "a", title: "A" }], queue: [], context_length: null,

@@ -242,12 +242,17 @@ def get_agents() -> list[dict]:
                     val = candidate if candidate in VALID_EFFORTS else DEFAULT_EFFORT
                 agent[key] = val
         if "tools" in item:
-            tools = item["tools"] or []
+            tools = [] if item["tools"] is None else item["tools"]
             if not isinstance(tools, list):
                 raise RuntimeError(f"配置文件解析异常: {agents_yaml}（{agent['name']} 的 tools 不是列表）")
             agent["tools"] = list(tools)
+        if "skills" in item:
+            skills = [] if item["skills"] is None else item["skills"]
+            if not isinstance(skills, list):
+                raise RuntimeError(f"配置文件解析异常: {agents_yaml}（{agent['name']} 的 skills 不是列表）")
+            agent["skills"] = list(skills)
         if "mcp" in item:
-            mcp = item["mcp"] or []
+            mcp = [] if item["mcp"] is None else item["mcp"]
             if not isinstance(mcp, list):
                 raise RuntimeError(f"配置文件解析异常: {agents_yaml}（{agent['name']} 的 mcp 不是列表）")
             agent["mcp"] = list(mcp)

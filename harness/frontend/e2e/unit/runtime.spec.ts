@@ -5,7 +5,7 @@ import type { ToolBlock } from "../../src/messages/types";
 import type { ServerMessage } from "../../src/protocol";
 import { initialState, reduce, type Action, type State } from "../../src/store";
 
-const meta = { id: "a", title: "A", effort: "" as const, workspace_dir: ".", model: "m", provider: "", tools: [], mcp: [], system_prompt: "" };
+const meta = { id: "a", title: "A", effort: "" as const, workspace_dir: ".", model: "m", provider: "", tools: [], skills: [], mcp: [], system_prompt: "" };
 const file = { name: "a.png", data_url: "data:image/png;base64,AA==" };
 const loaded = (queue: { id: string; kind: "user"; content: string }[] = []): ServerMessage => ({
   type: "session_loaded", session_id: "a", meta, messages: [], sessions: [{ id: "a", title: "A" }],

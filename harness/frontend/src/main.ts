@@ -140,6 +140,7 @@ function render(state: State): void {
   }
   if (!prev || prev.sessions !== state.sessions) sessionMessages.setSessions(state.sessions);
   if (!prev || prev.tools !== state.tools) sessionSettings.setTools(state.tools);
+  if (!prev || prev.skills !== state.skills) sessionSettings.setSkills(state.skills);
   if (!prev || prev.mcpServers !== state.mcpServers) {
     sessionSettings.setMcpServers(state.mcpServers);
   }

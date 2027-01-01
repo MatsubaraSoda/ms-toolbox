@@ -89,6 +89,11 @@ def test_empty_args_and_help_print_manual_without_starting_webui(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ):
+    from ms_harness.headless import ALLOWED_TASK_KEYS
+
+    assert len(ALLOWED_TASK_KEYS) == 12
+    assert ALLOWED_TASK_KEYS.index("tools") < ALLOWED_TASK_KEYS.index("skills") < ALLOWED_TASK_KEYS.index("mcp")
+
     started = []
     monkeypatch.setattr(
         "ms_harness.webui.start_webui",
@@ -103,6 +108,12 @@ def test_empty_args_and_help_print_manual_without_starting_webui(
     assert "task.yaml" in out
     assert 'effort: "medium"' in out
     assert 'effort: "default"' not in out
+    assert "12 个顶层键" in out
+    assert "11 个顶层键" not in out
+    assert "内置 5 原语（read / write / edit / shell / subagent）" in out
+    assert "内置 6 原语" not in out
+    assert "skills: []" in out
+    assert out.index("tools:") < out.index("skills: []") < out.index("mcp: []")
     assert "退出码" in out
 
     with pytest.raises(SystemExit) as exc:
@@ -159,7 +170,14 @@ def test_mutually_exclusive_cli_flags_exit_2(
         ("bad_effort", "model: test-model\nprompt: hi\neffort: turbo\n", "effort='turbo' 非法"),
         ("default_effort_rejected", "model: test-model\nprompt: hi\neffort: default\n", "effort='default' 非法"),
         ("bad_tools", "model: test-model\nprompt: hi\ntools: [read, nonexistent]\n", "未知工具名"),
+        ("skill_in_tools", "model: test-model\nprompt: hi\ntools: [read, skill]\n", "未知工具名"),
         ("bad_tools_type", "model: test-model\nprompt: hi\ntools: read\n", "字符串列表"),
+        ("bad_skills_type", "model: test-model\nprompt: hi\nskills: alpha\n", "字符串列表"),
+        ("bad_skills_item_type", "model: test-model\nprompt: hi\nskills: [123]\n", "非空字符串"),
+        ("bad_skills_empty_str", 'model: test-model\nprompt: hi\nskills: [""]\n', "非空字符串"),
+        ("bad_skills_whitespace", 'model: test-model\nprompt: hi\nskills: [" alpha "]\n', "首尾空白"),
+        ("bad_skills_duplicate", "model: test-model\nprompt: hi\nskills: [alpha, alpha]\n", "重复"),
+        ("bad_skills_unknown", "model: test-model\nprompt: hi\nskills: [ghost]\n", "不可用的 skill"),
         ("bad_workspace", "model: test-model\nprompt: hi\nworkspace_dir: ./no_such_dir_xyz\n", "目录不存在"),
         ("bad_status_only_no_id", "status_only: true\n", "有效的 session_id"),
         ("status_only_missing", "status_only: true\nsession_id: ../escape\n", "未找到会话"),
@@ -180,6 +198,7 @@ def test_task_yaml_validation_errors_exit_2(
     assert captured.out == ""
     assert captured.err.startswith("错误：")
     assert expected_substr in captured.err
+    assert list(get_sessions_dir().iterdir()) == []
 
 
 def test_missing_task_file_and_corrupted_config_exit_2(
@@ -276,9 +295,144 @@ prompt: |
     assert meta["effort"] == "high"
     assert meta["baseline_effort"] == "high"
     assert meta["tools"] == ["read", "shell"]
+    assert meta["skills"] == []
+    assert meta["mcp"] == []
+    meta_keys = list(meta.keys())
+    assert meta_keys.index("tools") < meta_keys.index("skills") < meta_keys.index("mcp")
     assert meta["workspace_dir"] == str(ws.resolve())
     assert meta["system_prompt"] == "保持简洁"
     assert meta["title"] == "无头测试"
+
+
+def test_headless_scoped_skills_create_resume_clear_and_legacy_compat(
+    isolated_msh_home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    import json
+
+    skills_root = tmp_path / "skills"
+    for name, desc in (("alpha", "Alpha skill"), ("beta", "Beta skill")):
+        d = skills_root / name
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text(f"---\ndescription: {desc}\n---\n# {name}\n", encoding="utf-8")
+    cfg_path = isolated_msh_home / "config.yaml"
+    cfg_lines = cfg_path.read_text(encoding="utf-8").splitlines()
+    cfg_path.write_text(
+        "\n".join(
+            f"skills_dir: {skills_root}" if line.startswith("skills_dir:") else line
+            for line in cfg_lines
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    async def _handler(sess: Session, on_update=None):
+        await _append_text(sess, f"skills={sess.meta['skills']}", on_update)
+
+    _install_fake_loop(monkeypatch, _handler)
+
+    # 1. 新建任务显式启用 skills
+    create_file = _write_task(
+        tmp_path / "create_skills.yaml",
+        f'model: test-model\nworkspace_dir: "{ws.as_posix()}"\ntools: [read]\nskills: [alpha]\nprompt: start\n',
+    )
+    main.run(["--task", str(create_file)])
+    out = capsys.readouterr().out.rstrip("\n")
+    sid, status = parse_subagent_report_header(out)
+    assert status == "completed"
+    sess = Session.load(sid)
+    assert sess.meta["skills"] == ["alpha"]
+    assert [s["function"]["name"] for s in sess.meta["tool_schemas"]] == ["read", "skill"]
+    keys = list(sess.meta.keys())
+    assert keys.index("tools") < keys.index("skills") < keys.index("mcp")
+
+    # 2. 续跑不传 skills -> 保持原 skills 不变
+    keep_file = _write_task(
+        tmp_path / "keep_skills.yaml",
+        f"session_id: {sid}\nprompt: keep going\n",
+    )
+    main.run(["--task", str(keep_file)])
+    assert "skills=['alpha']" in capsys.readouterr().out
+    assert Session.load(sid).meta["skills"] == ["alpha"]
+
+    # 3. 续跑传非法 skills -> exit 2 且原会话 meta 不变
+    bad_resume = _write_task(
+        tmp_path / "bad_resume.yaml",
+        f"session_id: {sid}\nskills: [ghost]\nprompt: fail\n",
+    )
+    with pytest.raises(SystemExit) as exc:
+        main.run(["--task", str(bad_resume)])
+    assert exc.value.code == 2
+    assert "ghost" in capsys.readouterr().err
+    assert Session.load(sid).meta["skills"] == ["alpha"]
+
+    # 4. 续跑切换 skills -> 生效
+    switch_file = _write_task(
+        tmp_path / "switch_skills.yaml",
+        f"session_id: {sid}\nskills: [beta]\nprompt: switch\n",
+    )
+    main.run(["--task", str(switch_file)])
+    assert "skills=['beta']" in capsys.readouterr().out
+    assert Session.load(sid).meta["skills"] == ["beta"]
+
+    # 5. 续跑传显式 skills: [] -> 清空并移除 skill schema
+    clear_file = _write_task(
+        tmp_path / "clear_skills.yaml",
+        f"session_id: {sid}\nskills: []\nprompt: clear\n",
+    )
+    main.run(["--task", str(clear_file)])
+    assert "skills=[]" in capsys.readouterr().out
+    cleared = Session.load(sid)
+    assert cleared.meta["skills"] == []
+    assert [s["function"]["name"] for s in cleared.meta["tool_schemas"]] == ["read"]
+
+    # 6. 老存档缺省 skills 字段 -> status_only 只读查询正常且归一化为 []
+    legacy_id = "20250101_000000_legacy00-0000-0000-0000-000000000099"
+    legacy_dir = get_sessions_dir() / legacy_id
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "id": legacy_id,
+                "title": "legacy-no-skills",
+                "effort": "medium",
+                "baseline_effort": "medium",
+                "workspace_dir": str(ws),
+                "model": "test-model",
+                "provider": "",
+                "tools": ["read"],
+                "system_prompt": "",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (legacy_dir / "ui_messages.json").write_text(
+        json.dumps(
+            [
+                {"role": "user", "content": "hi", "rewind_to": 0},
+                {"role": "assistant", "blocks": [{"type": "text", "content": "legacy ok"}]},
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (legacy_dir / "api_messages.json").write_text("[]", encoding="utf-8")
+
+    so_file = _write_task(
+        tmp_path / "legacy_so.yaml",
+        f"status_only: true\nsession_id: {legacy_id}\n",
+    )
+    main.run(["--task", str(so_file)])
+    so_out = capsys.readouterr().out.rstrip("\n")
+    assert parse_subagent_report_header(so_out) == (legacy_id, "completed")
+    assert "legacy ok" in so_out
+    assert Session.load(legacy_id).meta["skills"] == []
 
 
 def test_followup_resume_idempotent_and_effort_lock(

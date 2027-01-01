@@ -372,8 +372,8 @@ def test_tools_and_mcp_orthogonal_validation_and_session_schema_freeze(
     ws = tmp_path / "ws"
     ws.mkdir()
 
-    # 1. tools 仅允许 6 个内置原语；传 MCP server 名或 <server>__<tool> 或 pwsh 一律 Fail-closed
-    for bad_tools in (["demo"], ["demo__echo"], ["pwsh"], ["read", "read"], "read"):
+    # 1. tools 仅允许 5 个内置原语；传 "skill"、MCP server 名或 <server>__<tool> 或 pwsh 一律 Fail-closed
+    for bad_tools in (["skill"], ["demo"], ["demo__echo"], ["pwsh"], ["read", "read"], "read"):
         with pytest.raises(ValueError):
             validate_tool_names(bad_tools)
     assert validate_tool_names(["read", "shell"]) == ["read", "shell"]
@@ -385,7 +385,7 @@ def test_tools_and_mcp_orthogonal_validation_and_session_schema_freeze(
     assert validate_mcp_servers([]) == []
     assert validate_mcp_servers(["demo"]) == ["demo"]
 
-    # 3. Session.create 持久化 mcp 并将内置 + MCP Schema 合并静态冻结进 meta.json
+    # 3. Session.create 持久化 mcp 并将内置 + MCP Schema 合并静态冻结进 meta.json（未传 skills 默认 [] 且无 skill schema）
     session = Session.create({
         "workspace_dir": str(ws),
         "model": "test-model",
@@ -395,13 +395,72 @@ def test_tools_and_mcp_orthogonal_validation_and_session_schema_freeze(
         "mcp": ["demo"],
         "system_prompt": "",
     })
+    assert session.skills == []
+    assert session.meta["skills"] == []
     assert session.mcp == ["demo"]
     assert session.meta["mcp"] == ["demo"]
     names = [s["function"]["name"] for s in session.meta["tool_schemas"]]
     assert names[0] == "read"
+    assert "skill" not in names
     assert "demo__counter_inc" in names and "demo__echo" in names
     orig_desc = session.meta["tool_schemas"][1]["function"]["description"]
     assert "(v1)" in orig_desc
+
+    # 3b. tools + skills + mcp 三维度组合顺序（tools -> skills -> mcp）与三元冻结 key 校验
+    skills_root = tmp_path / "skills"
+    for sk_name, sk_desc in (("alpha", "Alpha v1"), ("beta", "Beta v1")):
+        d = skills_root / sk_name
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text(f"---\ndescription: {sk_desc}\n---\n# {sk_name}\n", encoding="utf-8")
+    cfg_path = isolated_msh_home / "config.yaml"
+    cfg_lines = cfg_path.read_text(encoding="utf-8").splitlines()
+    cfg_path.write_text(
+        "\n".join(
+            f"skills_dir: {skills_root}" if line.startswith("skills_dir:") else line
+            for line in cfg_lines
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    combo = Session.create({
+        "workspace_dir": str(ws),
+        "model": "test-model",
+        "provider": "",
+        "effort": "medium",
+        "tools": ["read"],
+        "skills": ["alpha"],
+        "mcp": ["demo"],
+        "system_prompt": "",
+    })
+    combo_names = [s["function"]["name"] for s in combo.meta["tool_schemas"]]
+    assert combo_names[0] == "read"
+    assert combo_names[1] == "skill"
+    assert combo_names[2].startswith("demo__")
+    orig_skill_desc = combo.meta["tool_schemas"][1]["function"]["description"]
+    assert "Alpha v1" in orig_skill_desc
+
+    # 修改磁盘 SKILL.md 描述后，已有会话重载仍死保冻结 Schema（KV Cache 不破坏）
+    (skills_root / "alpha" / "SKILL.md").write_text(
+        "---\ndescription: Alpha v2\n---\n# alpha\n", encoding="utf-8"
+    )
+    combo_reloaded = Session.load(combo.id)
+    combo_body, combo_map, _ = loop.build_request(combo_reloaded)
+    assert [t["function"]["name"] for t in combo_body["tools"]][:3] == [
+        "read",
+        "skill",
+        "demo__counter_inc",
+    ]
+    assert list(combo_map.keys())[:3] == ["read", "skill", "demo__counter_inc"]
+    assert combo_body["tools"][1]["function"]["description"] == orig_skill_desc
+
+    # 改 skills 触发三元冻结 key 重编译（先清空，再选回拿到 Alpha v2）
+    combo_reloaded.update_config({"skills": []})
+    assert combo_reloaded.skills == []
+    assert "skill" not in [s["function"]["name"] for s in combo_reloaded.meta["tool_schemas"]]
+    combo_reloaded.update_config({"skills": ["alpha", "beta"]})
+    assert combo_reloaded.meta["tool_schemas"][1]["function"]["name"] == "skill"
+    assert "Alpha v2" in combo_reloaded.meta["tool_schemas"][1]["function"]["description"]
 
     # 4. 修改 mcp.json 的工具描述后，已有会话的 build_request 死保冻结 Schema（KV Cache 不破坏）
     _write_mcp_json(
@@ -414,7 +473,7 @@ def test_tools_and_mcp_orthogonal_validation_and_session_schema_freeze(
     assert body["tools"][1]["function"]["description"] == orig_desc
     assert "demo__counter_inc" in tool_map
 
-    # 仅改 system_prompt（未改 tools/mcp）保持原冻结 Schema
+    # 仅改 system_prompt（未改 tools/skills/mcp）保持原冻结 Schema
     reloaded.update_config({"system_prompt": "updated", "tools": ["read"], "mcp": ["demo"]})
     assert reloaded.meta["tool_schemas"][1]["function"]["description"] == orig_desc
 
@@ -431,7 +490,7 @@ def test_tools_and_mcp_orthogonal_validation_and_session_schema_freeze(
     assert next_sess.mcp == ["demo"]
     assert next_sess.meta["mcp"] == ["demo"]
 
-    # 6. 旧存档缺省 mcp 字段时无损加载为 []
+    # 6. 旧存档缺省 skills / mcp 字段时无损加载为 []
     legacy_id = "20250101_000000_legacy00-0000-0000-0000-000000000077"
     legacy_dir = get_sessions_dir() / legacy_id
     legacy_dir.mkdir(parents=True)
@@ -450,6 +509,8 @@ def test_tools_and_mcp_orthogonal_validation_and_session_schema_freeze(
     (legacy_dir / "ui_messages.json").write_text("[]", encoding="utf-8")
     (legacy_dir / "api_messages.json").write_text("[]", encoding="utf-8")
     legacy = Session.load(legacy_id)
+    assert legacy.skills == []
+    assert legacy.meta["skills"] == []
     assert legacy.mcp == []
     assert legacy.meta["mcp"] == []
 
@@ -662,8 +723,23 @@ def test_webui_protocol_mcp_servers_agents_preset_and_hot_reload(
         isolated_msh_home,
         {"demo": _make_demo_server_cfg(script)},
     )
+    skills_root = tmp_path / "skills"
+    (skills_root / "alpha").mkdir(parents=True)
+    (skills_root / "alpha" / "SKILL.md").write_text(
+        "---\ndescription: Alpha skill\n---\n# alpha\n", encoding="utf-8"
+    )
+    cfg_path = isolated_msh_home / "config.yaml"
+    cfg_lines = cfg_path.read_text(encoding="utf-8").splitlines()
+    cfg_path.write_text(
+        "\n".join(
+            f"skills_dir: {skills_root}" if line.startswith("skills_dir:") else line
+            for line in cfg_lines
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     (isolated_msh_home / "agents.yaml").write_text(
-        "- name: MCP助手\n  model: test-model\n  tools:\n    - read\n  mcp:\n    - demo\n",
+        "- name: MCP助手\n  model: test-model\n  tools:\n    - read\n  skills:\n    - alpha\n  mcp:\n    - demo\n",
         encoding="utf-8",
     )
     ws_dir = tmp_path / "workspace"
@@ -684,10 +760,18 @@ def test_webui_protocol_mcp_servers_agents_preset_and_hot_reload(
             async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
                 init = await recv_until(ws, "init_state")
                 assert init["tools"] == list(BUILTIN_TOOLS)
+                assert len(init["tools"]) == 5
+                assert "skill" not in init["tools"]
+                assert init["skills"] == ["alpha"]
+                init_keys = list(init.keys())
+                assert init_keys.index("tools") < init_keys.index("skills") < init_keys.index("mcp_servers")
                 assert "external_tools" not in init
                 assert init["mcp_servers"] == [{"name": "demo", "tool_count": 6}]
                 assert init["agents"][0]["name"] == "MCP助手"
+                assert init["agents"][0]["skills"] == ["alpha"]
                 assert init["agents"][0]["mcp"] == ["demo"]
+                agent_keys = list(init["agents"][0].keys())
+                assert agent_keys.index("tools") < agent_keys.index("skills") < agent_keys.index("mcp")
 
                 # submit_chat 传非法 mcp 返回 error
                 await ws.send(json.dumps({
@@ -759,7 +843,11 @@ def test_webui_protocol_mcp_servers_agents_preset_and_hot_reload(
                 assert updated["meta"]["mcp"] == []
                 assert [s["function"]["name"] for s in updated["meta"]["tool_schemas"]] == ["read"]
 
-                # reload_agents 清理活跃 MCP 进程与发现缓存，并下发最新 mcp_servers
+                # reload_agents 清理活跃 MCP 进程与发现缓存，并同步下发最新 skills 与 mcp_servers
+                (skills_root / "beta").mkdir(parents=True)
+                (skills_root / "beta" / "SKILL.md").write_text(
+                    "---\ndescription: Beta skill\n---\n# beta\n", encoding="utf-8"
+                )
                 _write_mcp_json(
                     isolated_msh_home,
                     {
@@ -771,6 +859,13 @@ def test_webui_protocol_mcp_servers_agents_preset_and_hot_reload(
                 await ws.send(json.dumps({"type": "reload_agents"}))
                 reloaded_msg = await recv_until(ws, "agents_updated")
                 assert "external_tools" not in reloaded_msg
+                assert reloaded_msg["skills"] == ["alpha", "beta"]
+                reloaded_keys = list(reloaded_msg.keys())
+                assert (
+                    reloaded_keys.index("agents")
+                    < reloaded_keys.index("skills")
+                    < reloaded_keys.index("mcp_servers")
+                )
                 assert reloaded_msg["mcp_servers"] == [
                     {"name": "demo", "tool_count": 6},
                     {"name": "second", "tool_count": 6},
@@ -798,7 +893,14 @@ def test_webui_protocol_mcp_servers_agents_preset_and_hot_reload(
                 assert (sess2.id, "demo") not in get_active_mcp_sessions()
 
     asyncio.run(run_case())
-    # 验证 agents.yaml 中非列表 mcp 会触发清晰错误
+    # 验证 agents.yaml 中非列表 skills / mcp 均会触发清晰错误
+    (isolated_msh_home / "agents.yaml").write_text(
+        "- name: 坏技能预设\n  skills: alpha\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="skills 不是列表"):
+        config.get_agents()
+
     (isolated_msh_home / "agents.yaml").write_text(
         "- name: 坏预设\n  mcp: demo\n",
         encoding="utf-8",

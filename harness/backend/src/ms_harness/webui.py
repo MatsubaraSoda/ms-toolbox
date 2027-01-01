@@ -23,6 +23,7 @@ from ms_harness.tools import (
     clear_mcp_cache,
     close_all_mcp_sessions,
     close_mcp_session,
+    discover_skills,
     list_mcp_servers_meta,
 )
 from ms_harness.tools.media import detect_media
@@ -303,12 +304,20 @@ async def ws_handler(websocket):
             **extra,
         })
 
+    async def discover_skill_names() -> tuple[list[str], str | None]:
+        try:
+            discovered = await asyncio.to_thread(discover_skills)
+            return [item["name"] for item in discovered], None
+        except (ValueError, RuntimeError, OSError) as e:
+            return [], str(e)
+
     async def send_init_state():
         agents, agents_error = [], None
         try:
             agents = get_agents()
         except (RuntimeError, OSError) as e:
             agents_error = str(e)
+        skills, skills_error = await discover_skill_names()
         mcp_servers, mcp_error = [], None
         try:
             mcp_servers = await asyncio.to_thread(list_mcp_servers_meta)
@@ -318,18 +327,21 @@ async def ws_handler(websocket):
             "type": "init_state",
             "agents": agents,
             "tools": list(BUILTIN_TOOLS),
+            "skills": skills,
             "mcp_servers": mcp_servers,
             "sessions": list_sessions(),
             "running_sessions": kernel.get_busy_sessions(),
         })
         if agents_error:
             await send_error("reload_agents", agents_error)
+        if skills_error:
+            await send_error("init_state", skills_error)
         if mcp_error:
             await send_error("init_state", mcp_error)
 
     webui_clients.add(websocket)
     try:
-        # 连接建立后，发送 Agent 预设列表、内置工具列表、历史对话列表、运行中对话列表
+        # 连接建立后，发送 Agent 预设列表、内置工具列表、可用技能列表、MCP Server 列表、历史对话列表、运行中对话列表
         await send_init_state()
 
         async for data in receive_from_frontend(websocket):
@@ -647,6 +659,7 @@ async def ws_handler(websocket):
                 except (RuntimeError, OSError) as e:
                     await send_error(msg_type, str(e))
                     continue
+                skills, skills_error = await discover_skill_names()
                 await close_all_mcp_sessions()
                 clear_mcp_cache()
                 mcp_servers, mcp_error = [], None
@@ -657,8 +670,11 @@ async def ws_handler(websocket):
                 await send_fn({
                     "type": "agents_updated",
                     "agents": agents,
+                    "skills": skills,
                     "mcp_servers": mcp_servers,
                 })
+                if skills_error:
+                    await send_error(msg_type, skills_error)
                 if mcp_error:
                     await send_error(msg_type, mcp_error)
 

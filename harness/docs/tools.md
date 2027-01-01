@@ -1,8 +1,8 @@
 # Harness 内置工具与原语开发契约
 
-本文档记录 Harness 内核自带 **6 大内置原语**（`read` / `write` / `edit` / `shell` / `subagent` / `skill`）的扁平化架构边界、同步/异步双模函数签名、Google Docstring 自动 Schema 解析规则与 `ToolResult` 双字段返回契约。
+本文档记录 Harness 内核自带 **5 大内置原语**（`read` / `write` / `edit` / `shell` / `subagent`）的扁平化架构边界、同步/异步双模函数签名、Google Docstring 自动 Schema 解析规则与 `ToolResult` 双字段返回契约。
 
-> 外部动态工具扩展已正交拆分至独立的标准 **`MCP (stdio & Streamable HTTP)`** 通道（`MSH_HOME/mcp.json` 与独立 `mcp` 参数），详见 [外部 MCP (stdio & Streamable HTTP) 接入与配置契约](./mcp.md)。
+> 垂直能力扩展已正交拆分至两条独立通道：声明式纯文本知识包见 [技能包（Scoped Skills）接入与配置契约](./skills.md)（独立 `skills` 参数，非空时按需挂载只读 `skill` 工具）；外部动态协议能力见 [外部 MCP (stdio & Streamable HTTP) 接入与配置契约](./mcp.md)（`MSH_HOME/mcp.json` 与独立 `mcp` 参数）。
 
 ---
 
@@ -10,16 +10,16 @@
 
 ### 1.1 全面扁平化与正交扩展边界铁律
 
-受 **Pi Agent** 与 **FreeHand** 启发，Harness 彻底取消“工具组（Tool Group）”概念，内置工具为独立一等原语（`BUILTIN_TOOLS`，共 **6 个**）：
+受 **Pi Agent** 与 **FreeHand** 启发，Harness 彻底取消“工具组（Tool Group）”概念，内置工具为独立一等原语（`BUILTIN_TOOLS`，共 **5 个**）：
 
 1. **宿主机文件系统三原语**：`read`、`write`、`edit`（恒定作用于宿主机 `HostFS`）
 2. **统一本地终端原语**：`shell`（启动时按 `sys.platform` 静态绑定 Windows PowerShell 7 或 Linux Bash）
-3. **编排与知识原语**：`subagent`、`skill`
+3. **子会话编排原语**：`subagent`
 
-- **独立挂载与严格 Fail-closed 校验（Clean Cut）**：每个内置原语在 `agents.yaml`、Web UI 设置栏、`subagent(..., tools=[...])` 与 `msh --task` 中逐一独立开关。后端通过单一入口 `validate_tool_names()` 执行严格精确校验：拒绝非列表、非字符串、空串或含首尾空白、重复项以及不在 `BUILTIN_TOOLS`（6 原语）集合中的任何未知/历史/MCP 工具名（不再内置 `pwsh` / `bash` 旧名映射或静默忽略垫片）。
-- **双轨正交扩展边界**：内置工具表保持极简稳定，不再扩充垂直领域工具；外部能力按形态走两条零侵入正交通道：
-  - **声明式知识与工作流规范**：通过遵循 `agentskills.io` 开放标准的 **`skill`** 只读工具按需加载（零代码执行入口）；
-  - **外部动态工具**：通过社区标准 **`MCP (stdio & Streamable HTTP)`**（`MSH_HOME/mcp.json`，独立参数 `mcp: list[str]` 按整组 Server 开关，支持 `includeTools` / `excludeTools` 子工具静态过滤）接入，详见 [mcp.md](./mcp.md)。
+- **独立挂载与严格 Fail-closed 校验（Clean Cut）**：每个内置原语在 `agents.yaml`、Web UI 设置栏、`subagent(..., tools=[...])` 与 `msh --task` 中逐一独立开关。后端通过单一入口 `validate_tool_names()` 执行严格精确校验：拒绝非列表、非字符串、空串或含首尾空白、重复项以及不在 `BUILTIN_TOOLS`（5 原语）集合中的任何未知/历史/`skill`/MCP 工具名（不再内置 `pwsh` / `bash` 旧名映射或静默忽略垫片）。
+- **三层正交能力边界（`tools` ➔ `skills` ➔ `mcp`）**：内置工具表保持极简稳定，不再扩充垂直领域工具；垂直扩展按形态走两条零侵入正交通道：
+  - **声明式知识与工作流规范（`skills`）**：通过遵循 `agentskills.io` 开放标准的独立参数 `skills: list[str]` 按技能包名称显式启用，编译期按需挂载只读 **`skill`** 工具（零代码执行入口，不依赖 `read`/`shell`），详见 [skills.md](./skills.md)；
+  - **外部动态工具（`mcp`）**：通过社区标准 **`MCP (stdio & Streamable HTTP)`**（`MSH_HOME/mcp.json`，独立参数 `mcp: list[str]` 按整组 Server 开关，支持 `includeTools` / `excludeTools` 子工具静态过滤）接入，详见 [mcp.md](./mcp.md)。
 
 ### 1.2 同步 / 异步双模与上下文闭包注入
 
@@ -64,15 +64,15 @@ async def shell(command: str, timeout: int = 30) -> str:
 所有工具文案、回执与错误提示一律保持**调用方中立（Caller-Agnostic）**，不使用第一人称 `"我"` 或假设上游必为人类用户，确保同一套文案在 `人类 ➔ 主 Agent` 与多层递归 `父 Agent ➔ Subagent` 调用链下语义均自洽。
 
 - **统一协议常量（`tools/utils.py`）**：导出 `ERROR_PREFIX = "错误："`、`TOOL_STOPPED_RESULT = "工具执行已中止。"` 与 `UNCAUGHT_EXCEPTION_PREFIX = "[Harness 工具内部未捕获异常]"` 作为单一事实来源，供 `loop.py`、`handoff.py` 与各工具模块共享引用（禁止硬编码复制）。
-- **预期内的业务错误（返回 `ToolError`）**：`ToolError` 是 `str` 子类（定义于 `tools/utils.py`），模型收到的文本不变，内核据此把 UI 工具块标为 `failed`。除 `shell` 非零退出报文（`exit_code: N\noutput:\n...`）与 `subagent` 状态报文（`session_id: ...\nstatus: error\n\n...`）保留既有键值结构外，其余内置工具与 `loop.py` 未知工具的失败文案统一使用 `ERROR_PREFIX`（`错误：`）开头。失败分支须显式返回：
+- **预期内的业务错误（返回 `ToolError`）**：`ToolError` 是 `str` 子类（定义于 `tools/utils.py`），模型收到的文本不变，内核据此把 UI 工具块标为 `failed`。除 `shell` 非零退出报文（`exit_code: N\noutput:\n...`）与 `subagent` 状态报文（`session_id: ...\nstatus: error\n\n...`）保留既有键值结构外，其余内核原生工具与 `loop.py` 未知工具的失败文案统一使用 `ERROR_PREFIX`（`错误：`）开头。失败分支须显式返回：
   - `read` / `write` / `edit`：所有 `错误：…` 分支（`read` 对不支持对应模态模型的 `[图片已省略：…]` / `[PDF已省略：…]` / `[音频已省略：…]` / `[视频已省略：…]` 提示不算失败）；
   - `shell`：平台不支持、可执行文件缺失、超时、命令 `exit_code != 0`（文本格式不变）；
-  - `skill`：`skills_dir` 未配置或不存在、传 `path` 但未传 `name`、非法技能名（路径穿越 / 非单纯一级子目录名）、目标技能缺失（附可用清单提示）、`path` 不在 `SKILL.md` 或 `scripts/` / `references/` / `assets/` 非隐藏白名单内、路径/软链越界、目标文件缺失、含 `\x00` 二进制文件或非 UTF-8 编码；
-  - `subagent`：所有前置校验拒绝（统一剥离内层重复 `错误：` 后输出 `错误：子会话未启动（前置校验未通过）：…`），以及回执 `status: error`（查阅手册、`completed`、`handoff`、`async_launched`、`queued`、`running`、`stopped`、`max_steps` 不算失败）。
+  - `subagent`：所有前置校验拒绝（统一剥离内层重复 `错误：` 后输出 `错误：子会话未启动（前置校验未通过）：…`），以及回执 `status: error`（查阅手册、`completed`、`handoff`、`async_launched`、`queued`、`running`、`stopped`、`max_steps` 不算失败）；
+  - `skill`（按需挂载的内核原生工具，在 `loop.py` 中与 5 大内置原语同属 `_NATIVE_TOOL_NAMES`）：`name` 无效 / 为空 / 含空白 / 未在本会话 `skills` 白名单启用（附本会话已启用列表）、`skills_dir` 未配置或不存在、目标技能目录或 `SKILL.md` 缺失、`path` 不在 `SKILL.md` 或 `scripts/` / `references/` / `assets/` 非隐藏白名单内、路径/软链越界、目标文件缺失、含 `\x00` 二进制文件或非 UTF-8 编码（详见 [skills.md](./skills.md)）。
 - **系统元提示统一采用半角方括号 `[...]`**：模态省略（`[图片已省略：…]` / `[PDF已省略：…]` / `[音频已省略：…]` / `[视频已省略：…]`）、附件溯源与读取失败降级（`[附件: …]`、`[用户附件: …]`、`[附件读取失败: …]`）、分页与正文截断以及子会话状态说明均统一使用 `[...]` 包裹。
 - **非预期的代码异常（`loop.py` 兜底捕获，不捕获 `asyncio.CancelledError`）**：若工具函数内部抛出未捕获 `Exception`，`loop.py` 一律先将完整堆栈落盘至 `session.save_error(full_tb)`（`error.txt`），并标记该工具块为 `status="failed"`、作为 `role: "tool"` 写回协议轨，绝不打断或崩溃会话循环；回传文案按来源分流：
-  - **内置工具**：经 `_format_compact_traceback()` 过滤最外层调度帧并裁剪中间栈帧（超过 6 帧仅留前 2 后 4、全文上限 2400 字符），以 `UNCAUGHT_EXCEPTION_PREFIX` 开头回传精简堆栈与弹性处理指引；
-  - **非内置工具（MCP 工具）**：统一格式化为 `错误：<ExceptionType>: <detail>`（若异常文本已以 `错误：` 开头则原样保留，空详情仅输出 `错误：<ExceptionType>`），便于模型直接理解失败原因并自纠，同时保留完整堆栈在 `error.txt` 中供排查。
+  - **内核原生工具（`_NATIVE_TOOL_NAMES`，含 5 大内置原语与按需挂载的 `skill`）**：经 `_format_compact_traceback()` 过滤最外层调度帧并裁剪中间栈帧（超过 6 帧仅留前 2 后 4、全文上限 2400 字符），以 `UNCAUGHT_EXCEPTION_PREFIX` 开头回传精简堆栈与弹性处理指引；
+  - **外部扩展工具（MCP 工具）**：统一格式化为 `错误：<ExceptionType>: <detail>`（若异常文本已以 `错误：` 开头则原样保留，空详情仅输出 `错误：<ExceptionType>`），便于模型直接理解失败原因并自纠，同时保留完整堆栈在 `error.txt` 中供排查。
 
 ### 2.2 `ToolResult` 双字段契约
 
@@ -152,45 +152,44 @@ async def shell(command: str, timeout: int = 30) -> str:
    - 模型 ID、支持模态（对不支持 `"image"` 的纯文本模型显式提示勿派看图任务）、上下文窗口（如 `1.05M` / `1M` / `200K`）、配置的 `provider` 与默认 `effort`（如 `默认 effort: \`max\`` 或 `默认 effort: \`medium\``）；
    - 真实单价（`$/1M`，优先取匹配 `provider` 端点的折扣价如 `google-ai-studio/flex`，未命中或失败时静默回退顶层模型价），若存在 `pricing.overrides[].min_prompt_tokens` 长上下文涨价悬崖则紧跟警示（如 `⚠️ >272K 涨至 In $16.00 / Out $60.00`）；
    - 自定义 `note` 与精简后的官方 `description`（去 Markdown / URL 噪音，截断在 160 字符以内）；
-   - 若处于离线环境或非 OpenRouter 渠道，100% 优雅回退为基础展示，绝不报错或阻塞主事件循环；同时输出 `format_tools_doc()` 提取的 6 大内置原语职责清单、若配置了 `mcp.json` 则追加 `format_mcp_doc()` 提取的 `可用 mcp Servers` 简表（`- "<name>" (<N> tools): <tool1, tool2, ...>`）、`effort` 与 `workspace_dir` 规则、**本地工作区相对路径交接铁律**以及调用模式与前后台速查。
-3. **四分支路由、`effort` / `workspace_dir` / `mcp` 可选参数与类 HTTP 报文回传**：
+   - 若处于离线环境或非 OpenRouter 渠道，100% 优雅回退为基础展示，绝不报错或阻塞主事件循环；同时按 `tools` ➔ `skills` ➔ `mcp` 顺序输出 `format_tools_doc()` 提取的 5 大内置原语职责清单、若存在可用技能则追加 `format_skills_doc()` 提取的 `可用 skills` 简表（`- "<name>": <description>`）、若配置了 `mcp.json` 则追加 `format_mcp_doc()` 提取的 `可用 mcp Servers` 简表（`- "<name>" (<N> tools): <tool1, tool2, ...>`），以及 `effort` / `workspace_dir` 规则、**本地工作区相对路径交接铁律**与调用模式/前后台速查。
+3. **四分支路由、`effort` / `workspace_dir` / `skills` / `mcp` 可选参数与类 HTTP 报文回传**：
    - 根据入参路由为：**查阅手册**（全空参）、**新建会话**（`session_id` 空 + `prompt` + `model`）、**多轮追问**（已有 `session_id` + 非空 `prompt`）或**中断续跑**（已有 `session_id` + 空 `prompt`；对已正常完成且无排队/后台子任务的会话，以及停在 `reason="handoff"` 的已交接原会话，均直接幂等返回结果、无任何写入；其余中断则继续运行以恢复或消费队列）。
    - **`effort` 可选参数**：接受 OpenRouter 7 档（`max` / `xhigh` / `high` / `medium` / `low` / `minimal` / `none`）；去首尾空白后非空且不在 7 档内（含 `"default"`）一律返回前置校验 `ToolError`（列出 7 档，不创建/不修改会话）。新建留空采用 `subagents.yaml` 预设或默认 `medium`；唤醒已有会话留空保持不变，传入有效 7 档时若目标为历史 `baseline_effort == ""` 旧存档则返回 `ToolError` 拒绝修改，否则经 `_preflight` 预检后随 `update_config` 落盘。
    - **`workspace_dir` 可选参数**：子会话独立工作区目录路径（决定 `read` / `write` / `edit` 相对路径根目录与 `shell` 默认工作目录）；去首尾空白后非空时先 `expanduser()`，相对路径相对于**当前父会话 `workspace_dir`** 解析（`(Path(parent_workspace_dir) / p).resolve()`），绝对路径直接 `.resolve()`，必须存在且为目录（否则返回前置校验 `ToolError`）。新建留空继承父会话工作区；唤醒已有会话留空保持子会话原工作区不变，非空则经 `_preflight` 预检后随 `update_config` 落盘。
-   - 子会话拥有独立的 `child_session_id` 与独立上下文；传入 `tools` 时经 `validate_tool_names()` 严格 Fail-closed 校验（仅限 6 大内置原语），传入 `mcp` 时经 `validate_mcp_servers()` 严格 Fail-closed 校验（按整组 Server 名称校验，新建默认空列表、唤醒不传则保持不变），两者合并编译并静态冻结为 `meta.tool_schemas`。
+   - 子会话拥有独立的 `child_session_id` 与独立上下文；传入 `tools` 时经 `validate_tool_names()` 严格 Fail-closed 校验（仅限 5 大内置原语），传入 `skills` 时经 `validate_skill_names()` 严格 Fail-closed 校验（按技能名称精确选择，新建默认空列表、唤醒不传则保持不变），传入 `mcp` 时经 `validate_mcp_servers()` 严格 Fail-closed 校验（按整组 Server 名称校验，新建默认空列表、唤醒不传则保持不变），三者按 `tools` ➔ `skills` ➔ `mcp` 顺序合并编译并静态冻结为 `meta.tool_schemas`。
    - 执行完毕后统一按 **`session_id: <id>\nstatus: <completed|handoff|max_steps|error|stopped|async_launched|queued|running>\n\n<body>`** 格式回传：正常完成时提纯最后一轮最后一个 `text` 正文块；触发 `handoff` 时保留并回传交接总结正文、接力新会话 `next_session_id` 及直接唤醒接力新会话的调用指引。
 4. **前台 / 后台与只读查询**（`run_in_background`、`status_only`，均默认 `False`；调度细节见 [内核契约](./kernel.md) §3.4）：
 
    | 调用 | 目标状态 | 行为 |
    | --- | --- | --- |
    | 任意带 `session_id` 的执行调用 | 自身，或沿同步等待链 / 后台归属链的祖先 | 拒绝（防环路与死锁） |
-   | `status_only=True` | 任意（须已存在） | 只读：运行中返回 `running` + 正在生成参数的工具名 / 草稿 / 当前工具单行紧凑参数摘要（换行折叠且 120 字符安全截断：`read` 含 `path`/`offset`/`limit`、`write` 含 `path`/字符数、`edit` 含 `path`、`shell`（及旧名 `pwsh`/`bash` 兜底）含 `command`/`timeout`、`skill` 显示 `skill()` 或 `skill(<name>)`、`subagent` 含 `status_only`/`manual`/`session_id`/`title`/`prompt`/`model`/`effort`/`ws`/`bg=True`，格式为 `[正在执行工具] <name>: <summary>`）/ 最近正文摘要；空闲返回真实状态与结论。忽略其他参数，不启动、不弹中断、不改归属 |
+   | `status_only=True` | 任意（须已存在） | 只读：运行中返回 `running` + 正在生成参数的工具名 / 草稿 / 当前工具单行紧凑参数摘要（换行折叠且 120 字符安全截断：`read` 含 `path`/`offset`/`limit`、`write` 含 `path`/字符数、`edit` 含 `path`、`shell`（及旧名 `pwsh`/`bash` 兜底）含 `command`/`timeout`、`skill` 显示 `skill(<name>)` 或 `skill(<name>, <path>)`（无参兜底 `skill`）、`subagent` 含 `status_only`/`manual`/`session_id`/`title`/`prompt`/`model`/`effort`/`ws`/`bg=True`，格式为 `[正在执行工具] <name>: <summary>`）/ 最近正文摘要；空闲返回真实状态与结论。忽略其他参数，不启动、不弹中断、不改归属 |
    | 空 `prompt` | 空闲且已完结（无中断+无队列+无后台子任务，或停在 `handoff` 中断） | 幂等直接返回结果（`handoff` 提示唤醒 `next_session_id` 或传非空 `prompt`） |
    | `run_in_background=True` | 空闲（新建 / 追问 / 续跑） | 先用 `build_request` 校验（失败则不落盘、不启动），再启动并返回 `async_launched` |
-   | `run_in_background=True` + `prompt` | 忙碌 | `prompt` 以 `kind="user"` 入子会话队列，归属改挂当前会话，返回 `queued`；`effort` / `workspace_dir` / `tools` / `mcp` / `system_prompt` / `title` 不生效 |
+   | `run_in_background=True` + `prompt` | 忙碌 | `prompt` 以 `kind="user"` 入子会话队列，归属改挂当前会话，返回 `queued`；`effort` / `workspace_dir` / `tools` / `skills` / `mcp` / `system_prompt` / `title` 不生效 |
    | `run_in_background=True` 无 `prompt` | 忙碌 | 仅返回 `running` 提示 |
    | `run_in_background=False` | 忙碌 | 拒绝 |
    | `run_in_background=False` | 空闲 | 撤销原有后台归属，同步等待子会话静默后返回结果 |
 
    “忙碌”指运行中，或正被某调用方同步等待。
 
-### 3.4 `skill` 独立只读技能工具契约（`tools/skill.py`，遵循 `agentskills.io` 开放标准）
+### 3.4 按需挂载的只读技能工具（`skill`）
 
-`skill(name="", path="")` 是严格遵循 **`agentskills.io` 开放标准**的独立只读技能知识加载工具，**零代码执行入口、不依赖 `read` 或 `shell` 工具即可独立完成技能全量知识查阅**，采用单一全局 `skills_dir` 与渐进自省设计（会话中途增删 Skill 热生效，且绝不动态改写工具 Schema 以 100% 保护 Prompt Cache）：
+`skill` 工具已从 `BUILTIN_TOOLS`（5 大内置原语）正交拆分至独立的会话级能力通道 **`skills: list[str]`**（默认 `[]` Opt-in）：
 
-1. **单一全局大本营（`_get_skill_roots(cfg)`）**：仅读取 `config.yaml` 中配置的全局 `skills_dir`（为空则返回 `[]`），绝不扫描任何项目工作区下的隐式 `.skills` 目录；兼容目录软链接与 Windows Junction。
-2. **纯静态 Docstring**：`name` 与 `path` 均标注为 `optional`（`required: []`），明确声明只读语义与 `agentskills.io` 标准目录白名单。
-3. **第 1 跳（空参 `skill()`，目录自省）**：未配置或目录不存在时返回 `ToolError`（若 `name` 为空却传入了 `path` 亦返回 `ToolError`）；实时扫描一级非隐藏子目录中含 `SKILL.md` 的目录，用 `ruamel.yaml` 的 `YAML(typ="safe")` 解析顶部 frontmatter（`--- ... ---`）并将 `description` 压平为单行（缺失或 YAML 损坏时容错回退正文首段非空文本，不崩溃）；清单始终以**实际子目录文件夹名**为权威标识符（按目录名排序），空目录返回明确提示文本。
-4. **第 2 跳（仅传 `skill(name="...")`，加载主文档与附属清单）**：严格拒绝包含 `/`、`\`、`..`、`:`、`\x00`、隐藏前缀 `.` 或非单纯一级子目录名的非法 `name`，并确保 `SKILL.md` 解析后未越出所在 `skill_dir`（允许 `skill_dir` 本身为目录软链接 / Junction）；未命中时返回 `ToolError` 并附上当前可用技能名列表；命中后返回以正斜杠 `skill_dir.resolve().as_posix()` 为定位头的 `# Skill: <name>\nskill_dir: <posix_path>\n\n<SKILL.md 内容>`。若技能包下存在 `agentskills.io` 标准子目录（`scripts/`、`references/`、`assets/`），`_scan_standard_files()` 递归列出其中非隐藏常规文件（跳过 `.` 开头、`__pycache__` 及越界软链），在末尾追加 `## 包内附属文件（可通过 skill(name="<name>", path="<rel_path>") 读取纯文本）` 清单。
-5. **第 3 跳（带参 `skill(name="...", path="...")`，标准白名单只读文件读取）**：`_normalize_skill_rel_path()` 将反斜杠归一化为正斜杠并仅放行 `SKILL.md` 或 `scripts/`、`references/`、`assets/` 下的非隐藏相对路径（拒绝绝对路径、`..`、隐藏段、冒号、`\x00` 及标准子目录外的任意路径如 `README.md` / `secrets.txt`），随后通过 `resolve().is_relative_to(skill_dir)` 阻断软链越界。所有读取走 `_read_utf8_text_file()`：拒绝含 `\x00` 的二进制文件与非 UTF-8 文件，按 `utf-8-sig` 解码并统一归一化为 LF（`\n`）换行，超过 `SKILL_MAX_CHARS = 50000` 字符时截断并在末尾附 `[文件共 N 字符，超出 50000 字符上限，仅展示前 50000 字符]` 提示。
+- 仅当会话启用的 `skills` 列表非空时，由 `tools/skill.py` 的 `build_skill_schema()` 与 `create_skill_tool()` 动态编译 `skill(name, path="")` 专属 Schema（将已启用技能目录嵌入 `description` 并以 `enum` 锁定 `name`）并静态冻结写入 `meta.tool_schemas`；
+- 当 `skills == []` 时完全不注册 `skill` 工具，零 Schema 占位。
+
+完整的 `agentskills.io` 对齐取舍、单一全局 `skills_dir` 发现与校验规则、执行期只读安全契约及全栈 6 层入口速查，见 [技能包（Scoped Skills）接入与配置契约](./skills.md)。
 
 ---
 
 ## 4. 内置原语调整对齐清单（维护参考）
 
-日常扩展声明式知识与工作流优先通过 **`skill`**（`agentskills.io`），扩展外部工具优先通过标准 **`MCP (stdio & Streamable HTTP)`**（[mcp.md](./mcp.md)），保持 6 大内置原语稳定。若未来确需调整内置原语本身，按序对齐以下 4 处即可：
+日常扩展声明式知识与工作流优先通过 **`skills`**（`agentskills.io`，见 [skills.md](./skills.md)），扩展外部工具优先通过标准 **`MCP (stdio & Streamable HTTP)`**（见 [mcp.md](./mcp.md)），保持 5 大内置原语稳定。若未来确需调整内置原语本身，按序对齐以下 4 处即可：
 
 1. **工具实现模块（`harness/backend/src/ms_harness/tools/<module>.py`）**：编写带规范 Google Docstring 的函数及闭包工厂函数。
 2. **工具注册表与组装闸门（`harness/backend/src/ms_harness/tools/__init__.py`）**：同步更新 `BUILTIN_TOOLS`、`format_tools_doc()`、`build_tool_schemas()` 与 `build_tool_map()`（`subagent` 空参手册的内置工具清单与 `validate_tool_names()` 会自动随之更新）。
 3. **前端内置工具清单**：内置勾选项由后端 `init_state.tools`（即 `BUILTIN_TOOLS`）动态下发，无需改 HTML；同步 `harness/frontend/src/agent-preset.ts` 的回退清单 `DEFAULT_TOOLS`（`normalizeTools()` 仅做保序去重）。
-4. **前端消息流工具展示（`harness/frontend/src/messages/tool-block.ts`）**：内置工具对齐图标、动作文案、参数生成期文案（`drafting`）与 `TARGET_KEYS`；所有非内置工具（包括 MCP `<server>__<tool>`）自动走通用 `Wrench` 扳手分支与通用入参摘要，无需硬编码。
+4. **前端消息流工具展示（`harness/frontend/src/messages/tool-block.ts`）**：内置工具（及按需挂载的 `skill` 专属卡片）对齐图标、动作文案、参数生成期文案（`drafting`）与 `TARGET_KEYS`；所有外部扩展工具（包括 MCP `<server>__<tool>`）自动走通用 `Wrench` 扳手分支与通用入参摘要，无需硬编码。

@@ -79,6 +79,7 @@ export interface McpServerSpec {
 
 export interface HarnessOptions {
   handoffTokens?: number;
+  skills?: Record<string, string>;
   mcpServers?: Record<string, McpServerSpec>;
   envVars?: Record<string, string>;
   agentsYaml?: (workspace: string) => string[];
@@ -114,6 +115,16 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
   ];
   if (options.handoffTokens !== undefined) {
     configLines.push(`handoff_tokens: ${options.handoffTokens}`);
+  }
+  if (options.skills !== undefined) {
+    const skillsDir = path.join(home, "skills");
+    fs.mkdirSync(skillsDir, { recursive: true });
+    for (const [name, content] of Object.entries(options.skills)) {
+      const skillPath = path.join(skillsDir, name);
+      fs.mkdirSync(skillPath, { recursive: true });
+      fs.writeFileSync(path.join(skillPath, "SKILL.md"), content, "utf-8");
+    }
+    configLines.push(`skills_dir: '${skillsDir.replace(/'/g, "''")}'`);
   }
   write("config.yaml", configLines);
   if (options.mcpServers) {

@@ -373,3 +373,95 @@ def test_cancel_during_build_request_writes_stopped_interrupt(
         assert updates[-1] == [{"type": "interrupt", "reason": "stopped"}]
 
     asyncio.run(run_case())
+
+
+def test_scoped_skills_loop_execution_whitelist_and_native_exception_routing(
+    isolated_msh_home: Path,
+    fake_llm,
+    make_session,
+    tmp_path: Path,
+):
+    from ms_harness.tools.utils import ERROR_PREFIX
+
+    skills_root = tmp_path / "skills"
+    alpha_dir = skills_root / "alpha"
+    (alpha_dir / "references").mkdir(parents=True)
+    (alpha_dir / "SKILL.md").write_text(
+        "---\ndescription: Alpha skill\n---\n# Alpha\nALPHA_GUIDE\n",
+        encoding="utf-8",
+    )
+    (alpha_dir / "references" / "guide.md").write_text("ALPHA_REF_CONTENT", encoding="utf-8")
+
+    beta_dir = skills_root / "beta"
+    beta_dir.mkdir(parents=True)
+    (beta_dir / "SKILL.md").write_text(
+        "---\ndescription: Beta skill\n---\n# Beta\nBETA_SECRET_CONTENT\n",
+        encoding="utf-8",
+    )
+
+    cfg_path = isolated_msh_home / "config.yaml"
+    lines = cfg_path.read_text(encoding="utf-8").splitlines()
+    updated = [
+        f"skills_dir: {skills_root}" if line.startswith("skills_dir:") else line
+        for line in lines
+    ]
+    cfg_path.write_text("\n".join(updated) + "\n", encoding="utf-8")
+
+    async def run_case():
+        # 1. 空 skills 会话不注册 skill schema 与 tool_map
+        no_skill_sess = make_session(prompt="无技能", tools=["read"])
+        s0, m0 = no_skill_sess.get_frozen_tools()
+        assert [s["function"]["name"] for s in s0] == ["read"]
+        assert list(m0.keys()) == ["read"]
+
+        # 2. 启用 alpha 技能：验证冻结顺序 tools -> skills、正常调用、未启用拦截与原生未捕获异常分流
+        session = make_session(prompt="查阅技能", tools=["read"], skills=["alpha"])
+        frozen_schemas, frozen_map = session.get_frozen_tools()
+        assert [s["function"]["name"] for s in frozen_schemas] == ["read", "skill"]
+        assert list(frozen_map.keys()) == ["read", "skill"]
+        assert frozen_schemas[1]["function"]["parameters"]["properties"]["name"]["enum"] == ["alpha"]
+
+        fake_llm.push_tool_call("skill", {"name": "alpha"}, call_id="c_s1")
+        fake_llm.push_tool_call(
+            "skill",
+            {"name": "alpha", "path": "references/guide.md"},
+            call_id="c_s2",
+        )
+        fake_llm.push_tool_call("skill", {"name": "beta"}, call_id="c_s3")
+        fake_llm.push_tool_call("skill", {"unexpected_param": 1}, call_id="c_s4")
+        fake_llm.push_text("技能查阅完成")
+
+        await kernel.run(session)
+
+        # 请求头中 tools 顺序保持 ["read", "skill"]
+        assert [t["function"]["name"] for t in fake_llm.requests[0]["tools"]] == ["read", "skill"]
+
+        reloaded = Session.load(session.id)
+        assert reloaded.get_interrupt() is None
+        tool_blocks = [
+            b for b in reloaded.ui_messages[-1]["blocks"] if b["type"] == "tool"
+        ]
+        assert len(tool_blocks) == 4
+
+        assert tool_blocks[0]["status"] == "completed"
+        assert "ALPHA_GUIDE" in tool_blocks[0]["result"]
+        assert "references/guide.md" in tool_blocks[0]["result"]
+
+        assert tool_blocks[1]["status"] == "completed"
+        assert tool_blocks[1]["result"] == "ALPHA_REF_CONTENT"
+
+        # 未启用技能由白名单二次拦截返回 ToolError，loop 不崩溃
+        assert tool_blocks[2]["status"] == "failed"
+        assert tool_blocks[2]["result"].startswith(ERROR_PREFIX)
+        assert "BETA_SECRET_CONTENT" not in tool_blocks[2]["result"]
+
+        # loop.py 将 "skill" 归类为内核原生工具：未捕获异常走 UNCAUGHT_EXCEPTION_PREFIX 分支
+        assert tool_blocks[3]["status"] == "failed"
+        assert tool_blocks[3]["result"].startswith(
+            f"{UNCAUGHT_EXCEPTION_PREFIX} 工具 'skill' 抛出 TypeError:"
+        )
+        assert "处理指引：" in tool_blocks[3]["result"]
+        error_txt = (session.session_dir / "error.txt").read_text(encoding="utf-8")
+        assert "TypeError" in error_txt
+
+    asyncio.run(run_case())

@@ -11,6 +11,7 @@ export interface SessionConfig {
   model: string;
   provider: string;
   tools: string[];
+  skills: string[];
   mcp: string[];
   system_prompt: string;
 }
@@ -167,6 +168,7 @@ export type ServerMessage =
       type: "init_state";
       agents: AgentPreset[];
       tools: string[];
+      skills?: string[];
       mcp_servers?: McpServerInfo[];
       sessions: SessionSummary[];
       running_sessions: string[];
@@ -257,7 +259,7 @@ export type ServerMessage =
       meta: SessionMeta;
       sessions: SessionSummary[];
     }
-  | { type: "agents_updated"; agents: AgentPreset[]; mcp_servers?: McpServerInfo[] }
+  | { type: "agents_updated"; agents: AgentPreset[]; skills?: string[]; mcp_servers?: McpServerInfo[] }
   | { type: "workspace_error"; message: string }
   /** session_id 目前仅 load_session 的失败回执携带 */
   | { type: "error"; request_type: string; message: string; session_id?: string };

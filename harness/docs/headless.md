@@ -32,7 +32,7 @@ msh --task path/to/task.yaml
 
 ## 2. `task.yaml` 标准格式与严格校验
 
-使用 `ruamel.yaml`（`YAML(typ="safe")`）按 UTF-8 读取，顶层必须是键值映射（YAML `dict`），且**仅允许以下 11 个顶层键**（出现任何未知键立即以 `exit 2` 报错，防止拼写错误静默失效）：
+使用 `ruamel.yaml`（`YAML(typ="safe")`）按 UTF-8 读取，顶层必须是键值映射（YAML `dict`），且**仅允许以下 12 个顶层键**（出现任何未知键立即以 `exit 2` 报错，防止拼写错误静默失效）：
 
 ```yaml
 # session_id: ""                      # 留空新建会话；填已有 ID 则追问 / 续跑 / status_only 查询
@@ -42,11 +42,13 @@ model: "google/gemini-4-hydrogen"     # 新建必填：任意 OpenRouter 模型 
 provider: ""                          # 可选：锁定单一上游渠道 slug（留空自动路由；唤醒显式 "" 可清空锁定）
 effort: "medium"                      # 可选：max / xhigh / high / medium / low / minimal / none（新建默认 medium）
 workspace_dir: "."                    # 可选：新建默认 os.getcwd()；相对路径 resolve 后校验目录存在
-tools:                                # 可选：仅限 6 个内置原语（read / write / edit / shell / subagent / skill）
+tools:                                # 可选：仅限 5 个内置原语（read / write / edit / shell / subagent）
   - read                              #       严格 Fail-closed 校验：未知、重复或非法工具名直接报 exit 2
   - write
   - edit
   - shell
+skills:                               # 可选：会话级启用的技能包目录名列表（须存在于 config.yaml 的 skills_dir）
+  - code-review                       #       严格 Fail-closed 校验：未知、重复或非法名称直接报 exit 2
 mcp:                                  # 可选：启用的 MCP Server 整组名称列表（须在 MSH_HOME/mcp.json 中定义）
   - web                               #       严格 Fail-closed 校验：未知或重复 Server 名直接报 exit 2
 system_prompt: ""                     # 可选：系统提示词（新建默认空；唤醒省略或 null 则保持不变）
@@ -65,7 +67,8 @@ prompt: |                             # 新建必填；已有会话留空可原�
 | `provider` | `str`（可选） | 新建默认 `""`；更新时显式 `""` 表示清空渠道锁定（恢复自动路由） |
 | `effort` | `str`（可选） | 统一 OpenRouter 7 档 `VALID_EFFORTS = ("max", "xhigh", "high", "medium", "low", "minimal", "none")`（不再支持 `"default"`）。新建时省略 / `null` / `""` 归一为默认 `"medium"`，传 `"default"` 或其他非法值报 `exit 2`；更新已有会话时省略 / `null` 保持不变，显式传 `""` / `"default"` / 非法值报 `exit 2`，对历史 `baseline_effort == ""` 旧存档尝试改档触发锁定报错 `exit 2`（见 [session.md](./session.md) §2） |
 | `workspace_dir` | `str`（可选） | 新建缺省取 `os.getcwd()`；相对路径按 `Path(raw).expanduser().resolve()` 解析，必须 `is_dir()`；更新时显式传空串报 `exit 2` |
-| `tools` | `list[str]`（可选） | 新建默认 `[]`；直接经 `validate_tool_names()` 严格 Fail-closed 校验，所有元素须不重复且仅属于 `BUILTIN_TOOLS`（6 内置原语，不再内置 `pwsh`/`bash` 旧名映射），非法或未知报 `exit 2` |
+| `tools` | `list[str]`（可选） | 新建默认 `[]`；直接经 `validate_tool_names()` 严格 Fail-closed 校验，所有元素须不重复且仅属于 `BUILTIN_TOOLS`（5 内置原语，不再内置 `pwsh`/`bash` 旧名映射），非法或未知报 `exit 2` |
+| `skills` | `list[str]`（可选） | 新建默认 `[]`；直接经 `validate_skill_names()` 严格 Fail-closed 校验，所有元素须不重复且属于全局 `skills_dir` 中存在的技能目录名（见 [skills.md](./skills.md)），非法或未知报 `exit 2` |
 | `mcp` | `list[str]`（可选） | 新建默认 `[]`；直接经 `validate_mcp_servers()` 严格 Fail-closed 校验，所有元素须不重复且属于 `MSH_HOME/mcp.json` 中定义的 Server 名称（见 [mcp.md](./mcp.md)），非法或未知报 `exit 2` |
 | `system_prompt` | `str`（可选） | 新建默认 `""`；保留原文换行；更新时省略或 `null` 保持不变，显式 `""` 可清空 |
 | `title` | `str`（可选） | 去首尾空白；新建留空用默认时间戳标题；更新时非空才覆盖 |
@@ -77,9 +80,9 @@ prompt: |                             # 新建必填；已有会话留空可原�
 ## 3. 执行路由（与 `subagent` 工具同构）
 
 1. **`status_only: true`（只读查询）**：校验 `session_id` 存在后加载 `Session`，零副作用输出 `format_subagent_result(session)`（注：独立 CLI 进程不共享 Web UI 内存中的 `running_tasks`，仅反映磁盘已落盘状态）。
-2. **新建（`session_id` 为空）**：校验 `prompt`、`model`、`workspace_dir`、`tools` 与 `mcp` → 组装完整 7 配置键（`workspace_dir`、`model`、`provider`、`effort`、`tools`、`mcp`、`system_prompt`）→ `Session.create(cfg, title=title)` → `session.add_user_message(prompt)` → 执行 `kernel.build_request(session)` 预检（失败则立即 `Session.delete(session.id)` 不留脏存档，输出 `错误：...` 并 `exit 2`）→ `await kernel.run(session)`（`finally` 中调用 `await close_all_mcp_sessions()` 确定性清理该任务拉起的所有 MCP 子进程与 HTTP 会话）→ 重新 `Session.load(session.id)` 并输出报文。
+2. **新建（`session_id` 为空）**：校验 `prompt`、`model`、`workspace_dir`、`tools`、`skills` 与 `mcp` → 组装完整 8 配置键（`workspace_dir`、`model`、`provider`、`effort`、`tools`、`skills`、`mcp`、`system_prompt`）→ `Session.create(cfg, title=title)` → `session.add_user_message(prompt)` → 执行 `kernel.build_request(session)` 预检（失败则立即 `Session.delete(session.id)` 不留脏存档，输出 `错误：...` 并 `exit 2`）→ `await kernel.run(session)`（`finally` 中调用 `await close_all_mcp_sessions()` 确定性清理该任务拉起的所有 MCP 子进程与 HTTP 会话）→ 重新 `Session.load(session.id)` 并输出报文。
 3. **已有会话 — 幂等完结**：`prompt` 为空且 `_is_finished(session)` 为真（无中断且无待处理队列/后台任务，或中断原因为 `handoff`）时，直接输出 `format_subagent_result(session)`，不改配置、不重发请求。
-4. **已有会话 — 追问 / 原地续跑**：若 YAML 中显式传入非 `null` 的配置更新项（`workspace_dir` / `model` / `provider` / `effort` / `tools` / `mcp` / `system_prompt` / `title`），先检查 `effort` 锁定并在内存中套用配置做 `_preflight` 预检（失败不落盘、`exit 2`），通过后调用 `session.update_config(updates)`（捕获 `ValueError` 转 `exit 2`）。随后：
+4. **已有会话 — 追问 / 原地续跑**：若 YAML 中显式传入非 `null` 的配置更新项（`workspace_dir` / `model` / `provider` / `effort` / `tools` / `skills` / `mcp` / `system_prompt` / `title`），先检查 `effort` 锁定并在内存中套用配置做 `_preflight` 预检（失败不落盘、`exit 2`），通过后调用 `session.update_config(updates)`（捕获 `ValueError` 转 `exit 2`）。随后：
    - `prompt` 非空：`session.add_user_message(prompt)` 后 `await kernel.run(session)`（追问或放弃旧中断直接提问）；
    - `prompt` 为空：`session.pop_interrupt()` 后 `await kernel.run(session)`（原地续跑 `max_steps` / `error` / `stopped`）；
    - `finally` 中调用 `await close_all_mcp_sessions()` 确定性清理活跃 MCP 子进程与 HTTP 会话，完成后重新 `Session.load(session.id)` 并输出报文。

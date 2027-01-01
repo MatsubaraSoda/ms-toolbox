@@ -65,8 +65,9 @@ export function createSessionSettings({
   let savedMeta: SessionMeta | null = null;
   /** 会话运行中或尚未载入 */
   let isLocked = false;
-  /** 勾选状态独立于复选框，工具清单重建时不丢 */
+  /** 勾选状态独立于复选框，清单重建时不丢 */
   let selectedTools: string[] = [];
+  let selectedSkills: string[] = [];
   let selectedMcp: string[] = [];
   // 当前对话设置容器
   // 栅格按面板实际宽度（容器查询）而非视口换列：侧栏占去了 260px
@@ -159,13 +160,14 @@ export function createSessionSettings({
   const OPTION_CARD_CLASS =
     "group flex min-h-9 min-w-0 items-center gap-2 rounded-lg border border-foreground/10 bg-background px-2.5 text-sm text-foreground cursor-pointer transition-colors hover:border-foreground/20 hover:bg-foreground/5 has-checked:border-foreground/20 has-checked:bg-foreground/10 has-disabled:cursor-not-allowed has-disabled:border-foreground/5 has-disabled:bg-foreground/5 has-disabled:text-foreground/60 has-disabled:hover:border-foreground/5 has-disabled:hover:bg-foreground/5 has-disabled:has-checked:border-foreground/15 has-disabled:has-checked:bg-foreground/10 has-disabled:has-checked:text-foreground/85";
 
-  // 工具选择区：仅包含 6 个内置原语
+  // 工具选择区：仅包含 5 个内置原语（skill 已改为按会话 skills 动态挂载）
   const toolsFieldset = el(
     "fieldset",
     "shrink-0 flex min-w-0 flex-col gap-2",
     el("legend", `mb-1.5 ${LABEL_TEXT_CLASS}`, "tools")
   );
   const toolsGrid = el("div", "grid grid-cols-2 sm:grid-cols-4 gap-1.5");
+  let availableTools: string[] = [...DEFAULT_TOOLS];
   let toolCheckboxes: HTMLInputElement[] = [];
 
   function createToolOption(tool: string) {
@@ -186,13 +188,68 @@ export function createSessionSettings({
   }
 
   function setSelectedTools(tools: string[]) {
-    selectedTools = normalizeTools(tools);
+    // 仅保留当前已知合法内置工具，忽略历史老会话 meta.tools 中遗留的 "skill"
+    const allowed = new Set(availableTools);
+    selectedTools = normalizeTools(tools).filter((tool) => allowed.has(tool));
     for (const box of toolCheckboxes) box.checked = selectedTools.includes(box.value);
   }
 
   function setTools(tools: string[]) {
+    availableTools = tools.length ? normalizeTools(tools) : [...DEFAULT_TOOLS];
+    const allowed = new Set(availableTools);
+    selectedTools = selectedTools.filter((tool) => allowed.has(tool));
     toolCheckboxes = [];
-    toolsGrid.replaceChildren(...(tools.length ? tools : DEFAULT_TOOLS).map((tool) => createToolOption(tool)));
+    toolsGrid.replaceChildren(...availableTools.map((tool) => createToolOption(tool)));
+  }
+
+  // Skills 选择区：4 列同构平铺技能卡片（无技能时整体隐藏）
+  const skillsFieldset = el(
+    "fieldset",
+    "shrink-0 flex min-w-0 flex-col gap-2",
+    el("legend", `mb-1.5 ${LABEL_TEXT_CLASS}`, "skills")
+  );
+  skillsFieldset.dataset.skillsSection = "";
+  skillsFieldset.hidden = true;
+  const skillsGrid = el("div", "grid grid-cols-2 sm:grid-cols-4 gap-1.5");
+  let skillCheckboxes: HTMLInputElement[] = [];
+
+  function createSkillOption(skill: string) {
+    const skillInput = el("input", "size-4 shrink-0 accent-foreground");
+    skillInput.type = "checkbox";
+    skillInput.name = "skills";
+    skillInput.value = skill;
+    skillInput.checked = selectedSkills.includes(skill);
+    skillInput.addEventListener("input", () => {
+      const next = selectedSkills.filter((name) => name !== skill);
+      if (skillInput.checked) next.push(skill);
+      setSelectedSkills(next);
+    });
+    skillCheckboxes.push(skillInput);
+
+    const option = el(
+      "label",
+      OPTION_CARD_CLASS,
+      skillInput,
+      el("span", "min-w-0 truncate", skill)
+    );
+    option.dataset.skill = skill;
+    return option;
+  }
+
+  function setSelectedSkills(skills: string[]) {
+    selectedSkills = normalizeTools(skills);
+    for (const box of skillCheckboxes) box.checked = selectedSkills.includes(box.value);
+  }
+
+  function setSkills(skills: string[]) {
+    skillCheckboxes = [];
+    if (skills.length > 0) {
+      skillsFieldset.hidden = false;
+      skillsGrid.replaceChildren(...skills.map((skill) => createSkillOption(skill)));
+    } else {
+      skillsFieldset.hidden = true;
+      skillsGrid.replaceChildren();
+    }
   }
 
   // MCP 选择区：4 列同构平铺 Server 卡片（无配置时整体隐藏）
@@ -263,6 +320,7 @@ export function createSessionSettings({
     syncUI();
   }
   toolsFieldset.append(toolsGrid);
+  skillsFieldset.append(skillsGrid);
   mcpFieldset.append(mcpGrid);
 
   // 系统提示词
@@ -281,6 +339,7 @@ export function createSessionSettings({
     el("div", "shrink-0 grid min-w-0 gap-3 @lg:grid-cols-[2fr_1.5fr_1fr]", modelField, providerField, effortField),
     workspaceDirField,
     toolsFieldset,
+    skillsFieldset,
     mcpFieldset,
     systemPromptField
   );
@@ -295,6 +354,7 @@ export function createSessionSettings({
     setValue(providerInput, config.provider ?? "");
     setValue(systemPromptTextarea, config.system_prompt ?? "");
     setSelectedTools(config.tools ?? []);
+    setSelectedSkills(config.skills ?? []);
     setSelectedMcp(config.mcp ?? []);
   }
 
@@ -317,6 +377,7 @@ export function createSessionSettings({
       model: modelInput.value,
       provider: providerInput.value,
       tools: [...selectedTools],
+      skills: [...selectedSkills],
       mcp: [...selectedMcp],
       system_prompt: systemPromptTextarea.value,
     };
@@ -423,12 +484,14 @@ export function createSessionSettings({
   });
 
   setTools([]);
+  setSkills([]);
   setMcpServers([]);
   syncUI();
 
   return {
     root,
     setTools,
+    setSkills,
     setMcpServers,
     setAgents,
     setupNew,

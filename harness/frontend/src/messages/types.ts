@@ -6,6 +6,7 @@ export type BuiltinToolName =
   | "edit"
   | "shell"
   | "subagent"
+  /** 按会话 skills 动态挂载，消息流仍保留专属工具卡片渲染 */
   | "skill"
   /** 旧存档工具块兼容名 */
   | "pwsh"

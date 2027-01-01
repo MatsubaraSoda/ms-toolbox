@@ -184,6 +184,18 @@ class Session:
 
         # 会话级 Tool Schema 冻结状态：新会话由 create/update_config 冻结并落盘；
         # 无 tool_schemas 的既有历史存档保持只读无损，首次运行按需编译并冻结于内存实例。
+        raw_tools = meta.get("tools")
+        if raw_tools is None:
+            meta["tools"] = []
+            raw_tools = []
+        self.tools: list[str] = list(raw_tools) if isinstance(raw_tools, list) else []
+
+        raw_skills = meta.get("skills")
+        if raw_skills is None:
+            meta["skills"] = []
+            raw_skills = []
+        self.skills: list[str] = list(raw_skills) if isinstance(raw_skills, list) else []
+
         raw_mcp = meta.get("mcp")
         if raw_mcp is None:
             meta["mcp"] = []
@@ -191,15 +203,16 @@ class Session:
         self.mcp: list[str] = list(raw_mcp) if isinstance(raw_mcp, list) else []
 
         raw_schemas = meta.get("tool_schemas")
-        raw_tools = meta.get("tools")
         if (
             isinstance(raw_schemas, list)
             and isinstance(raw_tools, list)
+            and isinstance(raw_skills, list)
             and isinstance(raw_mcp, list)
         ):
             self.tool_schemas: list[dict] | None = copy.deepcopy(raw_schemas)
-            self._frozen_tools_key: tuple[tuple[str, ...], tuple[str, ...]] | None = (
+            self._frozen_tools_key: tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None = (
                 tuple(raw_tools),
+                tuple(raw_skills),
                 tuple(raw_mcp),
             )
         else:
@@ -217,21 +230,27 @@ class Session:
             build_tool_map,
             build_tool_schemas,
             validate_mcp_servers,
+            validate_skill_names,
             validate_tool_names,
         )
 
         raw_tools = self.meta.get("tools", [])
-        if not isinstance(raw_tools, list):
-            validate_tool_names(raw_tools)
+        validated_tools = validate_tool_names(raw_tools)
+        raw_skills = self.meta.get("skills", [])
+        validated_skills = validate_skill_names(raw_skills)
         raw_mcp = self.meta.get("mcp", [])
         if not isinstance(raw_mcp, list):
             validate_mcp_servers(raw_mcp)
 
-        tools_key = (tuple(raw_tools), tuple(raw_mcp))
+        tools_key = (tuple(validated_tools), tuple(validated_skills), tuple(raw_mcp))
         if self.tool_schemas is not None and self._frozen_tools_key == tools_key:
             schemas = copy.deepcopy(self.tool_schemas)
         else:
-            schemas = build_tool_schemas(raw_tools, raw_mcp)
+            schemas = build_tool_schemas(
+                validated_tools,
+                skills=validated_skills,
+                mcp_names=raw_mcp,
+            )
             if self.tool_schemas is None:
                 self.tool_schemas = copy.deepcopy(schemas)
                 self._frozen_tools_key = tools_key
@@ -244,12 +263,13 @@ class Session:
             tool_map = dict(self._frozen_tool_map)
         else:
             tool_map = build_tool_map(
-                raw_tools,
+                validated_tools,
                 session_id=self.id,
                 shell_outputs_dir=self.shell_outputs_dir,
                 workspace_dir=workspace_dir,
                 model_id=model_id,
                 modalities=active_modalities,
+                skills=validated_skills,
                 mcp_names=raw_mcp,
             )
             if self._frozen_tools_key == tools_key:
@@ -273,6 +293,7 @@ class Session:
         from ms_harness.tools import (
             build_tool_schemas,
             validate_mcp_servers,
+            validate_skill_names,
             validate_tool_names,
         )
 
@@ -301,26 +322,51 @@ class Session:
                 )
 
         next_frozen_schemas: list[dict] | None = None
-        next_tools_key: tuple[tuple[str, ...], tuple[str, ...]] | None = None
-        if "tools" in cfg or "mcp" in cfg:
-            cur_tools = list(self.meta.get("tools") or [])
-            cur_mcp = list(self.meta.get("mcp") or [])
-            validated_tools = validate_tool_names(cfg["tools"]) if "tools" in cfg else cur_tools
-            validated_mcp = validate_mcp_servers(cfg["mcp"]) if "mcp" in cfg else cur_mcp
+        next_tools_key: tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None = None
+        if "tools" in cfg or "skills" in cfg or "mcp" in cfg:
+            raw_cur_tools = self.meta.get("tools")
+            raw_cur_skills = self.meta.get("skills")
+            raw_cur_mcp = self.meta.get("mcp")
+            cur_tools = list(raw_cur_tools) if isinstance(raw_cur_tools, list) else ([] if raw_cur_tools is None else raw_cur_tools)
+            cur_skills = list(raw_cur_skills) if isinstance(raw_cur_skills, list) else ([] if raw_cur_skills is None else raw_cur_skills)
+            cur_mcp = list(raw_cur_mcp) if isinstance(raw_cur_mcp, list) else ([] if raw_cur_mcp is None else raw_cur_mcp)
+
+            validated_tools = validate_tool_names(cfg["tools"] if "tools" in cfg else cur_tools)
+            validated_skills = validate_skill_names(cfg["skills"] if "skills" in cfg else cur_skills)
+            validated_mcp = validate_mcp_servers(cfg["mcp"] if "mcp" in cfg else cur_mcp)
+
+            for key in ("tools", "skills", "mcp"):
+                updates.pop(key, None)
             if "tools" in cfg:
                 updates["tools"] = validated_tools
+            if "skills" in cfg:
+                updates["skills"] = validated_skills
             if "mcp" in cfg:
                 updates["mcp"] = validated_mcp
+
             if (
                 validated_tools != cur_tools
+                or validated_skills != cur_skills
                 or validated_mcp != cur_mcp
                 or self.tool_schemas is None
             ):
-                next_frozen_schemas = build_tool_schemas(validated_tools, validated_mcp)
+                next_frozen_schemas = build_tool_schemas(
+                    validated_tools,
+                    skills=validated_skills,
+                    mcp_names=validated_mcp,
+                )
                 updates["tool_schemas"] = next_frozen_schemas
-                next_tools_key = (tuple(validated_tools), tuple(validated_mcp))
+                next_tools_key = (
+                    tuple(validated_tools),
+                    tuple(validated_skills),
+                    tuple(validated_mcp),
+                )
 
         self.meta.update(updates)
+        if "tools" in updates:
+            self.tools = list(updates["tools"])
+        if "skills" in updates:
+            self.skills = list(updates["skills"])
         if "mcp" in updates:
             self.mcp = list(updates["mcp"])
         if has_effort:
@@ -343,6 +389,7 @@ class Session:
         from ms_harness.tools import (
             build_tool_schemas,
             validate_mcp_servers,
+            validate_skill_names,
             validate_tool_names,
         )
 
@@ -365,10 +412,16 @@ class Session:
             )
 
         raw_tools = cfg["tools"] if "tools" in cfg else []
+        raw_skills = cfg["skills"] if "skills" in cfg else []
         raw_mcp = cfg["mcp"] if "mcp" in cfg else []
         validated_tools = validate_tool_names(raw_tools)
+        validated_skills = validate_skill_names(raw_skills)
         validated_mcp = validate_mcp_servers(raw_mcp)
-        frozen_schemas = build_tool_schemas(validated_tools, validated_mcp)
+        frozen_schemas = build_tool_schemas(
+            validated_tools,
+            skills=validated_skills,
+            mcp_names=validated_mcp,
+        )
 
         time_str = datetime.now().strftime("%Y%m%d_%H%M%S")
         session_id = f"{time_str}_{uuid.uuid4()}"
@@ -377,7 +430,7 @@ class Session:
         rest_cfg = {
             k: v
             for k, v in cfg.items()
-            if k not in ("effort", "baseline_effort", "total_cost", "tools", "mcp", "tool_schemas")
+            if k not in ("effort", "baseline_effort", "total_cost", "tools", "skills", "mcp", "tool_schemas")
         }
 
         meta = {
@@ -387,6 +440,7 @@ class Session:
             "baseline_effort": effort,
             "total_cost": 0.0,
             "tools": validated_tools,
+            "skills": validated_skills,
             "mcp": validated_mcp,
             "tool_schemas": frozen_schemas,
             **rest_cfg,

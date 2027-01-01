@@ -19,8 +19,14 @@ from ms_harness.tools.mcp import (
     load_mcp_config,
 )
 from ms_harness.tools.shell import create_shell_tool
-# 使用别名导入，避免顶层函数名覆盖 ms_harness.tools.skill 子模块属性
-from ms_harness.tools.skill import skill as _skill_tool
+from ms_harness.tools import skill as _skill_mod
+from ms_harness.tools.skill import (
+    build_skill_schema,
+    create_skill_tool,
+    discover_skills,
+    format_skills_doc,
+    validate_skill_names,
+)
 from ms_harness.tools.utils import function_to_tool
 
 BUILTIN_TOOLS = (
@@ -29,13 +35,12 @@ BUILTIN_TOOLS = (
     "edit",
     "shell",
     "subagent",
-    "skill",
 )
 _BUILTIN_TOOL_SET = frozenset(BUILTIN_TOOLS)
 
 
 def validate_tool_names(tool_names: object) -> list[str]:
-    """严格 Fail-closed 校验内置工具列表：仅允许 6 个内置原语，拒绝非法/重复/未知工具名。"""
+    """严格 Fail-closed 校验内置工具列表：仅允许 5 个内置原语，拒绝非法/重复/未知工具名。"""
     if not isinstance(tool_names, list):
         raise ValueError("tools 必须是字符串列表。")
 
@@ -104,7 +109,7 @@ def validate_mcp_servers(
 
 
 def format_tools_doc(subagent_func, indent: str = "") -> str:
-    """遍历内置 6 原语，自动提取函数名与首句简述，生成动态工具清单说明。"""
+    """遍历内置 5 原语，自动提取函数名与首句简述，生成动态工具清单说明。"""
     fs_tools = create_fs_tools(HostFS(""))
     tool_funcs = {
         "read": fs_tools["read"],
@@ -112,7 +117,6 @@ def format_tools_doc(subagent_func, indent: str = "") -> str:
         "edit": fs_tools["edit"],
         "shell": create_shell_tool(""),
         "subagent": subagent_func,
-        "skill": _skill_tool,
     }
     lines = []
     for name in BUILTIN_TOOLS:
@@ -145,23 +149,37 @@ def _make_mcp_tool_caller(session_id: str, server_name: str, raw_name: str):
     return _call
 
 
+def _resolve_selected_skills(
+    skills: object,
+) -> tuple[list[str], list[dict[str, str]]]:
+    if skills is None:
+        return [], []
+    if not isinstance(skills, list):
+        validate_skill_names(skills, [])
+    available = _skill_mod.discover_skills() if skills else []
+    validated = validate_skill_names(skills, available)
+    return validated, available
+
+
 def build_tool_schemas(
     tool_names: list[str],
+    skills: list[str] | None = None,
     mcp_names: list[str] | None = None,
     *,
     servers: dict[str, McpServerMeta] | None = None,
 ) -> list[dict]:
-    """严格校验内置 tools 与 mcp Server 列表，并编译合并后的 OpenAI Tool Schema（供会话冻结）。"""
+    """严格校验 tools / skills / mcp，并按 tools ➔ skills ➔ mcp 顺序编译 OpenAI Tool Schema。"""
     selected_tools = validate_tool_names(tool_names)
+    selected_skills, available_skills = _resolve_selected_skills(skills)
     raw_mcp = [] if mcp_names is None else mcp_names
     available_servers = (
         servers
         if servers is not None
-        else (discover_mcp_servers() if raw_mcp else {})
+        else (discover_mcp_servers() if isinstance(raw_mcp, list) and raw_mcp else {})
     )
     selected_mcp = validate_mcp_servers(raw_mcp, servers=available_servers)
 
-    if not selected_tools and not selected_mcp:
+    if not selected_tools and not selected_skills and not selected_mcp:
         return []
 
     from ms_harness.tools.subagent import create_subagent_tool
@@ -178,8 +196,9 @@ def build_tool_schemas(
             schemas.append(function_to_tool(create_shell_tool("")))
         elif name == "subagent":
             schemas.append(function_to_tool(create_subagent_tool("")))
-        elif name == "skill":
-            schemas.append(function_to_tool(_skill_tool))
+
+    if selected_skills:
+        schemas.append(build_skill_schema(selected_skills, available=available_skills))
 
     for server_name in selected_mcp:
         meta = available_servers[server_name]
@@ -197,20 +216,22 @@ def build_tool_map(
     model_id: str = "",
     modalities: set[str] | frozenset[str] | None = None,
     *,
+    skills: list[str] | None = None,
     mcp_names: list[str] | None = None,
     servers: dict[str, McpServerMeta] | None = None,
 ) -> dict:
-    """严格校验内置 tools 与 mcp Server 列表，并构建运行时可执行工具映射 {name: callable}。"""
+    """严格校验 tools / skills / mcp，并按 tools ➔ skills ➔ mcp 顺序构建运行时工具映射。"""
     selected_tools = validate_tool_names(tool_names)
+    selected_skills, available_skills = _resolve_selected_skills(skills)
     raw_mcp = [] if mcp_names is None else mcp_names
     available_servers = (
         servers
         if servers is not None
-        else (discover_mcp_servers() if raw_mcp else {})
+        else (discover_mcp_servers() if isinstance(raw_mcp, list) and raw_mcp else {})
     )
     selected_mcp = validate_mcp_servers(raw_mcp, servers=available_servers)
 
-    if not selected_tools and not selected_mcp:
+    if not selected_tools and not selected_skills and not selected_mcp:
         return {}
 
     from ms_harness.tools.subagent import create_subagent_tool
@@ -231,8 +252,9 @@ def build_tool_map(
             tool_map[name] = create_shell_tool(workspace_dir, outputs_dir=shell_outputs_dir)
         elif name == "subagent":
             tool_map[name] = create_subagent_tool(workspace_dir, session_id=session_id)
-        elif name == "skill":
-            tool_map[name] = _skill_tool
+
+    if selected_skills:
+        tool_map["skill"] = create_skill_tool(list(selected_skills), available=available_skills)
 
     for server_name in selected_mcp:
         meta = available_servers[server_name]
@@ -252,14 +274,26 @@ def build_tools(
     model_id: str = "",
     modalities: set[str] | frozenset[str] | None = None,
     *,
+    skills: list[str] | None = None,
     mcp_names: list[str] | None = None,
+    servers: dict[str, McpServerMeta] | None = None,
 ) -> tuple[list[dict], dict]:
-    """严格校验 tools 与 mcp 并构建 (tool_schemas, tool_map)。"""
-    raw_mcp = [] if mcp_names is None else mcp_names
-    available_servers = discover_mcp_servers() if raw_mcp else {}
+    """严格校验 tools / skills / mcp 并构建 (tool_schemas, tool_map)。"""
     selected_tools = validate_tool_names(tool_names)
+    selected_skills, _ = _resolve_selected_skills(skills)
+    raw_mcp = [] if mcp_names is None else mcp_names
+    available_servers = (
+        servers
+        if servers is not None
+        else (discover_mcp_servers() if isinstance(raw_mcp, list) and raw_mcp else {})
+    )
     selected_mcp = validate_mcp_servers(raw_mcp, servers=available_servers)
-    schemas = build_tool_schemas(selected_tools, selected_mcp, servers=available_servers)
+    schemas = build_tool_schemas(
+        selected_tools,
+        skills=selected_skills,
+        mcp_names=selected_mcp,
+        servers=available_servers,
+    )
     tool_map = build_tool_map(
         selected_tools,
         session_id=session_id,
@@ -267,6 +301,7 @@ def build_tools(
         workspace_dir=workspace_dir,
         model_id=model_id,
         modalities=modalities,
+        skills=selected_skills,
         mcp_names=selected_mcp,
         servers=available_servers,
     )
@@ -278,6 +313,7 @@ __all__ = [
     "McpServerConfig",
     "McpServerMeta",
     "McpToolDef",
+    "build_skill_schema",
     "build_tool_map",
     "build_tool_schemas",
     "build_tools",
@@ -287,11 +323,15 @@ __all__ = [
     "close_all_mcp_sessions_sync",
     "close_mcp_session",
     "close_mcp_session_sync",
+    "create_skill_tool",
     "discover_mcp_servers",
+    "discover_skills",
     "format_mcp_doc",
+    "format_skills_doc",
     "format_tools_doc",
     "list_mcp_servers_meta",
     "load_mcp_config",
     "validate_mcp_servers",
+    "validate_skill_names",
     "validate_tool_names",
 ]

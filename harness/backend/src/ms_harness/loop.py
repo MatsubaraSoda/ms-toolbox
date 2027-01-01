@@ -38,6 +38,8 @@ from ms_harness.usage import accumulate_usage
 TOOL_MULTIMODAL_HEADER = "[工具加载的多模态附件]"
 _COMPACT_TB_MAX_FRAMES = 6
 _COMPACT_TB_MAX_CHARS = 2400
+# 内核原生工具集：5 个全局内置原语 + 会话级动态挂载的 skill 工具（区别于外部 MCP <server>__<tool>）
+_NATIVE_TOOL_NAMES = frozenset((*BUILTIN_TOOLS, "skill"))
 
 
 def _format_compact_traceback(exc: BaseException) -> str:
@@ -807,7 +809,7 @@ async def run_agent_loop(
                     except Exception as e:
                         full_tb = traceback.format_exc()
                         session.save_error(full_tb)
-                        if func_name not in BUILTIN_TOOLS:
+                        if func_name not in _NATIVE_TOOL_NAMES:
                             detail = str(e).strip()
                             if detail.startswith(ERROR_PREFIX):
                                 tool_result = detail

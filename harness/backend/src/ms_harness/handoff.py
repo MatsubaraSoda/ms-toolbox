@@ -335,12 +335,21 @@ def create_handoff_session(source: Session, summary_md: str) -> Session:
     else:
         cloned_effort = DEFAULT_EFFORT
 
+    raw_source_skills = source_meta.get("skills")
+    if raw_source_skills is None:
+        cloned_skills = []
+    elif isinstance(raw_source_skills, list):
+        cloned_skills = list(raw_source_skills)
+    else:
+        cloned_skills = raw_source_skills
+
     cfg = {
         "workspace_dir": source_meta.get("workspace_dir", ""),
         "model": source_meta.get("model", ""),
         "provider": source_meta.get("provider", ""),
         "effort": cloned_effort,
         "tools": list(source_meta.get("tools") or []),
+        "skills": cloned_skills,
         "mcp": list(source_meta.get("mcp") or []),
         "system_prompt": source_meta.get("system_prompt", ""),
     }

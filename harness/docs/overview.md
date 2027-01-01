@@ -47,7 +47,7 @@ max_steps: 0                              # 单次最大循环步数（留空默
 handoff_tokens: 256000                    # 自动上下文交接水位基线（默认 256000，设为 0 关闭；遇 OpenRouter 涨价悬崖按 85%、小窗口按 80% 自动收紧）
 stream: true                              # 是否启用流式输出（启动时读取一次，留空默认 true；设为 false 则等待完整响应后一次性渲染）
 shell_max_output_chars: 50000             # `shell` 工具单次返回的最大字符数（留空默认 50000）
-skills_dir: D:/path/to/skills             # 单一全局 Skills 目录（可选，供 skill 工具按 agentskills.io 标准只读加载）
+skills_dir: D:/path/to/skills             # 单一全局 Skills 目录（可选，供 sessions 按 skills 列表只读挂载）
 url: https://openrouter.ai/api/v1/chat/completions
 ```
 
@@ -61,11 +61,13 @@ url: https://openrouter.ai/api/v1/chat/completions
   workspace_dir: D:/path/to/your/project  # 工作区目录（可在网页修改）
   model: google/gemini-4-carbon           # 模型名称
   provider: google-ai-studio/flex         # 锁定单一上游渠道以保证 KV 缓存命中（非空时固定写入单元素 order 且 allow_fallbacks: false）
-  tools:                                  # 勾选的独立内置工具（仅六原语：read / write / edit / shell / subagent / skill）
+  tools:                                  # 勾选的独立内置工具（仅五原语：read / write / edit / shell / subagent）
     - read
     - write
     - edit
     - shell
+  skills:                                 # 可选：会话级启用的技能包目录名列表（来自 skills_dir，默认空）
+    - code-review
   mcp:                                    # 可选：按整组名称启用的 MCP Server 列表（须在 mcp.json 中定义）
     - web
   system_prompt: '你是一位教授基础编程知识的老师...'
@@ -89,7 +91,7 @@ url: https://openrouter.ai/api/v1/chat/completions
 
 ## 主要特性
 
-- **极简扁平 6 原语微内核与双轨正交扩展架构**：全面取消工具组与内核内置容器耦合，内置 6 个独立一等原语（`read`、`write`、`edit`、`shell`、`subagent`、`skill`）。垂直扩展按形态走两条零侵入正交通道：声明式知识与工作流通过遵循 `agentskills.io` 开放标准的只读 **`skill`** 工具加载（零代码执行入口，不依赖 `read`/`shell`）；外部动态工具通过社区标准 **`MCP (stdio & Streamable HTTP)`**（`MSH_HOME/mcp.json`）按整组 Server 开关挂载（支持 `includeTools` / `excludeTools` 子工具过滤与 `env` / `headers` `${VAR_NAME}` 展开，与内置 `tools` 正交分家，平时 0 常驻后台进程/连接、会话内懒启动有状态复用，详见 [mcp.md](./mcp.md)）。文件系统三原语 `read` / `write` / `edit` 恒定基于宿主机 `HostFS`（不设人为路径栅栏）；终端原语 `shell` 按运行平台自动绑定 Windows PowerShell 7 或 Linux Bash。
+- **极简扁平 5 原语微内核与三层正交能力架构（`tools` ➔ `skills` ➔ `mcp`）**：全面取消工具组与内核内置容器耦合，内置 5 个独立一等原语（`read`、`write`、`edit`、`shell`、`subagent`）。垂直扩展按形态走两条零侵入 Opt-in 正交通道：声明式知识与工作流通过遵循 `agentskills.io` 开放标准的 **`skills: list[str]`** 按技能包名称勾选，非空时编译期按需挂载只读 `skill` 工具（零代码执行入口，不依赖 `read`/`shell`，静态冻结入 `meta.tool_schemas`，详见 [skills.md](./skills.md)）；外部动态工具通过社区标准 **`MCP (stdio & Streamable HTTP)`**（`MSH_HOME/mcp.json`）按整组 Server 开关挂载（支持 `includeTools` / `excludeTools` 子工具过滤与 `env` / `headers` `${VAR_NAME}` 展开，平时 0 常驻后台进程/连接、会话内懒启动有状态复用，详见 [mcp.md](./mcp.md)）。文件系统三原语 `read` / `write` / `edit` 恒定基于宿主机 `HostFS`（不设人为路径栅栏）；终端原语 `shell` 按运行平台自动绑定 Windows PowerShell 7 或 Linux Bash。
 - **多会话并发、空参懒加载手册与 Subagent 编排**：所有会话均由内核全局活跃进程表统一托管；`subagent` 工具采用极简纯静态常驻 Schema（100% 保护主会话 KV 缓存），支持前台同步与后台异步（`run_in_background=True`，完工自动通知、停止父会话不受影响）两种模式，首次调用可通过空参 `subagent()` 动态获取完整使用手册（自动标注各可用模型支持的多模态能力、本地环境规则与工作区相对路径交接规范）。派生的子会话实时浮现在左侧边栏，支持随时点开围观流式推理或人工无缝接管。
 - **流式输出、思考强度切换与富文本渲染**：支持模型思考链（`reasoning`）与正文的 SSE 实时流式输出（可通过 `stream` 配置切换），支持配置思考强度（`effort`）顶层基线并通过 `configuration_update` 在不破坏前缀 KV 缓存的前提下中途变档；内置本地 `markdown-it` 与 `MathJax 4`，支持折叠查看思考过程与工具调用详情，支持离线渲染 LaTeX 数学公式。
 - **五模态感知网关、统一附件卡片与双层降级保护**：支持选择、剪贴板粘贴或向输入框拖入全格式附件，以及通过 `read` 工具按二进制魔数统一感知 UTF-8 文本/代码、5 种光栅图片（对标 **Anthropic Claude Vision / Claude Code** 缩至 `1568×1568` WebP）、PDF（对标 **Anthropic Claude Code `Read`** 的 `≤10` 页直读 / `>10` 页强制 `pages` 单次 `≤20` 页无损切片）与主流音视频（对标 **Google Gemini CLI & OpenCode** 的 `20 MiB` 单文件上限 + 零转码原字节 Base64 直传，文本附件采用 Gemini CLI 引用块模板）；Web UI 将所有附件零分支统一渲染为紧凑矩形卡片（点击新标签页原生查看/播放）；同时基于 OpenRouter `/api/v1/models` 缓存精确识别模型五模态能力，提供双层降级保护（`read` 温和省略 + 请求发送前 `strip_unsupported_modalities()` 内存副本动态替换），中途切换模型绝不触发 `400` 报错，切回多模态模型时历史附件完好。
@@ -98,7 +100,7 @@ url: https://openrouter.ai/api/v1/chat/completions
 
 ## 内置工具
 
-设置面板与 `agents.yaml` / `subagent` / `msh --task` 支持按会话逐一独立勾选以下 6 个内置原语（`tools`，经 `validate_tool_names()` 严格 Fail-closed 校验）；外部 MCP Server 则通过独立的正交参数 `mcp` 按整组启停（见 [mcp.md](./mcp.md)）：
+设置面板与 `agents.yaml` / `subagent` / `msh --task` 支持按会话逐一独立勾选以下 5 个内置原语（`tools`，经 `validate_tool_names()` 严格 Fail-closed 校验）；声明式技能包通过独立正交参数 `skills` 按名称勾选（非空时动态挂载只读 `skill` 工具，见 [skills.md](./skills.md)）；外部 MCP Server 则通过独立正交参数 `mcp` 按整组启停（见 [mcp.md](./mcp.md)）：
 
 | 工具名 | 作用域 / 环境 | 说明 |
 | --- | --- | --- |
@@ -107,7 +109,6 @@ url: https://openrouter.ai/api/v1/chat/completions
 | `edit` | 宿主机 `HostFS`（跟随 `workspace_dir`） | 通过精确查找 `old_str`（要求唯一命中 1 次）并替换为 `new_str` 对纯文本文件进行局部修改，自动嗅探并保留原文件 CRLF / LF 换行风格 |
 | `shell` | 宿主机本地终端（Windows PowerShell 7 / Linux Bash） | 在当前工作区根目录执行本地命令（启动时按 `sys.platform` 静态绑定执行器与 Docstring；通过 `MSH_CMD` 环境变量传参 + `stdin=DEVNULL`，透传退出码，超长输出落盘 `shell_outputs/`，超时或停止时终止整棵子进程树 / 进程组） |
 | `subagent` | 独立子会话编排 | 创建或唤醒独立子会话执行子任务（支持纯空参 `subagent()` 懒加载完整手册、新建会话、多轮追问与中断续跑、后台异步运行与只读状态查询），仅提纯最终结论带回当前对话 |
-| `skill` | 宿主进程（单一全局 `skills_dir`） | 遵循 `agentskills.io` 开放标准的只读技能知识加载工具（零代码执行入口，不依赖 `read`/`shell`）：空参列出已安装技能清单，传 `name` 返回 `SKILL.md`、`skill_dir` 与标准附属目录文件列表，传 `name` + `path` 读取 `SKILL.md` 或 `scripts/`、`references/`、`assets/` 下非隐藏 UTF-8 纯文本（超 50000 字符截断） |
 
 > 环境前提：启用 `shell` 时，Windows 宿主机需安装 PowerShell 7（确保 `pwsh` 已加入系统 `PATH`），Linux 宿主机需提供 `bash`；Harness 内核不再依赖 Docker。
 
@@ -116,13 +117,13 @@ url: https://openrouter.ai/api/v1/chat/completions
 后端模块位于 [`harness/backend/src/ms_harness/`](../backend/src/ms_harness/)（包名 `ms-harness`，模块名 `ms_harness`），按“存储层 ➔ 内核层 ➔ 外壳与工具层”清晰解耦：
 
 - **`config.py`（配置、`.env` 凭据、Agent 预设与 Subagent 模型表加载）**
-  管理数据根目录（默认 `ms-harness`）下的 `.env`（经 `python-dotenv` 提供 `get_openrouter_api_key()` 与 `ENV_FILE`）、`config.yaml`（含 `get_shell_max_output_chars()` 与 `get_handoff_tokens()`）、`mcp.json` 路径（`MCP_JSON`）、`agents.yaml`（含可选 `mcp`）、`subagents.yaml`（直接以 `model` 为键动态读取）与 `sessions/`，并提供 `open_harness_dir()`。YAML 读写线程安全（`RLock` + 每次新建 `YAML()` 实例），回写采用临时文件原子替换。
+  管理数据根目录（默认 `ms-harness`）下的 `.env`（经 `python-dotenv` 提供 `get_openrouter_api_key()` 与 `ENV_FILE`）、`config.yaml`（含 `skills_dir`、`get_shell_max_output_chars()` 与 `get_handoff_tokens()`）、`mcp.json` 路径（`MCP_JSON`）、`agents.yaml`（含可选 `skills` 与 `mcp`）、`subagents.yaml`（直接以 `model` 为键动态读取）与 `sessions/`，并提供 `open_harness_dir()`。YAML 读写线程安全（`RLock` + 每次新建 `YAML()` 实例），回写采用临时文件原子替换。
 - **`handoff.py`（硅碳同构自动会话接力核心）**
   实现智能生效水位计算（`compute_effective_handoff_limit`：结合 `handoff_tokens`、`catalog.peek_pricing_cliff` 的 `85%` 与 `catalog.peek_context_length` 的 `80%`）、越线续聊防死循环棘轮（`compute_active_handoff_limit`）、确定性 `read`/`write`/`edit` 文件足迹提取（`extract_file_operations`），以及花费 `$0` 静态克隆预装首轮闭合交接上下文的 `create_handoff_session()`。
 - **`main.py`（极简命令行入口）**
   解析 `--webui [PORT]`、`--port <PORT>`（兼容保留）与 `--task <task.yaml>` 命令行参数；无参空敲或 `-h/--help` 直接打印自解释帮助与 `task.yaml` 标准模板（不启动 Web 服务），按需分发至 `webui.start_webui(port)` 或 `headless.run_task_file(path)`。
 - **`headless.py`（同构无头 CLI 任务执行器）**
-  与 `tools/subagent.py` 完全同构（直接复用报文格式化、头部解析、会话查找、完结判定与预检函数）。使用 `ruamel.yaml` 严格校验 `task.yaml` 白名单、OpenRouter 7 档 `effort`（新建默认 `medium`）、`tools` 与 `workspace_dir`，在屏蔽内部日志输出的前提下驱动 `kernel.run(session)`，仅向 `stdout` 输出唯一一份标准报文并映射 `0/1/2` 退出码（契约见 [无头 CLI 契约](./headless.md)）。
+  与 `tools/subagent.py` 完全同构（直接复用报文格式化、头部解析、会话查找、完结判定与预检函数）。使用 `ruamel.yaml` 严格校验 `task.yaml` 12 键白名单、OpenRouter 7 档 `effort`（新建默认 `medium`）、`tools` / `skills` / `mcp` 与 `workspace_dir`，在屏蔽内部日志输出的前提下驱动 `kernel.run(session)`，仅向 `stdout` 输出唯一一份标准报文并映射 `0/1/2` 退出码（契约见 [无头 CLI 契约](./headless.md)）。
 - **`kernel.py`（全局多会话调度中枢）**
   系统唯一运行中枢（详细调度原语、取消穿透与状态广播见 [内核调度与执行循环契约](./kernel.md)）。集中维护全局活跃进程表 `running_tasks`、流式草稿/序号、重试状态、监听器总线、队列唤醒、后台子会话归属结算与 `start`/`stop`/`run` 取消穿透，并通过 `LoopHooks` 驱动 `loop.py`（薄导出 `build_request` 与 `run_agent_loop`）。
 - **`loop.py`（单会话 ReAct 执行引擎）**
@@ -143,29 +144,30 @@ url: https://openrouter.ai/api/v1/chat/completions
   向上游屏蔽流式与非流式接口差异，对外统一提供 `fetch_llm(request_body, on_delta)`（流式时经 `StreamAssembler` 拼装响应、透传 `choice.error` / `native_finish_reason` / `delta.refusal` 并回调思考、正文与工具调用增量；连接超时 15s、有效数据帧超时 180s——空行与 `: OPENROUTER PROCESSING` 心跳不重置超时；主动取消或超时退出时在 `iter_sse_chunks` 与 `finally` 立即对底层套接字执行 `shutdown(SHUT_RDWR)` + `response.close()` 释放上游连接；提前断开且无结束标志或错误时抛 `ConnectionError`）与历史多模态块内存降级函数 `strip_unsupported_modalities()`。
 - **`session.py`（纯同步会话存档管理）**
   不依赖异步事件循环与网络通信，纯粹负责本地 `sessions/{session_id}/` 下三件套存档与双轨状态维护（见 [会话存档与双轨消息契约](./session.md)）：包括会话增删改查、配置同步、附件落盘、`shell_outputs/` 路径管理、原始流水与错误留痕、安全中断块读写及 `rewind_to` 双轨回溯截断。
-- **`tools/`（自动 Schema 解析、6 大内置原语与标准 MCP 引擎）**
-  （内置 6 原语签名与 `ToolResult` 契约见 [tools.md](./tools.md)；MCP 外部扩展契约见 [mcp.md](./mcp.md)）
-  - `__init__.py`：定义 `BUILTIN_TOOLS`（6 原语），统一提供正交 Fail-closed 校验 `validate_tool_names()`（仅校验 6 内置原语）与 `validate_mcp_servers()`（仅校验 `mcp.json` 注册 Server），以及 `build_tool_schemas()`、`build_tool_map()`、`build_tools()`、`format_tools_doc()`、`format_mcp_doc()`。
+- **`tools/`（自动 Schema 解析、5 大内置原语、Scoped Skills 与标准 MCP 引擎）**
+  （内置 5 原语签名与 `ToolResult` 契约见 [tools.md](./tools.md)；Scoped Skills 契约见 [skills.md](./skills.md)；MCP 外部扩展契约见 [mcp.md](./mcp.md)）
+  - `__init__.py`：定义 `BUILTIN_TOOLS`（5 原语），按 `tools` ➔ `skills` ➔ `mcp` 顺序统一提供三层正交 Fail-closed 校验 `validate_tool_names()`（5 内置原语）、`validate_skill_names()`（全局可用技能）与 `validate_mcp_servers()`（`mcp.json` 注册 Server），以及 `build_tool_schemas()`、`build_tool_map()`、`build_tools()`、`format_tools_doc()`、`format_skills_doc()`、`format_mcp_doc()`。
   - `mcp.py`：标准 MCP（`stdio` 纯标准库 + `Streamable HTTP` `httpx` `trust_env=True`）客户端引擎，严格字段白名单校验 `MSH_HOME/mcp.json`（支持 `includeTools` / `excludeTools` 互斥过滤及执行期二次校验），按 Claude Code `.mcp.json` 规范实时展开 `env` / `headers` 中的 `${VAR_NAME}`（优先 `MSH_HOME/.env`，回退 `os.environ`，零越权泄露），支持 `application/json` & W3C SSE 双模式响应、404 会话过期自动重握手与关闭期 `HTTP DELETE`（兼容 `405`），实现发现期 0 常驻进程/连接 + 执行期 `(session_id, server_name)` 懒启动复用与全链路确定性清理。
   - `utils.py`：提供双字段 `ToolResult`、业务失败标记 `ToolError`、纯内存 Pillow WebP 压缩编码 `encode_image_bytes()`、超长输出序号落盘 `save_full_output()` 以及基于 Google Docstring 自动生成 JSON Schema 的 `function_to_tool()`。
   - `media.py`：单一同源五模态媒体识别、校验与编码模块（统一被 `tools/fs.py`、`session.py` 与 `webui.py` 复用）：封装 `20 MiB` 体积硬守卫、五模态二进制魔数识别、`pypdf` PDF 页数检查与无损 `pages` 分页切片、光栅图 WebP 缩放编码以及 OpenRouter `file` / `input_audio` / `video_url` 协议块构造。
   - `fs.py`：实现无路径栅栏的宿主机文件系统后端 `HostFS` 与 `read`（五模态感知网关）、`write`、`edit` 文件三原语。
   - `shell.py`：跨平台本地终端工具，按 `sys.platform` 静态绑定 Windows PowerShell 7 (`pwsh`) 或 Linux Bash (`bash`) 执行器与静态 Docstring；通过 `MSH_CMD` 环境变量传参 + `stdin=DEVNULL` 执行命令（含退出码透传、UTF-8/GBK 编码兼容、输出流合并、超长输出落盘 `shell_outputs/`、超时与手动停止时进程树 / 进程组强杀）。
-  - `skill.py`：遵循 `agentskills.io` 开放标准的独立只读技能工具（零执行入口，不依赖 `read`/`shell`），从单一全局 `skills_dir` 实时扫描 `<dir_name>/SKILL.md`（兼容目录软链接 / Windows Junction），提供空参清单、`name` 加载主文档与附属清单，以及 `name` + `path` 白名单读取 `SKILL.md` / `scripts/` / `references/` / `assets/` 下的非隐藏 UTF-8 纯文本。
+  - `skill.py`：遵循 `agentskills.io` 开放标准的 Scoped Skills 引擎（零执行入口，不依赖 `read`/`shell`），从单一全局 `skills_dir` 实时扫描 `<dir_name>/SKILL.md`（兼容目录软链接 / Windows Junction），提供 `discover_skills()`、`validate_skill_names()`、`build_skill_schema()`（将已启用技能目录内嵌 `description` 并用 `enum` 锁定 `name`）、`format_skills_doc()` 与带执行期白名单二次硬拦截的 `create_skill_tool()`（按白名单只读 `SKILL.md` 及 `scripts/` / `references/` / `assets/` 下非隐藏 UTF-8 纯文本）。
   - `subagent.py`：异步协程工具，支持空参 `subagent()` 懒加载动态完整手册，基于真实 `session_id` 寻址前台通过 `await kernel.run(session)`、后台通过 `kernel.launch_background()` 驱动子会话，以调用方中立文案与类 HTTP 报文回传最终结论或中断状态。
 - **`harness/frontend/`（前端源码，Vite + TypeScript + Tailwind CSS v4）**
   位于 [`harness/frontend/`](../frontend/)，在该目录执行 `npm ci && npm run build` 后产出到 `harness/backend/src/ms_harness/webdist/`（不入库，随 wheel 分发），由 `webui.py` 托管；从源码运行 `msh` 前需先构建一次。视图架构见 [前端架构与视图规范](./frontend.md)。
 
 ## 架构契约文档
 
-针对各层边界的数据结构与扩展规范，`harness/docs/` 目录下提供了七份专项契约文档供迭代开发时查阅：
+针对各层边界的数据结构与扩展规范，`harness/docs/` 目录下提供了八份专项契约文档供迭代开发时查阅：
 
 | 文档 | 核心内容 |
 | --- | --- |
 | **[内核调度与执行循环契约](./kernel.md)** | LLM OS 四层边界、`build_request` 前置五模态校验、内存多模态动态降级、`run_agent_loop` 循环、`running_tasks` 取消穿透与三端 `interrupt` 对称矩阵 |
 | **[会话存档与双轨消息契约](./session.md)** | `sessions/` 三件套（`meta` / `ui_messages` / `api_messages`）与 `shell_outputs/` 输出目录结构、四类内容块、上游协议兼容写入约定及 `rewind_to` 双轨锚点回溯 |
-| **[工具开发与接入契约](./tools.md)** | 6 大内置原语扁平架构、`agentskills.io` 只读 `skill`、Google Docstring 自动 Schema 解析、`ToolResult` 双字段契约与 `subagent` 懒加载手册契约 |
+| **[内置工具与原语开发契约](./tools.md)** | 5 大内置原语扁平架构、Google Docstring 自动 Schema 解析、`ToolResult` 双字段契约与 `subagent` 懒加载手册契约 |
+| **[技能包（Scoped Skills）接入与配置契约](./skills.md)** | `tools` ➔ `skills` ➔ `mcp` 正交定位、`agentskills.io` 对齐取舍、单一全局 `skills_dir` 发现校验、动态 Schema 静态冻结与执行期只读安全契约 |
 | **[外部 MCP (stdio & Streamable HTTP) 接入与配置契约](./mcp.md)** | `MSH_HOME/mcp.json` 双标准传输与 `${VAR_NAME}` 展开、`includeTools`/`excludeTools` 子工具过滤、`<server>__<tool>` 命名空间与双阶段生命周期 |
 | **[HTTP + WebSocket 通信协议契约](./protocol.md)** | `webui.py` 单端口托管与内核挂载、静态资源与会话附件访问边界、WebSocket 三类消息协议 |
-| **[无头 CLI 契约](./headless.md)** | `msh --webui` / `msh --task` 入口用法、`task.yaml` 白名单校验、与 `subagent` 同构的四分支 + `status_only` 路由、纯净输出与 `0/1/2` 退出码 |
-| **[前端架构与视图规范](./frontend.md)** | `harness/frontend` 单向数据流、状态约定、消息流与设置面板（含 `mcp` 4 列开关）视图规范、E2E 离线验收体系 |
+| **[无头 CLI 契约](./headless.md)** | `msh --webui` / `msh --task` 入口用法、`task.yaml` 12 键白名单校验、与 `subagent` 同构的四分支 + `status_only` 路由、纯净输出与 `0/1/2` 退出码 |
+| **[前端架构与视图规范](./frontend.md)** | `harness/frontend` 单向数据流、状态约定、消息流与设置面板（含 `tools` / `skills` / `mcp` 4 列开关）视图规范、E2E 离线验收体系 |

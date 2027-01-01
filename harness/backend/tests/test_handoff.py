@@ -229,11 +229,29 @@ def test_extract_file_operations_filters_cancelled_invalid_and_caps_at_40():
     assert read40[0] == "read_10.py" and read40[-1] == "read_49.py"
 
 
-def test_create_handoff_session_clones_config_effort_titles_and_seeds_closed_turn(tmp_path: Path):
+def test_create_handoff_session_clones_config_effort_titles_and_seeds_closed_turn(
+    isolated_msh_home: Path, tmp_path: Path
+):
     ws = tmp_path / "workspace"
     ws.mkdir()
 
-    # 1. 自定义标题递增 + 思考强度对齐（baseline=medium, effort=high -> 新会话双 high）
+    skills_root = tmp_path / "skills"
+    for sk_name, sk_desc in (("alpha", "Alpha skill"), ("beta", "Beta skill")):
+        d = skills_root / sk_name
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text(f"---\ndescription: {sk_desc}\n---\n# {sk_name}\n", encoding="utf-8")
+    cfg_path = isolated_msh_home / "config.yaml"
+    cfg_lines = cfg_path.read_text(encoding="utf-8").splitlines()
+    cfg_path.write_text(
+        "\n".join(
+            f"skills_dir: {skills_root}" if line.startswith("skills_dir:") else line
+            for line in cfg_lines
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 1. 自定义标题递增 + 思考强度对齐 + skills 完整保序独立拷贝继承
     source = Session.create(
         {
             "workspace_dir": str(ws),
@@ -241,6 +259,7 @@ def test_create_handoff_session_clones_config_effort_titles_and_seeds_closed_tur
             "provider": "google-ai-studio/flex",
             "effort": "medium",
             "tools": ["read", "write"],
+            "skills": ["beta", "alpha"],
             "system_prompt": "Keep clean code.",
         },
         title="重构内核",
@@ -271,6 +290,11 @@ def test_create_handoff_session_clones_config_effort_titles_and_seeds_closed_tur
     assert next1.meta["system_prompt"] == "Keep clean code."
     assert next1.meta["tools"] == ["read", "write"]
     assert next1.meta["tools"] is not source.meta["tools"]
+    assert next1.meta["skills"] == ["beta", "alpha"]
+    assert next1.meta["skills"] is not source.meta["skills"]
+    next1_keys = list(next1.meta.keys())
+    assert next1_keys.index("tools") < next1_keys.index("skills") < next1_keys.index("mcp")
+    assert [s["function"]["name"] for s in next1.meta["tool_schemas"]] == ["read", "write", "skill"]
     assert next1.meta["baseline_effort"] == "high"
     assert next1.meta["effort"] == "high"
     assert not kernel.is_running(next1.id)
@@ -296,12 +320,13 @@ def test_create_handoff_session_clones_config_effort_titles_and_seeds_closed_tur
     # 再次从 "重构内核 (2)" 接力 -> "重构内核 (3)"（绝无 "(2) (2)" 叠罗汉）
     next2 = handoff.create_handoff_session(next1, "第二棒交接")
     assert next2.meta["title"] == "重构内核 (3)"
+    assert next2.meta["skills"] == ["beta", "alpha"]
 
     # 回到原 "重构内核" 再次接力 -> 跳过已有 (2)/(3)，得到 "重构内核 (4)"
     next3 = handoff.create_handoff_session(source, "分支交接")
     assert next3.meta["title"] == "重构内核 (4)"
 
-    # 2. 原会话使用默认标题 + 新建默认 effort（"" -> "medium"）-> 新会话使用自身默认标题且双 "medium"
+    # 2. 原会话使用默认标题 + 新建默认 effort（"" -> "medium"）-> 新会话使用自身默认标题、双 "medium" 且 skills=[]
     default_source = Session.create(
         {
             "workspace_dir": str(ws),
@@ -320,8 +345,9 @@ def test_create_handoff_session_clones_config_effort_titles_and_seeds_closed_tur
     assert default_next.meta["title"] == make_default_title(default_next.id)
     assert default_next.meta["baseline_effort"] == "medium"
     assert default_next.meta["effort"] == "medium"
+    assert default_next.meta["skills"] == []
 
-    # 3. 磁盘历史旧存档（baseline_effort == "" / effort == ""）-> 接力新会话维持双 "" 原样
+    # 3. 磁盘历史旧存档（baseline_effort == "" / 缺省 skills）-> 接力新会话维持双 "" 原样且 skills 归一 []
     legacy_id = "20250101_000000_legacy00-0000-0000-0000-000000000001"
     legacy_dir = default_source.session_dir.parent / legacy_id
     legacy_dir.mkdir(parents=True)
@@ -347,11 +373,66 @@ def test_create_handoff_session_clones_config_effort_titles_and_seeds_closed_tur
     legacy_source = Session.load(legacy_id)
     assert legacy_source.meta["baseline_effort"] == ""
     assert legacy_source.meta["effort"] == ""
+    assert legacy_source.meta["skills"] == []
     legacy_next = handoff.create_handoff_session(legacy_source, "历史旧会话交接")
     assert legacy_next.meta["baseline_effort"] == ""
     assert legacy_next.meta["effort"] == ""
+    assert legacy_next.meta["skills"] == []
     assert Session.load(legacy_next.id).meta["baseline_effort"] == ""
     assert Session.load(legacy_next.id).meta["effort"] == ""
+    assert Session.load(legacy_next.id).meta["skills"] == []
+
+    # 4. Clean Cut Fail-closed：源会话含旧 "skill" 工具项或非 list 的 skills 时，接力建会话必须显式报错
+    legacy_bad_tools_id = "20250101_000000_legacy00-0000-0000-0000-000000000002"
+    bad_tools_dir = default_source.session_dir.parent / legacy_bad_tools_id
+    bad_tools_dir.mkdir(parents=True)
+    (bad_tools_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "id": legacy_bad_tools_id,
+                "title": "旧skill工具",
+                "effort": "medium",
+                "baseline_effort": "medium",
+                "workspace_dir": str(ws),
+                "model": "test-model",
+                "provider": "",
+                "tools": ["read", "skill"],
+                "system_prompt": "",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (bad_tools_dir / "ui_messages.json").write_text("[]", encoding="utf-8")
+    (bad_tools_dir / "api_messages.json").write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="skill"):
+        handoff.create_handoff_session(Session.load(legacy_bad_tools_id), "不应静默迁移")
+
+    bad_skills_id = "20250101_000000_legacy00-0000-0000-0000-000000000003"
+    bad_skills_dir = default_source.session_dir.parent / bad_skills_id
+    bad_skills_dir.mkdir(parents=True)
+    (bad_skills_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "id": bad_skills_id,
+                "title": "非法skills类型",
+                "effort": "medium",
+                "baseline_effort": "medium",
+                "workspace_dir": str(ws),
+                "model": "test-model",
+                "provider": "",
+                "tools": ["read"],
+                "skills": "alpha",
+                "system_prompt": "",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (bad_skills_dir / "ui_messages.json").write_text("[]", encoding="utf-8")
+    (bad_skills_dir / "api_messages.json").write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="字符串列表"):
+        handoff.create_handoff_session(Session.load(bad_skills_id), "不应拆字符串")
 
 
 # ---------- 3. 内核点 A / 点 B 触发 + Cache-Safe 严格校验 ----------

@@ -351,3 +351,167 @@ def test_empty_prompt_waits_for_pending_jobs(fake_llm, make_session):
         assert "最终结论" in await asyncio.wait_for(call, timeout=3)
 
     asyncio.run(case())
+
+
+# ---------- Scoped Skills 老会话容错与原子更新 ----------
+
+
+def test_legacy_session_with_skill_tool_loads_readonly_and_update_config_is_atomic(
+    isolated_msh_home, make_session, tmp_path
+):
+    skills_root = tmp_path / "skills"
+    for name, desc in (("alpha", "Alpha skill"), ("beta", "Beta skill")):
+        d = skills_root / name
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text(f"---\ndescription: {desc}\n---\n# {name}\n", encoding="utf-8")
+
+    cfg_path = isolated_msh_home / "config.yaml"
+    cfg_lines = cfg_path.read_text(encoding="utf-8").splitlines()
+    cfg_path.write_text(
+        "\n".join(
+            f"skills_dir: {skills_root}" if line.startswith("skills_dir:") else line
+            for line in cfg_lines
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    # 1. 老会话 meta.json：tools 含历史 "skill"，缺少 skills 与 mcp 字段
+    legacy_id = "20250101_000000_legacy00-0000-0000-0000-000000000088"
+    legacy_dir = config.get_sessions_dir() / legacy_id
+    legacy_dir.mkdir(parents=True)
+    legacy_meta_raw = {
+        "id": legacy_id,
+        "title": "老技能会话",
+        "workspace_dir": str(ws),
+        "model": "test-model",
+        "provider": "",
+        "effort": "medium",
+        "baseline_effort": "medium",
+        "tools": ["read", "skill"],
+        "system_prompt": "legacy prompt",
+    }
+    (legacy_dir / "meta.json").write_text(
+        json.dumps(legacy_meta_raw, ensure_ascii=False), encoding="utf-8"
+    )
+    legacy_ui = [
+        {"role": "user", "content": "查技能", "rewind_to": 0},
+        {
+            "role": "assistant",
+            "blocks": [
+                {
+                    "type": "tool",
+                    "call_id": "c_old",
+                    "name": "skill",
+                    "args": {"name": "alpha"},
+                    "result": "# Skill: alpha",
+                    "status": "completed",
+                },
+                {"type": "text", "content": "已查阅"},
+            ],
+        },
+    ]
+    (legacy_dir / "ui_messages.json").write_text(
+        json.dumps(legacy_ui, ensure_ascii=False), encoding="utf-8"
+    )
+    (legacy_dir / "api_messages.json").write_text("[]", encoding="utf-8")
+
+    # 正常会话（用于验证原子更新）
+    normal = make_session(tools=["read"], skills=["alpha"], system_prompt="orig prompt")
+    normal_meta_path = normal.session_dir / "meta.json"
+    normal_before_bytes = normal_meta_path.read_bytes()
+
+    async def case(connect):
+        async with connect() as ws_client:
+            init_msg = await _recv_type(ws_client, "init_state")
+            assert init_msg["skills"] == ["alpha", "beta"]
+
+            # 老会话只读加载不崩，skills 归一化为 []，历史消息完好
+            await _send(ws_client, type="load_session", session_id=legacy_id)
+            loaded = await _recv_type(ws_client, "session_loaded")
+            assert loaded["meta"]["skills"] == []
+            assert loaded["meta"]["tools"] == ["read", "skill"]
+            assert loaded["messages"] == legacy_ui
+
+            # update_config 传 tools: ["skill"] -> Fail-closed 且不篡改原存档
+            await _send(
+                ws_client,
+                type="update_config",
+                session_id=normal.id,
+                config={
+                    "workspace_dir": normal.meta["workspace_dir"],
+                    "tools": ["read", "skill"],
+                    "skills": ["alpha"],
+                    "system_prompt": "must_not_save",
+                },
+            )
+            err = await _recv_type(ws_client, "error")
+            assert err["request_type"] == "update_config"
+            assert "skill" in err["message"]
+            assert normal_meta_path.read_bytes() == normal_before_bytes
+
+            # update_config 传非法 skills（非 list / 空串 / 重复 / 未知）-> 原子回滚保持原值
+            for bad_skills in ("beta", [""], ["alpha", "alpha"], ["ghost"]):
+                await _send(
+                    ws_client,
+                    type="update_config",
+                    session_id=normal.id,
+                    config={
+                        "workspace_dir": normal.meta["workspace_dir"],
+                        "tools": ["read", "shell"],
+                        "skills": bad_skills,
+                        "system_prompt": "must_not_save",
+                    },
+                )
+                bad_err = await _recv_type(ws_client, "error")
+                assert bad_err["request_type"] == "update_config"
+                assert normal_meta_path.read_bytes() == normal_before_bytes
+                reloaded = Session.load(normal.id)
+                assert reloaded.meta["tools"] == ["read"]
+                assert reloaded.meta["skills"] == ["alpha"]
+                assert reloaded.meta["system_prompt"] == "orig prompt"
+
+            # 合法更新 skills -> 同步落盘 meta.skills 与 tool_schemas（顺序 tools -> skills）
+            await _send(
+                ws_client,
+                type="update_config",
+                session_id=normal.id,
+                config={
+                    "workspace_dir": normal.meta["workspace_dir"],
+                    "tools": ["read", "shell"],
+                    "skills": ["beta"],
+                    "system_prompt": "updated prompt",
+                },
+            )
+            updated = await _recv_type(ws_client, "config_updated")
+            assert updated["meta"]["tools"] == ["read", "shell"]
+            assert updated["meta"]["skills"] == ["beta"]
+            assert [s["function"]["name"] for s in updated["meta"]["tool_schemas"]] == [
+                "read",
+                "shell",
+                "skill",
+            ]
+            assert (
+                updated["meta"]["tool_schemas"][2]["function"]["parameters"]["properties"]["name"]["enum"]
+                == ["beta"]
+            )
+
+            # 清空 skills -> tool_schemas 不再含 skill
+            await _send(
+                ws_client,
+                type="update_config",
+                session_id=normal.id,
+                config={
+                    "workspace_dir": normal.meta["workspace_dir"],
+                    "tools": ["read"],
+                    "skills": [],
+                },
+            )
+            cleared = await _recv_type(ws_client, "config_updated")
+            assert cleared["meta"]["skills"] == []
+            assert [s["function"]["name"] for s in cleared["meta"]["tool_schemas"]] == ["read"]
+
+    _run_ws(case)

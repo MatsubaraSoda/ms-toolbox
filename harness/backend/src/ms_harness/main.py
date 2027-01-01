@@ -25,7 +25,7 @@ _HELP_EPILOG = """常用命令:
 
   <Markdown 正文（status 为 handoff 时正文内含独立一行 `next_session_id: <id>`）>
 
-task.yaml 完整模板（仅允许以下 11 个顶层键，未知键将报 exit 2）:
+task.yaml 完整模板（仅允许以下 12 个顶层键，未知键将报 exit 2）:
   # session_id: ""                         # 留空新建；填已有 ID 则追问 / 续跑 / status_only 查询
   # status_only: false                     # true 时只读查询 session_id 当前状态（不启动会话）
   title: "示例任务"                        # 可选：会话标题（新建默认按时间戳生成）
@@ -33,11 +33,12 @@ task.yaml 完整模板（仅允许以下 11 个顶层键，未知键将报 exit 
   provider: ""                             # 可选：锁定单一上游渠道 slug（留空自动路由）
   effort: "medium"                         # 可选：max / xhigh / high / medium / low / minimal / none（新建默认 medium）
   workspace_dir: "."                       # 可选：新建默认当前目录；相对路径按 resolve 解析且须存在
-  tools:                                   # 可选：内置 6 原语（read / write / edit / shell / subagent / skill），未知工具报 exit 2
+  tools:                                   # 可选：内置 5 原语（read / write / edit / shell / subagent），未知工具报 exit 2
     - read
     - write
     - edit
     - shell
+  skills: []                               # 可选：会话级启用的 skills 名称列表（默认空）
   mcp: []                                  # 可选：按整组启用的 MCP Server 名称列表（来自 MSH_HOME/mcp.json）
   system_prompt: ""                        # 可选：系统提示词（新建默认空；唤醒省略或 null 则保持不变）
   prompt: |                                # 新建必填；已有会话留空可原地续跑（已完结/已交接则幂等返回原结论）

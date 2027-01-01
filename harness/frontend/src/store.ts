@@ -49,6 +49,7 @@ export interface State {
   activeId: string | null;
   agents: AgentPreset[];
   tools: string[];
+  skills: string[];
   mcpServers: McpServerInfo[];
   sessions: SessionSummary[];
   running: string[];
@@ -85,6 +86,7 @@ export const initialState: State = {
   activeId: null,
   agents: [],
   tools: [],
+  skills: [],
   mcpServers: [],
   sessions: [],
   running: [],
@@ -292,6 +294,7 @@ export function reduce(state: State, action: Action): State {
         ...state,
         agents: share(state.agents, action.agents),
         tools: share(state.tools, action.tools),
+        skills: share(state.skills, action.skills ?? []),
         mcpServers: share(state.mcpServers, action.mcp_servers ?? []),
         sessions: share(state.sessions, action.sessions),
         running: share(state.running, action.running_sessions),
@@ -429,6 +432,9 @@ export function reduce(state: State, action: Action): State {
       return {
         ...state,
         agents: share(state.agents, action.agents),
+        ...(action.skills !== undefined && {
+          skills: share(state.skills, action.skills),
+        }),
         ...(action.mcp_servers !== undefined && {
           mcpServers: share(state.mcpServers, action.mcp_servers),
         }),

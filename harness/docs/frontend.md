@@ -17,7 +17,7 @@ npx playwright test            # 含浏览器 E2E，需先 npm run build，并�
 
 `npm run build` 直接产出到 `harness/backend/src/ms_harness/webdist/`（不入库），由 `msh` 在同一端口托管并随 wheel 分发；本地从源码打包或使用 `msh` 前需先执行前端构建。
 
-`e2e/app.spec.ts` 是常规全场景验收（关闭自动交接），`e2e/handoff.spec.ts` 是 M9 自动交接与水位圆环全链路验收，`e2e/mcp.spec.ts` 是 M3 标准 `MCP (stdio)` 4 列整组开关、数字胶囊、预设联动、`.env` `${VAR_NAME}` 展开、`<server>__<tool>` 通用扳手卡片与配置更新验收，`e2e/multimodal.spec.ts` 是 M2 五模态统一矩形附件卡片、静态托管 MIME/CSP、`>10` 页 PDF 拦截、`composer.root` 拖拽高亮、回溯恢复与纯文本模型降级验收：`harness.ts` 建临时 `MSH_HOME`（写入 `.env` 的 `OPENROUTER_API_KEY=sk-e2e` 与按需写入 `mcp.json`，支持 `mcpServers` / `envVars` / `agentsYaml` 选项）并在空闲端口启动真实后端，模型请求指向 `fake_llm.py`（按消息中的关键词回放剧本，全程离线，内置五模态 `test/mock-model` / `test/sub-model` 与纯文本 `test/text-only-model`）。后端经 `msh_stub.py` 启动，仅把模型目录指向假 LLM，以便离线获得 `input_modalities`、`context_length`、`handoff_limit` 与 `pricing_cliff`。截图输出到仓库根的 `tmp/e2e-screenshots/`。
+`e2e/app.spec.ts` 是常规全场景验收（关闭自动交接），`e2e/handoff.spec.ts` 是 M9 自动交接与水位圆环全链路验收，`e2e/skills.spec.ts` 是 M5 Scoped Skills 隐藏态、`tools ➔ skills ➔ mcp` 顺序、4 列无数字胶囊开关、预设联动、Schema 冻结、`skill` 专属卡片与老存档兼容验收，`e2e/mcp.spec.ts` 是 M3 标准 `MCP (stdio)` 4 列整组开关、数字胶囊、预设联动、`.env` `${VAR_NAME}` 展开、`<server>__<tool>` 通用扳手卡片与配置更新验收，`e2e/multimodal.spec.ts` 是 M2 五模态统一矩形附件卡片、静态托管 MIME/CSP、`>10` 页 PDF 拦截、`composer.root` 拖拽高亮、回溯恢复与纯文本模型降级验收：`harness.ts` 建临时 `MSH_HOME`（写入 `.env` 的 `OPENROUTER_API_KEY=sk-e2e` 与按需写入 `mcp.json`，支持 `mcpServers` / `envVars` / `agentsYaml` 选项）并在空闲端口启动真实后端，模型请求指向 `fake_llm.py`（按消息中的关键词回放剧本，全程离线，内置五模态 `test/mock-model` / `test/sub-model` 与纯文本 `test/text-only-model`）。后端经 `msh_stub.py` 启动，仅把模型目录指向假 LLM，以便离线获得 `input_modalities`、`context_length`、`handoff_limit` 与 `pricing_cliff`。截图输出到仓库根的 `tmp/e2e-screenshots/`。
 
 ## 单向数据流
 
@@ -68,7 +68,7 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 - 用户气泡用 Markdown 渲染并保留单换行（`breaks`），复制与回溯仍取原始源码；**所有附件（图片、PDF、音视频、文本代码）零分支统一渲染为紧凑矩形卡片**（彻底移除 `<img>` 缩略图特例）：在文字气泡上方横向自动折行排列，每张卡片为 `<a href={asset.url} target="_blank" rel="noopener noreferrer" data-user-asset>`（等宽大写后缀徽章 `formatFileBadge()` + 单行省略号截断原始文件名），点击即调用浏览器原生能力查看/播放；纯附件无文字时不建空文字气泡、不显示文字复制按钮，保留回溯按钮。
 - 用户气泡与 System Prompt 关闭公式解析（`math: false`），裸 `$` 变量原样显示；回复与思考块支持 LaTeX。
 - 工具块仅 `running` 默认展开；`failed` 折叠显示红色标题。
-- **`skill` 工具块**使用 `Puzzle` 图标、`查阅技能` 动词及 `正在准备查阅技能` 生成期文案，摘要优先展示 `name`，当同时传入 `path` 时展示 `name · path`（空参或纯空白时回退为空串，不显示残缺字符）。
+- **`skill` 工具块**（按会话 `skills` 动态挂载，消息流仍保留专属渲染）使用 `Puzzle` 图标、`查阅技能` 动词及 `正在准备查阅技能` 生成期文案，摘要优先展示 `name`，当同时传入 `path` 时展示 `name · path`（空参或纯空白时回退为空串，不显示残缺字符）。
 - **非内置工具块（MCP `<server>__<tool>` 等）**统一走通用扳手（`Wrench`）图标分支（`data-icon="external"`，严禁硬编码特定外部工具名），状态文案分别为 `正在准备调用 <name>` / `正在调用 <name>` / `已调用 <name>` / `调用 <name> 失败` / `已取消调用 <name>`；摘要由 `formatGenericArgsSummary()`（单字符串参数直出其值，其余按 `key=value` 紧凑拼接并 120 字符截断）或流式阶段 `extractFirstPartialStringField()` 自动提取。
 - `subagent` 工具块按参数与返回报文头细分动词；已知子会话 ID 时显示其标题与「查看子会话」按钮。标题由 `session-title.ts` 标记，会话改名后原地刷新，通知卡片同此（回退 `child_title`、短 ID）。
 - `meta.system_prompt` 非空时在消息流顶部显示折叠卡片，独立于消息行容器，不影响 `ui_index`；首次展开才渲染正文。
@@ -95,14 +95,15 @@ ws.ts ──ServerMessage──▶ store.ts (reducer) ──State──▶ main.
 - **运行指示灯**：`running_sessions` 中的会话（含后台子会话）在侧栏显示脉冲圆点。
 - **更多菜单**：`copy_session` / `rename_session{title}` / `delete_session`；运行中禁用复制、改名与删除。`session_copied` 只带列表，`findCopiedSession` 按「原标题 (n)」认出副本并切入；删除当前会话回到 `#draft`。
 - **应用目录**：左下角按钮发 `open_app_dir`，由后端在资源管理器打开数据根目录（`.env`、`config.yaml`、`mcp.json`、`agents.yaml` 等均在此）。E2E 须拦截该消息，避免弹出真实窗口。
-- **设置面板布局**：除面板标题外，整个设置面板仅有唯一一条水平分割线，用于划分上方「纯会话壳元数据（`title` / `agent`，不进入请求 Payload、不影响 KV 缓存与 Agent 上下文认知）」与下方「影响请求 Payload / KV 缓存前缀或 Agent 运行环境认知的参数（`model` · `provider` · `effort`、`workspace_dir`、`tools`、`mcp`、`system_prompt`）」，下方各参数区块之间严禁再添加分割线。多列按面板宽度（容器查询 `@lg`）切换。
+- **设置面板布局**：除面板标题外，整个设置面板仅有唯一一条水平分割线，用于划分上方「纯会话壳元数据（`title` / `agent`，不进入请求 Payload、不影响 KV 缓存与 Agent 上下文认知）」与下方「影响请求 Payload / KV 缓存前缀或 Agent 运行环境认知的参数（`model` · `provider` · `effort`、`workspace_dir`、`tools`、`skills`、`mcp`、`system_prompt`）」，下方各参数区块之间严禁再添加分割线。多列按面板宽度（容器查询 `@lg`）切换。
 - **标题**：`#draft` 的标题单独存于 `newTitle`，非空时作为 `submit_chat.title`，建会话后清空；已有会话保存时 `update_config.title` 恒带上（空串恢复默认标题）。`session_renamed` / `config_updated` 经 `withSessions()` 同步 `meta.title`；仅标题变化不打断正在进行的编辑。
 - **下拉框**：`popover="auto"` 菜单位于 top layer；焦点留在触发按钮（`role="combobox"`），方向键 / Home / End / Enter / Space / Escape 可用，页面滚动、缩放或离开设置页时收起；菜单高度收敛到视口可用空间。表单字段仅在值变化时回写，不打断光标与输入法。
-- **内置工具与 MCP 正交开关区**：
-  - `tools` 区块仅包含 6 个内置原语（来自 `init_state.tools`，缺省用 `DEFAULT_TOOLS`）；`normalizeTools()` 已做 Clean Cut 仅执行保序去重（不再映射 `pwsh` / 忽略 `bash`；消息流卡片仍保留 `pwsh`/`bash` 条目以只读兼容历史存档展示）。
-  - `mcp` 区块（`[data-mcp-section]`）当后端下发非空 `mcp_servers`（`init_state` / `agents_updated`）时，在 `tools` 下方渲染干净的 `mcp` 小标题与 4 列同构圆角卡片（`label[data-mcp-server]`，与 `tools` 卡片同高同边框同圆角），左侧同款复选框 + Server 名称，右侧极简圆角数字胶囊（`[data-mcp-tool-count]`，设 `aria-hidden="true"` 保持 checkbox 无障碍名称纯粹）显示 `tool_count`；**严禁**添加自定义悬停 Tooltip 浮层、折叠抽屉或右侧副标题文案。勾选状态存入独立的 `config.mcp: string[]` 数组提交；`mcp_servers` 为空时整个区块隐藏不占额外空间。
+- **内置工具、Skills 与 MCP 三层正交开关区（`tools` ➔ `skills` ➔ `mcp`）**：
+  - `tools` 区块仅包含 5 个内置原语（来自 `init_state.tools`，缺省用 `DEFAULT_TOOLS`）；`normalizeTools()` 已做 Clean Cut 仅执行保序去重，`setSelectedTools()` 自动过滤不在当前 `availableTools` 中的项以无损兼容历史老会话 `meta.tools` 中遗留的 `"skill"`（消息流卡片仍保留 `skill` 专属渲染与历史 `pwsh`/`bash` 条目以只读兼容展示）。
+  - `skills` 区块（`[data-skills-section]`）当后端下发非空 `skills`（`init_state` / `agents_updated`）时，在 `tools` 与 `mcp` 之间渲染干净的 `skills` 小标题与 4 列同构圆角卡片（`label[data-skill]`，与 `tools` 卡片同高同边框同圆角），左侧同款复选框 + 技能包名称，**无数字胶囊**；**严禁**添加自定义悬停 Tooltip 浮层、折叠抽屉或副标题文案。勾选状态存入独立的 `config.skills: string[]` 数组提交；`skills` 为空时整个区块隐藏不占额外空间。
+  - `mcp` 区块（`[data-mcp-section]`）当后端下发非空 `mcp_servers`（`init_state` / `agents_updated`）时，在 `tools` 与 `skills` 下方渲染干净的 `mcp` 小标题与 4 列同构圆角卡片（`label[data-mcp-server]`，与 `tools` 卡片同高同边框同圆角），左侧同款复选框 + Server 名称，右侧极简圆角数字胶囊（`[data-mcp-tool-count]`，设 `aria-hidden="true"` 保持 checkbox 无障碍名称纯粹）显示 `tool_count`；**严禁**添加自定义悬停 Tooltip 浮层、折叠抽屉或右侧副标题文案。勾选状态存入独立的 `config.mcp: string[]` 数组提交；`mcp_servers` 为空时整个区块隐藏不占额外空间。
 - **思考强度（`effort`）与历史旧存档兼容**：新建对话与正常 7 档会话下，下拉框仅展示 OpenRouter 7 档（`max` / `xhigh` / `high` / `medium` / `low` / `minimal` / `none`，新建默认 `medium`），编辑态可自由切档；打开磁盘历史旧存档（`baseline_effort === ""`）时，下拉框只读回显 `legacy / 未指定` 并永久禁用，保存其他字段不篡改双空 `effort`。
-- **预设**（`agent-preset.ts`）：点「导入预设」才生效，仅覆盖条目中声明的键（`Object.hasOwn`，含可选 `mcp` 列表），从不改 `title`，遵守历史旧存档 `baseline_effort === ""` 锁定且不写入空串 `effort`。窗口 `focus` 时发 `reload_agents`，刷新预设下拉与 `mcp_servers` 清单不改动表单。
+- **预设**（`agent-preset.ts`）：点「导入预设」才生效，仅覆盖条目中声明的键（`Object.hasOwn`，含可选 `skills` / `mcp` 列表），从不改 `title`，遵守历史旧存档 `baseline_effort === ""` 锁定且不写入空串 `effort`。窗口 `focus` 时发 `reload_agents`，刷新预设下拉、`skills` 与 `mcp_servers` 清单不改动表单。
 - **草稿配置**：`newConfig` 为 `null` 时跟随 `agents[0]`，修改后保存在内存，随首条 `submit_chat` 提交，建会话后清空。
 - **保存**：空闲时解锁编辑，`update_config` 成功（`config_updated`）后锁定；运行中强制锁定并放弃未保存编辑。
 - **目录与错误**：`workspace_dir` 手动填写；`workspace_error` 显示在字段下并保留编辑态。它与 `session_copied` 不带来源，store 以 `saving` / `copying` 记录发起方。

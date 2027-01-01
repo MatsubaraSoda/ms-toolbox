@@ -8,7 +8,6 @@ export const DEFAULT_TOOLS = [
   "edit",
   "shell",
   "subagent",
-  "skill",
 ];
 
 export const DEFAULT_EFFORT: EffortLevel = "medium";
@@ -19,11 +18,12 @@ export const EMPTY_CONFIG: SessionConfig = {
   model: "",
   provider: "",
   tools: [],
+  skills: [],
   mcp: [],
   system_prompt: "",
 };
 
-const PRESET_KEYS = ["effort", "workspace_dir", "model", "provider", "system_prompt", "tools", "mcp"] as const;
+const PRESET_KEYS = ["effort", "workspace_dir", "model", "provider", "system_prompt", "tools", "skills", "mcp"] as const;
 
 export interface EffortRule {
   /** 历史旧存档（baseline_effort === ""）：effort 永久锁定 */
@@ -58,6 +58,7 @@ export function applyPreset(
   return {
     ...result,
     tools: normalizeTools(result.tools ?? []),
+    skills: normalizeTools(result.skills ?? []),
     mcp: normalizeTools(result.mcp ?? []),
   };
 }

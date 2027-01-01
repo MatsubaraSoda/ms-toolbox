@@ -424,12 +424,16 @@ def test_notifications_respect_auto_wake_limit_and_deleted_parent(router, parent
     asyncio.run(case())
 
 
-def test_manual_and_schema_expose_background_params(router, parent):
+def test_manual_and_schema_expose_background_params(
+    isolated_msh_home, router, parent, tmp_path, monkeypatch
+):
+    from ms_harness.tools import subagent as subagent_mod
     from ms_harness.tools.utils import function_to_tool
 
     async def case():
         tool = _tool(parent())
-        manual = await tool()
+        # 未配置 skills_dir 时，手册省略整个 skills 段落
+        manual_empty = await tool()
         for word in (
             "run_in_background",
             "status_only",
@@ -438,10 +442,48 @@ def test_manual_and_schema_expose_background_params(router, parent):
             "effort",
             "workspace_dir",
             "默认 effort: `medium`",
+            "可选 `tools`、`skills`、`mcp`",
         ):
-            assert word in manual
+            assert word in manual_empty
+        assert "### 可用 `skills`" not in manual_empty
+        assert '- `"skill"`:' not in manual_empty
+
+        # 配置 skills_dir 与 mock mcp 文档后，严格保持 tools -> skills -> mcp 段落顺序
+        skills_root = tmp_path / "skills"
+        for name, desc in (("alpha", "Alpha desc"), ("beta", "")):
+            d = skills_root / name
+            d.mkdir(parents=True)
+            (d / "SKILL.md").write_text(
+                f"---\ndescription: {desc}\n---\n" if desc else "",
+                encoding="utf-8",
+            )
+        cfg_path = isolated_msh_home / "config.yaml"
+        lines = cfg_path.read_text(encoding="utf-8").splitlines()
+        cfg_path.write_text(
+            "\n".join(
+                f"skills_dir: {skills_root}" if line.startswith("skills_dir:") else line
+                for line in lines
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(subagent_mod, "format_mcp_doc", lambda: '- `"demo"` (1 tool): echo')
+
+        manual = await tool()
+        assert "### 可用 `skills`（按名称传入 `skills` 参数启用）" in manual
+        assert '- `"alpha"`: Alpha desc' in manual
+        assert '- `"beta"`' in manual
+        idx_tools = manual.index('- `"read"`:')
+        idx_skills = manual.index("### 可用 `skills`")
+        idx_mcp = manual.index("### 可用 `mcp` Servers")
+        assert idx_tools < idx_skills < idx_mcp
+
         schema = function_to_tool(tool)["function"]["parameters"]
         props = schema["properties"]
+        prop_keys = list(props.keys())
+        assert prop_keys.index("tools") < prop_keys.index("skills") < prop_keys.index("mcp")
+        assert props["skills"]["type"] == "array"
+        assert props["skills"]["items"] == {"type": "string"}
         assert props["run_in_background"]["type"] == props["status_only"]["type"] == "boolean"
         assert props["effort"]["type"] == props["workspace_dir"]["type"] == "string"
         assert schema["required"] == []
@@ -501,6 +543,18 @@ def test_status_only_summarizes_running_tool_args_with_fold_and_cap(router, pare
                 {"type": "tool", "name": "read", "args": {}, "status": "running"},
                 "[正在执行工具] read",
             )
+            await check_summary(
+                {"type": "tool", "name": "skill", "args": {}, "status": "running"},
+                "[正在执行工具] skill",
+            )
+            await check_summary(
+                {"type": "tool", "name": "skill", "args": {"name": "alpha"}, "status": "running"},
+                "[正在执行工具] skill: skill(alpha)",
+            )
+            await check_summary(
+                {"type": "tool", "name": "skill", "args": {"name": "alpha", "path": "references/guide.md"}, "status": "running"},
+                "[正在执行工具] skill: skill(alpha, references/guide.md)",
+            )
         finally:
             release.set()
             await _quiet()
@@ -508,16 +562,41 @@ def test_status_only_summarizes_running_tool_args_with_fold_and_cap(router, pare
     asyncio.run(case())
 
 
-def test_subagent_strictly_validates_tools_on_create_and_update(router, parent):
+def test_subagent_strictly_validates_tools_on_create_and_update(
+    isolated_msh_home, router, parent, tmp_path
+):
     from ms_harness.tools.utils import ToolError
+
+    skills_root = tmp_path / "skills"
+    for name, desc in (("alpha", "Alpha skill"), ("beta", "Beta skill")):
+        d = skills_root / name
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text(f"---\ndescription: {desc}\n---\n# {name}\n", encoding="utf-8")
+    cfg_path = isolated_msh_home / "config.yaml"
+    cfg_lines = cfg_path.read_text(encoding="utf-8").splitlines()
+    cfg_path.write_text(
+        "\n".join(
+            f"skills_dir: {skills_root}" if line.startswith("skills_dir:") else line
+            for line in cfg_lines
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
     async def case():
         session = parent()
         tool = _tool(session)
-        router.script("严格工具校验任务", "第一轮完成", "第二轮完成")
+        router.script("严格工具校验任务", "第一轮完成", "第二轮完成", "第三轮完成", "第四轮完成")
+        router.script("默认无技能任务", "无技能完成")
 
-        # Clean Cut：历史旧名 pwsh / bash、重复工具名、非字符串项与未知工具名一律显式报错
+        # 仅传 skills 不得被判为空参手册，必须进入新建 prompt 必填校验
+        only_skills = await tool(skills=["alpha"])
+        assert isinstance(only_skills, ToolError) and "prompt 不能为空" in only_skills
+
+        # Clean Cut：历史旧名 pwsh / bash / skill、重复工具名、非字符串项与未知工具名一律显式报错
         for bad_tools, expected_frag in [
+            (["skill"], "skill"),
+            (["read", "skill"], "skill"),
             (["read", "pwsh"], "pwsh"),
             (["bash"], "bash"),
             (["read", "read"], "重复"),
@@ -528,30 +607,90 @@ def test_subagent_strictly_validates_tools_on_create_and_update(router, parent):
             assert isinstance(bad, ToolError)
             assert expected_frag in bad
 
+        # 非法 skills（非 list / 空串 / 首尾空白 / 重复 / 未知）一律返回 ToolError 且不建脏会话
+        before_ids = {s["id"] for s in list_sessions()}
+        for bad_skills, expected_frag in [
+            ("alpha", "字符串列表"),
+            ([""], "非空字符串"),
+            ([" alpha "], "首尾空白"),
+            (["alpha", "alpha"], "重复"),
+            (["ghost"], "不可用的 skill"),
+        ]:
+            bad_s = await tool(prompt="非法技能", model="test-subagent", skills=bad_skills)
+            assert isinstance(bad_s, ToolError)
+            assert expected_frag in bad_s
+        assert {s["id"] for s in list_sessions()} == before_ids
+
+        # 未传 skills -> 新建子会话默认 skills=[] 且不含 skill schema
+        res_default = await tool(prompt="默认无技能任务", model="test-subagent", tools=["read"])
+        assert "status: completed" in res_default
+        default_child = Session.load(_id_of("默认无技能任务"))
+        assert default_child.meta["skills"] == []
+        assert [s["function"]["name"] for s in default_child.meta["tool_schemas"]] == ["read"]
+
+        # 合法 tools + skills 创建子会话，按 tools -> skills 顺序落盘并冻结 Schema
         res1 = await tool(
             prompt="严格工具校验任务",
             model="test-subagent",
             tools=["read", "shell"],
+            skills=["alpha"],
         )
         assert "status: completed" in res1 and "第一轮完成" in res1
         child_id = _id_of("严格工具校验任务")
-        assert Session.load(child_id).meta["tools"] == ["read", "shell"]
+        c1 = Session.load(child_id)
+        assert c1.meta["tools"] == ["read", "shell"]
+        assert c1.meta["skills"] == ["alpha"]
+        assert [s["function"]["name"] for s in c1.meta["tool_schemas"]] == ["read", "shell", "skill"]
 
+        # 非法 tools / skills 追问均被拒绝，原配置不变
         bad_update = await tool(
             session_id=child_id,
             prompt="非法追问更新工具",
-            tools=["pwsh"],
+            tools=["skill"],
         )
-        assert isinstance(bad_update, ToolError) and "pwsh" in bad_update
+        assert isinstance(bad_update, ToolError) and "skill" in bad_update
+        bad_skill_update = await tool(
+            session_id=child_id,
+            prompt="非法追问更新技能",
+            skills=["ghost"],
+        )
+        assert isinstance(bad_skill_update, ToolError) and "ghost" in bad_skill_update
         assert Session.load(child_id).meta["tools"] == ["read", "shell"]
+        assert Session.load(child_id).meta["skills"] == ["alpha"]
 
+        # 追问省略 skills -> 保留原 skills；更新 tools 生效
         res2 = await tool(
             session_id=child_id,
             prompt="追问更新工具",
             tools=["shell"],
         )
         assert "status: completed" in res2 and "第二轮完成" in res2
-        assert Session.load(child_id).meta["tools"] == ["shell"]
+        c2 = Session.load(child_id)
+        assert c2.meta["tools"] == ["shell"]
+        assert c2.meta["skills"] == ["alpha"]
+
+        # 追问更新 skills -> 生效并更新枚举
+        res3 = await tool(
+            session_id=child_id,
+            prompt="追问切换技能",
+            skills=["beta"],
+        )
+        assert "status: completed" in res3 and "第三轮完成" in res3
+        c3 = Session.load(child_id)
+        assert c3.meta["skills"] == ["beta"]
+        assert [s["function"]["name"] for s in c3.meta["tool_schemas"]] == ["shell", "skill"]
+        assert c3.meta["tool_schemas"][1]["function"]["parameters"]["properties"]["name"]["enum"] == ["beta"]
+
+        # 追问传显式 skills=[] -> 清空技能并移除 skill schema
+        res4 = await tool(
+            session_id=child_id,
+            prompt="追问清空技能",
+            skills=[],
+        )
+        assert "status: completed" in res4 and "第四轮完成" in res4
+        c4 = Session.load(child_id)
+        assert c4.meta["skills"] == []
+        assert [s["function"]["name"] for s in c4.meta["tool_schemas"]] == ["shell"]
 
     asyncio.run(case())
 

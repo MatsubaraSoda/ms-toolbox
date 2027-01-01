@@ -15,6 +15,7 @@ from ms_harness.session import Session
 from ms_harness.tools import (
     close_all_mcp_sessions,
     validate_mcp_servers,
+    validate_skill_names,
     validate_tool_names,
 )
 from ms_harness.tools.subagent import (
@@ -34,6 +35,7 @@ ALLOWED_TASK_KEYS = (
     "effort",
     "workspace_dir",
     "tools",
+    "skills",
     "mcp",
     "system_prompt",
     "title",
@@ -111,6 +113,13 @@ def _normalize_tools(raw_tools: object) -> list[str]:
         raise _TaskError(str(e)) from None
 
 
+def _normalize_skills(raw_skills: object) -> list[str]:
+    try:
+        return validate_skill_names(raw_skills)
+    except (ValueError, RuntimeError, OSError) as e:
+        raise _TaskError(str(e)) from None
+
+
 def _normalize_mcp(raw_mcp: object) -> list[str]:
     try:
         return validate_mcp_servers(raw_mcp)
@@ -154,6 +163,8 @@ def _parse_task(raw: dict) -> dict:
         fields["workspace_dir"] = raw["workspace_dir"].strip()
     if raw.get("tools") is not None:
         fields["tools"] = _normalize_tools(raw["tools"])
+    if raw.get("skills") is not None:
+        fields["skills"] = _normalize_skills(raw["skills"])
     if raw.get("mcp") is not None:
         fields["mcp"] = _normalize_mcp(raw["mcp"])
     if raw.get("system_prompt") is not None:
@@ -215,10 +226,14 @@ async def _execute_task_inner(task: dict) -> str:
             "provider": fields.get("provider", ""),
             "effort": fields.get("effort", DEFAULT_EFFORT),
             "tools": list(fields.get("tools", [])),
+            "skills": list(fields.get("skills", [])),
             "mcp": list(fields.get("mcp", [])),
             "system_prompt": fields.get("system_prompt", ""),
         }
-        session = Session.create(cfg, title=fields.get("title", ""))
+        try:
+            session = Session.create(cfg, title=fields.get("title", ""))
+        except (ValueError, RuntimeError, OSError) as e:
+            raise _TaskError(str(e)) from None
         session.add_user_message(prompt)
         with _silence_stdio():
             error = await _preflight(session)
@@ -254,6 +269,8 @@ async def _execute_task_inner(task: dict) -> str:
         updates["effort"] = fields["effort"]
     if "tools" in fields:
         updates["tools"] = list(fields["tools"])
+    if "skills" in fields:
+        updates["skills"] = list(fields["skills"])
     if "mcp" in fields:
         updates["mcp"] = list(fields["mcp"])
     if "system_prompt" in fields:

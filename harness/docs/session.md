@@ -49,16 +49,18 @@
   "model": "google/gemini-4-carbon",
   "provider": "google-ai-studio/flex",
   "tools": ["read", "write", "edit", "shell", "subagent"],
+  "skills": ["code-review"],
   "mcp": ["web"],
   "tool_schemas": [
     {"type": "function", "function": {"name": "read", "...": "..."}},
+    {"type": "function", "function": {"name": "skill", "...": "..."}},
     {"type": "function", "function": {"name": "web__web_search", "...": "..."}}
   ],
   "system_prompt": "你是一位助手..."
 }
 ```
 
-- **`tools`、`mcp` 与 `tool_schemas`（正交分家 + 会话级 Schema 冻结）**：`tools` 仅保存当前会话勾选的 6 个内置原语（经 `validate_tool_names()` 严格 Fail-closed 校验），`mcp` 保存当前会话启用的 MCP Server 整组名称列表（默认 `[]`，旧存档缺省时无损加载为 `[]`，经 `validate_mcp_servers()` 严格 Fail-closed 校验）。`Session.create()` 与 `Session.update_config()` 会在 `tools` 或 `mcp` 变更时一次性将内置工具与所选 MCP Server 暴露的 `<server>__<tool>` 合并编译并冻结为 `tool_schemas` 持久化写入 `meta.json`（保留键 `tool_schemas` 从外部调用入参过滤以防伪造；仅修改 `model` / `provider` / `effort` / `workspace_dir` / `system_prompt` 等非 `tools`/`mcp` 字段时保持原冻结 `tool_schemas` 不变）。运行期 `Session.get_frozen_tools(modalities=...)` 直接复用冻结的 `(tool_schemas, tool_map)`（`tool_map` 缓存键包含 `frozenset(modalities)` 与 `tuple(self.mcp)`，而 `tool_schemas` 与模态完全解耦静态冻结），确保外部 MCP Server 描述更新不会静默破坏当前进行中会话的请求前缀与 KV 缓存。**无损兼容历史旧存档**：磁盘上缺失 `tool_schemas` 或 `mcp` 字段的历史旧会话在 `Session.load()` 时绝不改写磁盘，仅在内存中将 `mcp` 视为 `[]` 并在首次执行 `get_frozen_tools()` 时按需编译冻结于内存实例。
+- **`tools`、`skills`、`mcp` 与 `tool_schemas`（三层正交分家 + 会话级 Schema 冻结）**：三者严格按 **`tools` ➔ `skills` ➔ `mcp`** 顺序编排。`tools` 仅保存当前会话勾选的 5 个内置原语（经 `validate_tool_names()` 严格 Fail-closed 校验）；`skills` 保存当前会话启用的技能包目录名列表（默认 `[]`，旧存档缺省时无损加载为 `[]`，经 `validate_skill_names()` 严格 Fail-closed 校验，见 [skills.md](./skills.md)）；`mcp` 保存当前会话启用的 MCP Server 整组名称列表（默认 `[]`，旧存档缺省时无损加载为 `[]`，经 `validate_mcp_servers()` 严格 Fail-closed 校验，见 [mcp.md](./mcp.md)）。`Session.create()` 与 `Session.update_config()` 会在 `tools`、`skills` 或 `mcp` 变更时一次性按 `tools` ➔ `skills`（非空时生成 `skill` 专属 Schema）➔ `mcp`（过滤后的 `<server>__<tool>`）顺序合并编译并冻结为 `tool_schemas` 持久化写入 `meta.json`（保留键 `tool_schemas` 从外部调用入参过滤以防伪造；仅修改 `model` / `provider` / `effort` / `workspace_dir` / `system_prompt` 等非 `tools`/`skills`/`mcp` 字段时保持原冻结 `tool_schemas` 不变）。运行期 `Session.get_frozen_tools(modalities=...)` 直接复用冻结的 `(tool_schemas, tool_map)`（冻结键包含 `(tuple(tools), tuple(skills), tuple(mcp))`，`tool_map` 缓存键额外纳入 `workspace_dir`、`model_id` 与 `frozenset(modalities)`，而 `tool_schemas` 与模态完全解耦静态冻结），确保磁盘技能描述或外部 MCP Server 描述更新不会静默破坏当前进行中会话的请求前缀与 KV 缓存。**无损兼容历史旧存档**：磁盘上缺失 `tool_schemas`、`skills` 或 `mcp` 字段的历史旧会话在 `Session.load()` 时绝不改写磁盘，仅在内存中将缺失的 `skills` / `mcp` 视为 `[]` 并在首次执行 `get_frozen_tools()` 时按需编译冻结于内存实例。
 
 - **`total_cost`（`float`，默认 `0.0`）**：单会话真实累计花费（美元），只增不减。新建会话与 `Session.copy()` 复制出的副本均重置为 `0.0`；加载旧会话且 `meta.json` 缺省该键（或为 `null`）时，自动从现存 `ui_messages` 的 `usage.cost` 求和初始化，一旦存在数值键则严格以 `meta.json` 为准。`rewind()` 仅截断双轨消息，**绝不减少或重置 `total_cost`**；`update_config()` 亦不会覆写它。每次请求收到 `response_body` 携带有效 `usage.cost` 时（含正常完成步、响应含 error 或工具参数 JSON 解析失败准备抛异常重试前）立即累加并落盘（防重复记账）；流式请求被用户停止（`CancelledError`）或半途断流未拿到末帧 `usage.cost`，但已捕获 `gen-...` ID 且指向 `openrouter.ai` 时，静默调用 `GET <openrouter_api_v1>/generation?id=<gen_id>`（短超时 4s）补回 `data.total_cost`。
 
@@ -104,7 +106,7 @@
 - **`get_interrupt() -> dict | None`**：检查末尾消息是否为 `assistant` 且最后一个 block 为 `type == "interrupt"`，是则返回该字典，否则返回 `None`。
 - **`pop_interrupt() -> dict | None`**：仅在 `get_interrupt()` 非空时弹出末尾中断块并落盘（防止无按钮约束的 Subagent 或 CLI 误删正常正文块）。
 - **放弃恢复自动清理**：`add_user_message()` 在追加新提问开头会自动调用一次 `pop_interrupt()`，收起上一轮未恢复而遗留的旧中断块。
-- **静态预装接力首轮（`Session.seed_closed_turn` 与 `handoff.create_handoff_session`）**：自动交接时在存储层完整克隆原会话 `model`、`provider`、`tools`（拷贝）、`mcp`（拷贝）、`workspace_dir`、`system_prompt`（正常 7 档会话将 `baseline_effort` 与 `effort` 一步对齐为原会话当前目标 `effort`；历史旧存档 `baseline_effort == ""` 则维持双 `""` 原样以免向旧模型突然注入 `reasoning`；默认标题生成新默认标题，自定义标题按 `"标题 (2)"` / `"标题 (3)"` 优雅递增无叠罗汉），通过 `extract_file_operations(source.api_messages, source.ui_messages)`（优先依据 `ui_messages` 结构化 `status == "completed"` 判定，缺失映射时回退共享常量）提取文件足迹，经 `seed_closed_turn()` 在双轨预装第 0 条 `user`（`rewind_to: 0`，含 `<handoff_context source_session_id="...">` 与文件足迹）与第 1 条闭合 `assistant` 确认文本并原子落盘，不自动启动运行。
+- **静态预装接力首轮（`Session.seed_closed_turn` 与 `handoff.create_handoff_session`）**：自动交接时在存储层完整克隆原会话 `model`、`provider`、`tools`（拷贝）、`skills`（拷贝）、`mcp`（拷贝）、`workspace_dir`、`system_prompt`（正常 7 档会话将 `baseline_effort` 与 `effort` 一步对齐为原会话当前目标 `effort`；历史旧存档 `baseline_effort == ""` 则维持双 `""` 原样以免向旧模型突然注入 `reasoning`；默认标题生成新默认标题，自定义标题按 `"标题 (2)"` / `"标题 (3)"` 优雅递增无叠罗汉），通过 `extract_file_operations(source.api_messages, source.ui_messages)`（优先依据 `ui_messages` 结构化 `status == "completed"` 判定，缺失映射时回退共享常量）提取文件足迹，经 `seed_closed_turn()` 在双轨预装第 0 条 `user`（`rewind_to: 0`，含 `<handoff_context source_session_id="...">` 与文件足迹）与第 1 条闭合 `assistant` 确认文本并原子落盘，不自动启动运行。
 
 ### 3.3 `assistant.usage` 回合用量
 

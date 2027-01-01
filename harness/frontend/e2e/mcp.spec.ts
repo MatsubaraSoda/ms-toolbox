@@ -154,7 +154,7 @@ test.beforeAll(async () => {
       "- name: MCP 助手",
       "  model: test/mock-model",
       `  workspace_dir: '${workspace}'`,
-      "  tools: [read, write, edit, shell, subagent, skill]",
+      "  tools: [read, write, edit, shell, subagent]",
       "  mcp: [web, sqlite, chem]",
       "  system_prompt: 你是 MCP 端到端验收助手。",
       "- name: 精简预设",
@@ -271,7 +271,7 @@ test("MCP 4 列平铺开关、数字胶囊、预设联动、${VAR} 展开、扳�
   // 3. 验证落盘 meta.json：tools 与 mcp 正交分家，冻结 tool_schemas 包含 web__*
   const sid = sessionId(page);
   const meta = readMeta(sid);
-  expect(meta.tools).toEqual(["read", "write", "edit", "shell", "subagent", "skill"]);
+  expect(meta.tools).toEqual(["read", "write", "edit", "shell", "subagent"]);
   expect(meta.mcp).toEqual(["web"]);
   const schemaNames = meta.tool_schemas.map((s: { function: { name: string } }) => s.function.name);
   expect(schemaNames).toContain("web__web_search");
