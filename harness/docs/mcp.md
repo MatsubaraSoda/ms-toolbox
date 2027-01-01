@@ -6,18 +6,19 @@
 
 ---
 
-## 1. 正交分家原则与三处标准溯源
+## 1. 正交分家原则与四处标准溯源
 
 Harness 将**内核内置工具**与**外部 MCP 工具**在配置、协议、持久化与 UI 上严格正交分家：
 
 - **`tools: list[str]`**：仅包含 6 个内核内置原语（`read`、`write`、`edit`、`shell`、`subagent`、`skill`），经 `validate_tool_names()` 严格 Fail-closed 校验；
 - **`mcp: list[str]`**：按 **MCP Server 整组名称**启停（例如 `["web", "openrouter"]`），经 `validate_mcp_servers()` 严格 Fail-closed 校验；启用某个 Server 后，其经静态过滤后暴露的工具以 `<server>__<tool>` 命名空间一次性合并冻结至会话 `meta.json` 的 `tool_schemas` 中（保护多轮 KV Cache）。
 
-在传输范围、配置结构与过滤字段上，Harness 严守 Clean Cut（拒绝废弃的早期 `sse` 传输，不引入交互式浏览器 OAuth 弹窗），显式对齐三项社区/一线大厂标准，零私人约定：
+在传输范围、配置结构、过滤字段与工具命名空间上，Harness 严守 Clean Cut（拒绝废弃的早期 `sse` 传输，不引入交互式浏览器 OAuth 弹窗），显式对齐四项社区/一线大厂标准，零私人约定：
 
 1. **JSON 格式 + `mcpServers` 顶层键（社区标准）**：`config.yaml` / `agents.yaml` / `subagents.yaml` 为 Harness 自有配置，使用人类更易读写的 YAML；而 **`MSH_HOME/mcp.json` 特例采用 JSON 格式**，便于直接复用社区开源 MCP `mcpServers` 片段。
 2. **`type: "http"` + `url` + `headers` 与 `${VAR_NAME}` 展开（对齐 Claude Code `.mcp.json`）**：`stdio` 的 `env` 与 `http` 的 `headers` 统一支持 `${VAR_NAME}` 占位符按名从 `MSH_HOME/.env` 或系统环境变量实时展开，确保 `config.yaml` 与 `mcp.json` 零明文密钥。
 3. **`includeTools` / `excludeTools` 子工具静态过滤（对齐 Gemini CLI，并收紧为互斥二选一）**：在 `mcpServers.<name>` 条目内原生支持按原始工具名静态白名单/黑名单过滤（如屏蔽远程端点内的收费推理或副作用工具），同一 Server 下两者互斥，杜绝优先级歧义。
+4. **`<server_name>__<raw_tool_name>` 双下划线无前缀命名空间（对齐 OpenAI Codex CLI）**：MCP 官方协议（`server/tools`）仅要求聚合多 Server 工具的客户端使用本地唯一 Server 标识做前缀消歧，并未写死分隔符；Harness 采用双下划线二段式命名，显式对齐 OpenAI Codex CLI 的双下划线分隔符（`MCP_TOOL_NAME_DELIMITER = "__"`）与去历史遗留 `mcp__` 前缀（`NonPrefixedMcpToolNames`）新一代规范——既避免了单下划线方案（如 `mcp_<server>_<tool>`）无法无损切分含 `_` Server 名的缺陷，又因内置 `tools`（6 原语均不含 `__`）与 `mcp` 已正交分家而省去冗余 `mcp__` 头，为上游大模型 API 对 `function.name` 的 64 字符严格上限留足安全余量。
 
 ---
 
@@ -72,7 +73,7 @@ OPENROUTER_API_KEY=sk-or-v1-xxx
 TAVILY_API_KEY=tvly-xxx
 ```
 
-**`MSH_HOME/mcp.json`**（同时展示远程 OpenRouter Streamable HTTP MCP 禁用收费/副作用工具，以及本地/社区 stdio MCP）：
+**`MSH_HOME/mcp.json`**（同时展示 OpenRouter Code Mode Streamable HTTP 的 `includeTools` 白名单、免 Key 官方标准站的 `excludeTools` 黑名单，以及本地/社区 `stdio` MCP）：
 
 ```json
 {
@@ -83,17 +84,12 @@ TAVILY_API_KEY=tvly-xxx
       "headers": {
         "Authorization": "Bearer ${OPENROUTER_API_KEY}"
       },
-      "excludeTools": [
-        "send-message",
-        "generate-image",
-        "generate-speech",
-        "generate-video",
-        "send-batch",
-        "start-credit-purchase",
-        "send-feedback",
-        "spawn-ori-eval",
-        "install-ori-harness"
-      ]
+      "includeTools": ["search-docs", "execute"]
+    },
+    "mcp-spec": {
+      "type": "http",
+      "url": "https://modelcontextprotocol.io/mcp",
+      "excludeTools": ["submit_feedback"]
     },
     "web": {
       "command": "npx",
@@ -149,7 +145,7 @@ TAVILY_API_KEY=tvly-xxx
 
 ### 3.3 工具命名空间、Schema 映射与结果格式化
 
-- **工具命名空间**：每个允许暴露的 MCP 工具统一映射为 **`<server_name>__<raw_tool_name>`**（例如 `openrouter` 下的 `list-models` ➔ `openrouter__list-models`），彻底消除跨 Server 重名冲突；
+- **工具命名空间**：每个允许暴露的 MCP 工具注入 LLM `tool_schemas` 时统一映射为 **`<server_name>__<raw_tool_name>`**（例如 `openrouter` 下的 `search-docs` ➔ `openrouter__search-docs`）。该二段式双下划线约定满足 MCP 官方 `server/tools` 的多 Server 前缀消歧要求，并显式对齐 **OpenAI Codex CLI** 的 `MCP_TOOL_NAME_DELIMITER = "__"` 与 `NonPrefixedMcpToolNames` 规范：一方面结合 2.1 节禁止 Server 名含 `__` 的规则实现无损可逆切分（不受含 `_` Server 名干扰），另一方面借助内置 6 原语均不含 `__` 的正交边界省去冗余 `mcp__` 前缀，为上游 API `function.name` 的 64 字符上限留足余量；
 - **OpenAI Tool Schema**：
   ```python
   {
