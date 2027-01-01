@@ -63,7 +63,7 @@ HTTP 请求路径先剥离 `?query` 再做百分号解码，所有响应统一�
 | `load_session` | 点击左侧历史会话，或断线重连恢复当前会话 | `session_id` | `session_loaded` |
 | `copy_session` | 点击左侧会话菜单中的「复制」 | `session_id` | `session_copied` |
 | `rename_session` | 点击左侧会话菜单中的「重命名」并确认新标题 | `session_id`, `title` | `session_renamed` |
-| `delete_session` | 点击左侧会话菜单中的「删除」并确认 | `session_id` | 销毁该会话活跃 MCP 子进程并删除目录，广播 `session_deleted` |
+| `delete_session` | 点击左侧会话菜单中的「删除」并确认 | `session_id` | 销毁该会话活跃 MCP 子进程/HTTP 会话并删除目录，广播 `session_deleted` |
 | `rewind_session` | 点击用户消息旁的 `↩` 撤销此条及之后的对话 | `session_id`, `ui_index` | `session_rewound` |
 | `submit_chat` | 发送消息（含文本或五模态附件），**运行中可用** | `session_id`, `content`, `files`（后端经 `save_asset_files()` 统一执行非空、`≤20 MiB`、魔数识别、图片完整性与 PDF 未加密且 `≤10` 页校验，失败回 `error` 且文案以 `附件无法解析: ` 开头供前端草稿回退）, `client_id`（可选，作为队列项 `id`）, `config`（仅新会话首条携带；`config.tools` 经 `validate_tool_names()` 仅校验 6 内置原语，`config.mcp` 经 `validate_mcp_servers()` 仅校验 `mcp.json` 已注册 Server，非法/重复/未知一律回 `error`）, `title`（可选，仅新会话生效；留空用默认标题） | 新会话首条先回 `session_loaded`（目录无效回 `workspace_error`，配置校验失败回 `error`）；消息入队后广播 `queue_state`，空闲则启动并广播 `running_state`、`messages`、`stream_delta` |
 | `withdraw_queued` | 撤回尚未被吸纳的排队消息 | `session_id`, `item_id` | `queue_withdrawn`（成功时另广播 `queue_state`） |
@@ -71,7 +71,7 @@ HTTP 请求路径先剥离 `?query` 再做百分号解码，所有响应统一�
 | `continue_chat` | 点击中断提示框的「继续执行 / 点击重试」 | `session_id` | 弹出末尾中断块（或在无中断但队列非空时）启动内核，触发 `running_state`、`messages`、`stream_delta`；停在 `handoff` 且空队列时返回 `error` 提示切换至接力新会话或发新消息追问 |
 | `update_config` | 右侧边栏编辑当前会话配置后点击保存 | `session_id`, `config`（`config.tools` 仅校验 6 内置原语，`config.mcp` 仅校验 `mcp.json` 已注册 Server，非法/重复/未知一律回 `error`）, `title`（可选；也接受 `config.title`，顶层优先；传空串恢复默认标题，缺省不改） | `config_updated`（目录不存在回 `workspace_error`，配置校验失败回 `error`） |
 | `open_app_dir` | 打开应用目录（`.env` / `config.yaml` / `mcp.json` 等所在处） | 无 | 无（系统资源管理器打开；失败回 `error`） |
-| `reload_agents` | 浏览器窗口重新获得焦点（`focus` 事件） | 无 | 清理活跃 MCP 子进程与发现缓存，重读预设与 MCP 列表并回 `agents_updated` |
+| `reload_agents` | 浏览器窗口重新获得焦点（`focus` 事件） | 无 | 清理活跃 MCP 子进程/HTTP 会话与发现缓存，重读预设与 MCP 列表并回 `agents_updated` |
 
 **忙碌锁定**：`copy_session`、`rename_session`、`delete_session`、`update_config`、`rewind_session`、`continue_chat` 在目标 `kernel.is_busy()` 时一律回 `error`。
 
@@ -88,7 +88,7 @@ HTTP 请求路径先剥离 `?query` 再做百分号解码，所有响应统一�
 | `session_deleted` | `delete_session` 清理本地会话目录后 | `session_id`, `sessions` |
 | `session_rewound` | `rewind_session` 截断双轨历史并落盘后（随后广播空 `queue_state`） | `session_id`, `messages`, `total_cost`（回溯不回退）, `content`（回填输入框的原文本）, `assets`（原附件）, `meta`, `sessions`；发给其他连接的副本中 `content` 为 `""`、`assets` 为 `[]` |
 | `config_updated` | `update_config` 校验通过并保存配置后 | `session_id`, `meta`, `total_cost`, `sessions`, `context_length`, `handoff_limit`, `pricing_cliff` |
-| `agents_updated` | `reload_agents` 清理活跃 MCP 子进程与发现缓存、重新读取 Agent 预设列表与 MCP Server 元数据后 | `agents`, `mcp_servers`（`[{"name": str, "tool_count": int}]`，未配置 `mcp.json` 时为 `[]`；配置或发现异常时降级为 `[]` 并紧随一条 `request_type: "reload_agents"` 的 `error`） |
+| `agents_updated` | `reload_agents` 清理活跃 MCP 子进程/HTTP 会话与发现缓存、重新读取 Agent 预设列表与 MCP Server 元数据后 | `agents`, `mcp_servers`（`[{"name": str, "tool_count": int}]`，未配置 `mcp.json` 时为 `[]`；配置或发现异常时降级为 `[]` 并紧随一条 `request_type: "reload_agents"` 的 `error`） |
 
 #### 后端 ➔ 前端：状态同步
 

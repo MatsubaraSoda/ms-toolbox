@@ -2,7 +2,7 @@
 
 本文档记录 Harness 内核自带 **6 大内置原语**（`read` / `write` / `edit` / `shell` / `subagent` / `skill`）的扁平化架构边界、同步/异步双模函数签名、Google Docstring 自动 Schema 解析规则与 `ToolResult` 双字段返回契约。
 
-> 外部动态工具扩展已正交拆分至独立的标准 **`MCP (stdio)`** 通道（`MSH_HOME/mcp.json` 与独立 `mcp` 参数），详见 [外部 MCP (stdio) 接入与配置契约](./mcp.md)。
+> 外部动态工具扩展已正交拆分至独立的标准 **`MCP (stdio & Streamable HTTP)`** 通道（`MSH_HOME/mcp.json` 与独立 `mcp` 参数），详见 [外部 MCP (stdio & Streamable HTTP) 接入与配置契约](./mcp.md)。
 
 ---
 
@@ -19,7 +19,7 @@
 - **独立挂载与严格 Fail-closed 校验（Clean Cut）**：每个内置原语在 `agents.yaml`、Web UI 设置栏、`subagent(..., tools=[...])` 与 `msh --task` 中逐一独立开关。后端通过单一入口 `validate_tool_names()` 执行严格精确校验：拒绝非列表、非字符串、空串或含首尾空白、重复项以及不在 `BUILTIN_TOOLS`（6 原语）集合中的任何未知/历史/MCP 工具名（不再内置 `pwsh` / `bash` 旧名映射或静默忽略垫片）。
 - **双轨正交扩展边界**：内置工具表保持极简稳定，不再扩充垂直领域工具；外部能力按形态走两条零侵入正交通道：
   - **声明式知识与工作流规范**：通过遵循 `agentskills.io` 开放标准的 **`skill`** 只读工具按需加载（零代码执行入口）；
-  - **外部动态工具**：通过社区标准 **`MCP (stdio)`**（`MSH_HOME/mcp.json`，独立参数 `mcp: list[str]` 按整组 Server 开关）接入，详见 [mcp.md](./mcp.md)。
+  - **外部动态工具**：通过社区标准 **`MCP (stdio & Streamable HTTP)`**（`MSH_HOME/mcp.json`，独立参数 `mcp: list[str]` 按整组 Server 开关，支持 `includeTools` / `excludeTools` 子工具静态过滤）接入，详见 [mcp.md](./mcp.md)。
 
 ### 1.2 同步 / 异步双模与上下文闭包注入
 
@@ -188,7 +188,7 @@ async def shell(command: str, timeout: int = 30) -> str:
 
 ## 4. 内置原语调整对齐清单（维护参考）
 
-日常扩展声明式知识与工作流优先通过 **`skill`**（`agentskills.io`），扩展外部工具优先通过标准 **`MCP (stdio)`**（[mcp.md](./mcp.md)），保持 6 大内置原语稳定。若未来确需调整内置原语本身，按序对齐以下 4 处即可：
+日常扩展声明式知识与工作流优先通过 **`skill`**（`agentskills.io`），扩展外部工具优先通过标准 **`MCP (stdio & Streamable HTTP)`**（[mcp.md](./mcp.md)），保持 6 大内置原语稳定。若未来确需调整内置原语本身，按序对齐以下 4 处即可：
 
 1. **工具实现模块（`harness/backend/src/ms_harness/tools/<module>.py`）**：编写带规范 Google Docstring 的函数及闭包工厂函数。
 2. **工具注册表与组装闸门（`harness/backend/src/ms_harness/tools/__init__.py`）**：同步更新 `BUILTIN_TOOLS`、`format_tools_doc()`、`build_tool_schemas()` 与 `build_tool_map()`（`subagent` 空参手册的内置工具清单与 `validate_tool_names()` 会自动随之更新）。

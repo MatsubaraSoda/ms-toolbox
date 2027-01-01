@@ -26,7 +26,7 @@ msh --task task.yaml
 
 - **`.env`**：敏感凭据隔离文件（首次运行自动创建 `OPENROUTER_API_KEY=` 模板，绝不覆盖已有内容）。统一存放 `OPENROUTER_API_KEY` 以及供 `mcp.json` 按名引用的外部 API Key，确保 `config.yaml` 与 `mcp.json` 零明文密钥。
 - **`config.yaml`**：全局服务与非敏感环境配置。仅当文件不存在或为空时写入默认模板；非空文件解析失败会直接报错，绝不用默认值覆盖。
-- **`mcp.json`**（可选）：标准 `MCP (stdio)` 外部工具清单。**为对齐社区 MCP `mcpServers` 生态标准特例采用 JSON 格式**（可直接复制粘贴开源社区 MCP 配置），且其 `"env"` 支持对齐 **Claude Code `.mcp.json` 规范**的 `${VAR_NAME}` 占位符展开（按名从 `.env` 或系统环境变量载入，未显式引用的密钥绝不泄露给子进程）；详见 [外部 MCP (stdio) 接入与配置契约](./mcp.md)。
+- **`mcp.json`**（可选）：标准 `MCP (stdio & Streamable HTTP)` 外部工具清单。**为对齐社区 MCP `mcpServers` 生态标准特例采用 JSON 格式**，支持唯二官方标准传输（`stdio` 与 `type: "http"`）、`env` / `headers` 的 `${VAR_NAME}` 按名展开（对齐 Claude Code `.mcp.json`，从 `.env` 或系统环境变量实时载入，未引用密钥零泄露）与 `includeTools` / `excludeTools` 互斥子工具静态过滤（对齐 Gemini CLI）；详见 [外部 MCP (stdio & Streamable HTTP) 接入与配置契约](./mcp.md)。
 - **`agents.yaml`**：自定义多套 Agent 预设与局部覆盖配置块（支持可选 `mcp` 列表；切回浏览器窗口自动刷新下拉选项与 MCP 列表；新建对话时自动填入列表第 1 项）。
 - **`subagents.yaml`**：自定义 `subagent` 工具可用的子会话模型列表（按需动态读取，修改后无需重启 `msh` 即时生效）。
 - **`sessions/`**：所有历史对话的持久化数据目录。
@@ -89,7 +89,7 @@ url: https://openrouter.ai/api/v1/chat/completions
 
 ## 主要特性
 
-- **极简扁平 6 原语微内核与双轨正交扩展架构**：全面取消工具组与内核内置容器耦合，内置 6 个独立一等原语（`read`、`write`、`edit`、`shell`、`subagent`、`skill`）。垂直扩展按形态走两条零侵入正交通道：声明式知识与工作流通过遵循 `agentskills.io` 开放标准的只读 **`skill`** 工具加载（零代码执行入口，不依赖 `read`/`shell`）；外部动态工具通过社区标准 **`MCP (stdio)`**（`MSH_HOME/mcp.json`）按整组 Server 开关挂载（纯标准库极简引擎，与内置 `tools` 正交分家，平时 0 常驻后台进程、会话内懒启动有状态复用，详见 [mcp.md](./mcp.md)）。文件系统三原语 `read` / `write` / `edit` 恒定基于宿主机 `HostFS`（不设人为路径栅栏）；终端原语 `shell` 按运行平台自动绑定 Windows PowerShell 7 或 Linux Bash。
+- **极简扁平 6 原语微内核与双轨正交扩展架构**：全面取消工具组与内核内置容器耦合，内置 6 个独立一等原语（`read`、`write`、`edit`、`shell`、`subagent`、`skill`）。垂直扩展按形态走两条零侵入正交通道：声明式知识与工作流通过遵循 `agentskills.io` 开放标准的只读 **`skill`** 工具加载（零代码执行入口，不依赖 `read`/`shell`）；外部动态工具通过社区标准 **`MCP (stdio & Streamable HTTP)`**（`MSH_HOME/mcp.json`）按整组 Server 开关挂载（支持 `includeTools` / `excludeTools` 子工具过滤与 `env` / `headers` `${VAR_NAME}` 展开，与内置 `tools` 正交分家，平时 0 常驻后台进程/连接、会话内懒启动有状态复用，详见 [mcp.md](./mcp.md)）。文件系统三原语 `read` / `write` / `edit` 恒定基于宿主机 `HostFS`（不设人为路径栅栏）；终端原语 `shell` 按运行平台自动绑定 Windows PowerShell 7 或 Linux Bash。
 - **多会话并发、空参懒加载手册与 Subagent 编排**：所有会话均由内核全局活跃进程表统一托管；`subagent` 工具采用极简纯静态常驻 Schema（100% 保护主会话 KV 缓存），支持前台同步与后台异步（`run_in_background=True`，完工自动通知、停止父会话不受影响）两种模式，首次调用可通过空参 `subagent()` 动态获取完整使用手册（自动标注各可用模型支持的多模态能力、本地环境规则与工作区相对路径交接规范）。派生的子会话实时浮现在左侧边栏，支持随时点开围观流式推理或人工无缝接管。
 - **流式输出、思考强度切换与富文本渲染**：支持模型思考链（`reasoning`）与正文的 SSE 实时流式输出（可通过 `stream` 配置切换），支持配置思考强度（`effort`）顶层基线并通过 `configuration_update` 在不破坏前缀 KV 缓存的前提下中途变档；内置本地 `markdown-it` 与 `MathJax 4`，支持折叠查看思考过程与工具调用详情，支持离线渲染 LaTeX 数学公式。
 - **五模态感知网关、统一附件卡片与双层降级保护**：支持选择、剪贴板粘贴或向输入框拖入全格式附件，以及通过 `read` 工具按二进制魔数统一感知 UTF-8 文本/代码、5 种光栅图片（对标 **Anthropic Claude Vision / Claude Code** 缩至 `1568×1568` WebP）、PDF（对标 **Anthropic Claude Code `Read`** 的 `≤10` 页直读 / `>10` 页强制 `pages` 单次 `≤20` 页无损切片）与主流音视频（对标 **Google Gemini CLI & OpenCode** 的 `20 MiB` 单文件上限 + 零转码原字节 Base64 直传，文本附件采用 Gemini CLI 引用块模板）；Web UI 将所有附件零分支统一渲染为紧凑矩形卡片（点击新标签页原生查看/播放）；同时基于 OpenRouter `/api/v1/models` 缓存精确识别模型五模态能力，提供双层降级保护（`read` 温和省略 + 请求发送前 `strip_unsupported_modalities()` 内存副本动态替换），中途切换模型绝不触发 `400` 报错，切回多模态模型时历史附件完好。
@@ -143,10 +143,10 @@ url: https://openrouter.ai/api/v1/chat/completions
   向上游屏蔽流式与非流式接口差异，对外统一提供 `fetch_llm(request_body, on_delta)`（流式时经 `StreamAssembler` 拼装响应、透传 `choice.error` / `native_finish_reason` / `delta.refusal` 并回调思考、正文与工具调用增量；连接超时 15s、有效数据帧超时 180s——空行与 `: OPENROUTER PROCESSING` 心跳不重置超时；主动取消或超时退出时在 `iter_sse_chunks` 与 `finally` 立即对底层套接字执行 `shutdown(SHUT_RDWR)` + `response.close()` 释放上游连接；提前断开且无结束标志或错误时抛 `ConnectionError`）与历史多模态块内存降级函数 `strip_unsupported_modalities()`。
 - **`session.py`（纯同步会话存档管理）**
   不依赖异步事件循环与网络通信，纯粹负责本地 `sessions/{session_id}/` 下三件套存档与双轨状态维护（见 [会话存档与双轨消息契约](./session.md)）：包括会话增删改查、配置同步、附件落盘、`shell_outputs/` 路径管理、原始流水与错误留痕、安全中断块读写及 `rewind_to` 双轨回溯截断。
-- **`tools/`（自动 Schema 解析、6 大内置原语与标准 MCP stdio 引擎）**
+- **`tools/`（自动 Schema 解析、6 大内置原语与标准 MCP 引擎）**
   （内置 6 原语签名与 `ToolResult` 契约见 [tools.md](./tools.md)；MCP 外部扩展契约见 [mcp.md](./mcp.md)）
   - `__init__.py`：定义 `BUILTIN_TOOLS`（6 原语），统一提供正交 Fail-closed 校验 `validate_tool_names()`（仅校验 6 内置原语）与 `validate_mcp_servers()`（仅校验 `mcp.json` 注册 Server），以及 `build_tool_schemas()`、`build_tool_map()`、`build_tools()`、`format_tools_doc()`、`format_mcp_doc()`。
-  - `mcp.py`：纯标准库极简 MCP (stdio JSON-RPC 2.0) 客户端引擎，解析校验 `MSH_HOME/mcp.json`（对齐社区 `mcpServers` JSON 标准），按 Claude Code `.mcp.json` 规范展开 `server.env` 中的 `${VAR_NAME}`（优先 `MSH_HOME/.env`，回退 `os.environ`，零越权泄露），实现发现期 0 常驻后台进程 + 执行期 `(session_id, server_name)` 懒启动复用与全链路进程树清理。
+  - `mcp.py`：标准 MCP（`stdio` 纯标准库 + `Streamable HTTP` `httpx` `trust_env=True`）客户端引擎，严格字段白名单校验 `MSH_HOME/mcp.json`（支持 `includeTools` / `excludeTools` 互斥过滤及执行期二次校验），按 Claude Code `.mcp.json` 规范实时展开 `env` / `headers` 中的 `${VAR_NAME}`（优先 `MSH_HOME/.env`，回退 `os.environ`，零越权泄露），支持 `application/json` & W3C SSE 双模式响应、404 会话过期自动重握手与关闭期 `HTTP DELETE`（兼容 `405`），实现发现期 0 常驻进程/连接 + 执行期 `(session_id, server_name)` 懒启动复用与全链路确定性清理。
   - `utils.py`：提供双字段 `ToolResult`、业务失败标记 `ToolError`、纯内存 Pillow WebP 压缩编码 `encode_image_bytes()`、超长输出序号落盘 `save_full_output()` 以及基于 Google Docstring 自动生成 JSON Schema 的 `function_to_tool()`。
   - `media.py`：单一同源五模态媒体识别、校验与编码模块（统一被 `tools/fs.py`、`session.py` 与 `webui.py` 复用）：封装 `20 MiB` 体积硬守卫、五模态二进制魔数识别、`pypdf` PDF 页数检查与无损 `pages` 分页切片、光栅图 WebP 缩放编码以及 OpenRouter `file` / `input_audio` / `video_url` 协议块构造。
   - `fs.py`：实现无路径栅栏的宿主机文件系统后端 `HostFS` 与 `read`（五模态感知网关）、`write`、`edit` 文件三原语。
@@ -165,7 +165,7 @@ url: https://openrouter.ai/api/v1/chat/completions
 | **[内核调度与执行循环契约](./kernel.md)** | LLM OS 四层边界、`build_request` 前置五模态校验、内存多模态动态降级、`run_agent_loop` 循环、`running_tasks` 取消穿透与三端 `interrupt` 对称矩阵 |
 | **[会话存档与双轨消息契约](./session.md)** | `sessions/` 三件套（`meta` / `ui_messages` / `api_messages`）与 `shell_outputs/` 输出目录结构、四类内容块、上游协议兼容写入约定及 `rewind_to` 双轨锚点回溯 |
 | **[工具开发与接入契约](./tools.md)** | 6 大内置原语扁平架构、`agentskills.io` 只读 `skill`、Google Docstring 自动 Schema 解析、`ToolResult` 双字段契约与 `subagent` 懒加载手册契约 |
-| **[外部 MCP (stdio) 接入与配置契约](./mcp.md)** | `MSH_HOME/mcp.json` 社区 JSON 标准与 `${VAR_NAME}` 展开、纯标准库 JSON-RPC 2.0 引擎、`<server>__<tool>` 命名空间与双阶段进程生命周期 |
+| **[外部 MCP (stdio & Streamable HTTP) 接入与配置契约](./mcp.md)** | `MSH_HOME/mcp.json` 双标准传输与 `${VAR_NAME}` 展开、`includeTools`/`excludeTools` 子工具过滤、`<server>__<tool>` 命名空间与双阶段生命周期 |
 | **[HTTP + WebSocket 通信协议契约](./protocol.md)** | `webui.py` 单端口托管与内核挂载、静态资源与会话附件访问边界、WebSocket 三类消息协议 |
 | **[无头 CLI 契约](./headless.md)** | `msh --webui` / `msh --task` 入口用法、`task.yaml` 白名单校验、与 `subagent` 同构的四分支 + `status_only` 路由、纯净输出与 `0/1/2` 退出码 |
 | **[前端架构与视图规范](./frontend.md)** | `harness/frontend` 单向数据流、状态约定、消息流与设置面板（含 `mcp` 4 列开关）视图规范、E2E 离线验收体系 |

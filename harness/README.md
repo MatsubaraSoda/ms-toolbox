@@ -14,7 +14,7 @@ harness/
 
 - **后端（`backend/`）**：基于 `uv` 与 `uv_build` 管理，按「存储层 `session.py` ➔ 内核层 `kernel.py` ➔ 外壳与 6 大内置原语 `webui.py` / `tools/`」分层。单端口同时托管静态构建产物 `src/ms_harness/webdist/`、会话附件与 WebSocket 通信。
 - **前端（`frontend/`）**：原生 DOM + Tailwind CSS v4 + Lucide + 本地离线 MathJax 4，构建产物直接输出至 `../backend/src/ms_harness/webdist/`（不入库，随 wheel 分发）。
-- **用户数据目录**：默认平铺存放于系统配置目录（Windows 下为 `%LOCALAPPDATA%\ms-harness\`，包含 `.env`、`config.yaml`、`mcp.json`、`agents.yaml`、`subagents.yaml` 与 `sessions/`），支持通过环境变量 `MSH_HOME` 覆盖。其中 API Key 等敏感凭据隔离存放于 `.env`，`mcp.json` 对齐社区 `mcpServers` JSON 标准且支持 Claude Code 风格的 `"env"` `${VAR_NAME}` 展开。
+- **用户数据目录**：默认平铺存放于系统配置目录（Windows 下为 `%LOCALAPPDATA%\ms-harness\`，包含 `.env`、`config.yaml`、`mcp.json`、`agents.yaml`、`subagents.yaml` 与 `sessions/`），支持通过环境变量 `MSH_HOME` 覆盖。其中 API Key 等敏感凭据隔离存放于 `.env`，`mcp.json` 对齐社区 `mcpServers` JSON 标准，支持 `stdio` 与 `Streamable HTTP` 双标准传输、`env` / `headers` 的 `${VAR_NAME}` 展开及 `includeTools` / `excludeTools` 子工具静态过滤。
 
 ## 安装与运行
 
@@ -73,7 +73,7 @@ npx playwright test            # 全量单元测试 + 离线浏览器 E2E（需�
 | **[内核调度与执行循环契约](docs/kernel.md)** | LLM OS 四层边界、`build_request` 前置校验、ReAct 循环、瞬态重试、统一队列与后台子会话结算 |
 | **[会话存档与双轨消息契约](docs/session.md)** | `sessions/` 三件套文件布局、`meta.json`（含 `tools`、`mcp` 与冻结 `tool_schemas`） / `ui_messages.json` / `api_messages.json` 契约与 `rewind` 回溯 |
 | **[工具开发与接入契约](docs/tools.md)** | 6 大内置原语扁平架构、`agentskills.io` 只读 `skill`、Google Docstring Schema 解析与 `ToolResult` / `ToolError` |
-| **[外部 MCP (stdio) 接入与配置契约](docs/mcp.md)** | `mcp.json` 社区 JSON 标准与 `${VAR_NAME}` 展开、纯标准库 JSON-RPC 2.0 引擎、`<server>__<tool>` 命名空间与双阶段进程生命周期 |
+| **[外部 MCP (stdio & Streamable HTTP) 接入与配置契约](docs/mcp.md)** | `mcp.json` 双标准传输与 `${VAR_NAME}` 展开、`includeTools`/`excludeTools` 子工具过滤、`<server>__<tool>` 命名空间与双阶段生命周期 |
 | **[HTTP + WebSocket 通信协议契约](docs/protocol.md)** | `webui.py` 单端口静态托管、访问安全边界与前后端 WebSocket 全量消息类型定义 |
 | **[无头 CLI 契约](docs/headless.md)** | `msh --webui` / `msh --task` 入口规范、`task.yaml` 白名单校验、同构报文格式与 `0/1/2` 退出码 |
 | **[前端架构与视图规范](docs/frontend.md)** | `harness/frontend` 单向数据流、状态约定、流式渲染与设置面板（含 `mcp` 4 列开关）规范、离线 E2E 验收体系 |

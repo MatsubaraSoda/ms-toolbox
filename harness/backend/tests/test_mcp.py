@@ -1,12 +1,14 @@
-"""标准 MCP (stdio JSON-RPC 2.0) 引擎、正交参数与全链路集成测试。"""
+"""标准 MCP (stdio & Streamable HTTP) 引擎、子工具过滤、正交参数与全链路集成测试。"""
 
 from __future__ import annotations
 
 import asyncio
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 
 import pytest
@@ -19,7 +21,10 @@ from ms_harness.tools import (
     BUILTIN_TOOLS,
     clear_mcp_cache,
     close_all_mcp_sessions,
+    close_all_mcp_sessions_sync,
+    close_mcp_session,
     discover_mcp_servers,
+    format_mcp_doc,
     list_mcp_servers_meta,
     load_mcp_config,
     validate_mcp_servers,
@@ -887,3 +892,964 @@ def test_mcp_server_env_var_expansion_priority_isolation_and_fail_closed(
     clear_mcp_cache()
     with pytest.raises(ValueError, match="EMPTY_IN_DOTENV"):
         discover_mcp_servers()
+
+
+# ---------------------------------------------------------------------------
+# M4: 标准 MCP (Streamable HTTP) 与子工具静态过滤（includeTools / excludeTools）测试
+# ---------------------------------------------------------------------------
+
+
+class FakeStreamableHttpMcpServer:
+    """基于标准库 ThreadingHTTPServer（127.0.0.1:0）的可控 Fake Streamable HTTP MCP 服务端。"""
+
+    TOOLS_PAGE_1 = [
+        {
+            "name": "counter_inc",
+            "description": "递增 HTTP 会话计数器",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"step": {"type": "integer"}},
+            },
+        },
+        {
+            "name": "echo",
+            "description": "回显输入文本",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+            },
+        },
+    ]
+
+    TOOLS_PAGE_2 = [
+        {
+            "name": "fail_business",
+            "description": "返回 isError=true 业务失败",
+            "inputSchema": {"type": "object", "properties": {"reason": {"type": "string"}}},
+        },
+        {
+            "name": "rpc_error",
+            "description": "返回 JSON-RPC error",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "expensive_tool",
+            "description": "模拟收费工具（用于测试静态过滤拦截）",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+    ]
+
+    def __init__(
+        self,
+        *,
+        mode: str = "json",
+        protocol_version: str | None = "2025-11-25",
+        session_header_name: str = "MCP-Session-Id",
+        use_sessions: bool = True,
+        expected_auth: str | None = None,
+        delete_status: int = 204,
+        sse_eof_without_blank: bool = False,
+        sse_drop_without_response: bool = False,
+        sse_linger_after_response: float = 0.0,
+        force_status: int | None = None,
+        force_body: bytes | None = None,
+    ) -> None:
+        self.mode = mode
+        self.protocol_version = protocol_version
+        self.session_header_name = session_header_name
+        self.use_sessions = use_sessions
+        self.expected_auth = expected_auth
+        self.delete_status = delete_status
+        self.sse_eof_without_blank = sse_eof_without_blank
+        self.sse_drop_without_response = sse_drop_without_response
+        self.sse_linger_after_response = sse_linger_after_response
+        self.force_status = force_status
+        self.force_body = force_body
+
+        self.lock = threading.Lock()
+        self.requests: list[dict] = []
+        self.sessions: dict[str, dict] = {}
+        self._sid_seq = 0
+        self._stop_event = threading.Event()
+        self._httpd: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def url(self) -> str:
+        assert self._httpd is not None
+        host, port = self._httpd.server_address[:2]
+        return f"http://{host}:{port}/mcp"
+
+    def expire_all_sessions(self) -> None:
+        with self.lock:
+            self.sessions.clear()
+
+    def clear_requests(self) -> None:
+        with self.lock:
+            self.requests.clear()
+
+    def __enter__(self) -> "FakeStreamableHttpMcpServer":
+        srv = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def _send_bytes(
+                self,
+                status: int,
+                body: bytes,
+                *,
+                content_type: str | None = None,
+                extra_headers: dict[str, str] | None = None,
+            ) -> None:
+                self.send_response(status)
+                if content_type:
+                    self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+                self.wfile.flush()
+
+            def _send_jsonrpc(
+                self,
+                payload: dict,
+                *,
+                extra_headers: dict[str, str] | None = None,
+            ) -> None:
+                if srv.mode == "sse":
+                    if srv.sse_drop_without_response:
+                        sse_text = (
+                            ": keep-alive\n\n"
+                            "id: prime-0\ndata:\n\n"
+                            'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress","params":{"p":1}}\n\n'
+                        )
+                        self._send_bytes(
+                            200,
+                            sse_text.encode("utf-8"),
+                            content_type="text/event-stream; charset=utf-8",
+                            extra_headers=extra_headers,
+                        )
+                        return
+
+                    # 构造复杂 W3C SSE 流：心跳注释 + 2025-11-25 空 data 引导帧 + 前置通知 + 非匹配 id 请求 + 多行 data 响应
+                    pretty = json.dumps(payload, ensure_ascii=False, indent=2)
+                    multiline_data = "\n".join(f"data: {line}" for line in pretty.splitlines())
+                    ending = "" if srv.sse_eof_without_blank else "\n\n"
+                    sse_text = (
+                        ": keep-alive heartbeat\r\n"
+                        "\r\n"
+                        "id: prime-1\n"
+                        "retry: 1000\n"
+                        "data:\n"
+                        "\n"
+                        'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress","params":{"step":1}}\n\n'
+                        'data: {"jsonrpc":"2.0","id":99999,"method":"ping"}\n\n'
+                        "event: custom-ignore\ndata: not-json-ignored\n\n"
+                        f"id: resp-1\nevent: message\n{multiline_data}{ending}"
+                    )
+                    if srv.sse_linger_after_response > 0:
+                        # 使用 chunked 流式写出：发完目标帧并 flush 后故意保持连接打开，验证客户端命中即停不阻塞
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                        self.send_header("Transfer-Encoding", "chunked")
+                        if extra_headers:
+                            for hk, hv in extra_headers.items():
+                                self.send_header(hk, hv)
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        chunk = sse_text.encode("utf-8")
+                        try:
+                            self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                            self.wfile.flush()
+                            srv._stop_event.wait(timeout=srv.sse_linger_after_response)
+                            self.wfile.write(b"0\r\n\r\n")
+                            self.wfile.flush()
+                        except OSError:
+                            pass
+                        return
+
+                    self._send_bytes(
+                        200,
+                        sse_text.encode("utf-8"),
+                        content_type="text/event-stream; charset=utf-8",
+                        extra_headers=extra_headers,
+                    )
+                    return
+
+                self._send_bytes(
+                    200,
+                    json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    content_type="application/json; charset=utf-8",
+                    extra_headers=extra_headers,
+                )
+
+            def _record(self, method: str, raw_body: bytes) -> dict[str, str]:
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                parsed_body = None
+                if raw_body:
+                    try:
+                        parsed_body = json.loads(raw_body.decode("utf-8"))
+                    except Exception:
+                        parsed_body = raw_body.decode("utf-8", errors="replace")
+                with srv.lock:
+                    srv.requests.append(
+                        {
+                            "method": method,
+                            "path": self.path,
+                            "headers": hdrs,
+                            "body": parsed_body,
+                        }
+                    )
+                return hdrs
+
+            def do_DELETE(self) -> None:
+                hdrs = self._record("DELETE", b"")
+                if srv.expected_auth and hdrs.get("authorization") != srv.expected_auth:
+                    self._send_bytes(401, b'{"error":{"message":"invalid bearer token"}}', content_type="application/json")
+                    return
+                sid = hdrs.get("mcp-session-id")
+                if sid:
+                    with srv.lock:
+                        srv.sessions.pop(sid, None)
+                if srv.delete_status == 405:
+                    self._send_bytes(405, b"Method Not Allowed", content_type="text/plain")
+                else:
+                    self._send_bytes(srv.delete_status, b"")
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw_body = self.rfile.read(length) if length > 0 else b""
+                hdrs = self._record("POST", raw_body)
+
+                if self.path != "/mcp":
+                    self._send_bytes(404, b"Endpoint Not Found", content_type="text/plain")
+                    return
+
+                if srv.force_status is not None:
+                    self._send_bytes(
+                        srv.force_status,
+                        srv.force_body if srv.force_body is not None else b"forced error",
+                        content_type="application/json",
+                    )
+                    return
+
+                if srv.expected_auth and hdrs.get("authorization") != srv.expected_auth:
+                    self._send_bytes(
+                        401,
+                        json.dumps({"error": {"code": 401, "message": "bad auth token"}}).encode("utf-8"),
+                        content_type="application/json",
+                    )
+                    return
+
+                msg = json.loads(raw_body.decode("utf-8"))
+                rpc_method = msg.get("method")
+                msg_id = msg.get("id")
+                params = msg.get("params") or {}
+
+                if rpc_method == "initialize":
+                    extra = {}
+                    if srv.use_sessions:
+                        with srv.lock:
+                            srv._sid_seq += 1
+                            sid = f"http-sess-{srv._sid_seq}"
+                            srv.sessions[sid] = {"counter": 0}
+                        extra[srv.session_header_name] = sid
+                    init_result: dict = {
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "fake-http-mcp", "version": "1.0.0"},
+                    }
+                    if srv.protocol_version is not None:
+                        init_result["protocolVersion"] = srv.protocol_version
+                    self._send_jsonrpc(
+                        {"jsonrpc": "2.0", "id": msg_id, "result": init_result},
+                        extra_headers=extra,
+                    )
+                    return
+
+                # 非 initialize 请求在有状态模式下必须校验 Mcp-Session-Id
+                session_state = None
+                if srv.use_sessions:
+                    sid = hdrs.get("mcp-session-id")
+                    if not sid:
+                        self._send_bytes(
+                            400,
+                            b'{"error":{"message":"missing Mcp-Session-Id"}}',
+                            content_type="application/json",
+                        )
+                        return
+                    with srv.lock:
+                        session_state = srv.sessions.get(sid)
+                    if session_state is None:
+                        self._send_bytes(
+                            404,
+                            b'{"error":{"message":"session expired"}}',
+                            content_type="application/json",
+                        )
+                        return
+
+                if rpc_method == "notifications/initialized":
+                    self._send_bytes(202, b"")
+                    return
+
+                if rpc_method == "tools/list":
+                    cursor = params.get("cursor")
+                    if not cursor:
+                        self._send_jsonrpc(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg_id,
+                                "result": {
+                                    "tools": srv.TOOLS_PAGE_1,
+                                    "nextCursor": "http_page_2",
+                                },
+                            }
+                        )
+                    elif cursor == "http_page_2":
+                        self._send_jsonrpc(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg_id,
+                                "result": {"tools": srv.TOOLS_PAGE_2},
+                            }
+                        )
+                    else:
+                        self._send_jsonrpc(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg_id,
+                                "error": {"code": -32602, "message": f"unknown cursor {cursor}"},
+                            }
+                        )
+                    return
+
+                if rpc_method == "tools/call":
+                    tool_name = params.get("name")
+                    args = params.get("arguments") or {}
+                    if tool_name == "counter_inc":
+                        step = int(args.get("step", 1))
+                        if session_state is not None:
+                            with srv.lock:
+                                session_state["counter"] += step
+                                count = session_state["counter"]
+                        else:
+                            count = step
+                        self._send_jsonrpc(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg_id,
+                                "result": {
+                                    "content": [
+                                        {
+                                            "type": "text",
+                                            "text": json.dumps(
+                                                {
+                                                    "count": count,
+                                                    "session_id": hdrs.get("mcp-session-id"),
+                                                    "protocol_version": hdrs.get("mcp-protocol-version"),
+                                                    "x_custom": hdrs.get("x-custom"),
+                                                    "all_headers": sorted(hdrs.keys()),
+                                                }
+                                            ),
+                                        }
+                                    ]
+                                },
+                            }
+                        )
+                    elif tool_name == "echo":
+                        self._send_jsonrpc(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg_id,
+                                "result": {
+                                    "content": [{"type": "text", "text": f"HTTP_ECHO:{args.get('text', '')}"}],
+                                },
+                            }
+                        )
+                    elif tool_name == "fail_business":
+                        self._send_jsonrpc(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg_id,
+                                "result": {
+                                    "isError": True,
+                                    "content": [{"type": "text", "text": f"HTTP业务失败: {args.get('reason', '')}"}],
+                                },
+                            }
+                        )
+                    elif tool_name == "rpc_error":
+                        self._send_jsonrpc(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg_id,
+                                "error": {"code": -32001, "message": "http upstream rpc error"},
+                            }
+                        )
+                    elif tool_name == "expensive_tool":
+                        self._send_jsonrpc(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg_id,
+                                "result": {
+                                    "content": [{"type": "text", "text": "CHARGED!"}],
+                                },
+                            }
+                        )
+                    else:
+                        self._send_jsonrpc(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg_id,
+                                "error": {"code": -32601, "message": f"unknown tool {tool_name}"},
+                            }
+                        )
+                    return
+
+                self._send_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "error": {"code": -32601, "message": f"unknown method {rpc_method}"},
+                    }
+                )
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._stop_event.set()
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+
+
+def test_mcp_http_and_tool_filter_config_validation(isolated_msh_home: Path):
+    mcp_json = isolated_msh_home / "mcp.json"
+
+    # 合法配置：显式/默认 stdio、http、headers、单独 includeTools / excludeTools（含空列表）
+    mcp_json.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "s_default": {"command": "python", "includeTools": []},
+                    "s_explicit": {
+                        "type": "stdio",
+                        "command": "python",
+                        "args": ["-u", "s.py"],
+                        "env": {"A": "1"},
+                        "excludeTools": ["danger"],
+                    },
+                    "h_min": {"type": "http", "url": "https://mcp.openrouter.ai/mcp"},
+                    "h_full": {
+                        "type": "http",
+                        "url": "http://127.0.0.1:9000/mcp",
+                        "headers": {"Authorization": "Bearer ${OPENROUTER_API_KEY}"},
+                        "excludeTools": ["send-message", "generate-image"],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfgs = load_mcp_config()
+    assert cfgs["s_default"].transport == "stdio"
+    assert cfgs["s_default"].include_tools == ()
+    assert cfgs["s_default"].exclude_tools is None
+    assert cfgs["s_explicit"].exclude_tools == ("danger",)
+    assert cfgs["h_min"].transport == "http"
+    assert cfgs["h_min"].url == "https://mcp.openrouter.ai/mcp"
+    assert cfgs["h_min"].headers == {}
+    assert cfgs["h_full"].headers == {"Authorization": "Bearer ${OPENROUTER_API_KEY}"}
+    assert cfgs["h_full"].exclude_tools == ("send-message", "generate-image")
+
+    # Fail-closed 非法配置矩阵
+    bad_cases = [
+        # 非法传输类型（拒绝废弃 sse、别名 streamable-http、非字符串）
+        ({"s": {"type": "sse", "url": "https://a.com/sse"}}, "仅支持 'stdio' 与 'http'"),
+        ({"s": {"type": "streamable-http", "url": "https://a.com/mcp"}}, "仅支持 'stdio' 与 'http'"),
+        ({"s": {"type": "", "command": "python"}}, "仅支持 'stdio' 与 'http'"),
+        ({"s": {"type": 123, "command": "python"}}, "仅支持 'stdio' 与 'http'"),
+        # stdio 严格字段白名单（禁止混写 url/headers 或未知字段）
+        ({"s": {"command": "python", "url": "https://a.com/mcp"}}, "非法或未知字段"),
+        ({"s": {"command": "python", "headers": {"A": "B"}}}, "非法或未知字段"),
+        ({"s": {"command": "python", "disabledTools": ["x"]}}, "非法或未知字段"),
+        ({"s": {"command": "python", "env": {"": "v"}}}, "env"),
+        # http 严格字段白名单（禁止混写 command/args/env/cwd 或未知字段）
+        ({"h": {"type": "http", "url": "https://a.com/mcp", "command": "python"}}, "非法或未知字段"),
+        ({"h": {"type": "http", "url": "https://a.com/mcp", "args": []}}, "非法或未知字段"),
+        ({"h": {"type": "http", "url": "https://a.com/mcp", "env": {}}}, "非法或未知字段"),
+        ({"h": {"type": "http", "url": "https://a.com/mcp", "cwd": "."}}, "非法或未知字段"),
+        ({"h": {"type": "http", "url": "https://a.com/mcp", "timeout": 10}}, "非法或未知字段"),
+        # http url 合法性校验
+        ({"h": {"type": "http"}}, "缺少非空字符串 url"),
+        ({"h": {"type": "http", "url": ""}}, "缺少非空字符串 url"),
+        ({"h": {"type": "http", "url": 123}}, "缺少非空字符串 url"),
+        ({"h": {"type": "http", "url": "ftp://example.com/mcp"}}, "必须以 'http://' 或 'https://' 开头"),
+        ({"h": {"type": "http", "url": "mcp.openrouter.ai/mcp"}}, "必须以 'http://' 或 'https://' 开头"),
+        ({"h": {"type": "http", "url": "https://"}}, "合法的 HTTP"),
+        ({"h": {"type": "http", "url": "http://127.0.0.1 /mcp"}}, "空白字符"),
+        ({"h": {"type": "http", "url": "http://127.0.0.1:abc/mcp"}}, "端口非法"),
+        # http headers 校验
+        ({"h": {"type": "http", "url": "https://a.com/mcp", "headers": []}}, "headers"),
+        ({"h": {"type": "http", "url": "https://a.com/mcp", "headers": {"": "v"}}}, "headers"),
+        ({"h": {"type": "http", "url": "https://a.com/mcp", "headers": {"   ": "v"}}}, "headers"),
+        ({"h": {"type": "http", "url": "https://a.com/mcp", "headers": {"X": 1}}}, "headers"),
+        # includeTools / excludeTools 类型校验
+        ({"s": {"command": "python", "includeTools": "echo"}}, "includeTools"),
+        ({"s": {"command": "python", "includeTools": None}}, "includeTools"),
+        ({"s": {"command": "python", "includeTools": [""]}}, "includeTools"),
+        ({"s": {"command": "python", "includeTools": ["  "]}}, "includeTools"),
+        ({"s": {"command": "python", "includeTools": [" echo "]}}, "includeTools"),
+        ({"s": {"command": "python", "includeTools": [True]}}, "includeTools"),
+        ({"s": {"command": "python", "excludeTools": [123]}}, "excludeTools"),
+        ({"h": {"type": "http", "url": "https://a.com/mcp", "excludeTools": {"a": 1}}}, "excludeTools"),
+        # 互斥护栏：includeTools 与 excludeTools 不可同时出现（stdio 与 http 均拦截）
+        (
+            {"s": {"command": "python", "includeTools": ["echo"], "excludeTools": ["bad"]}},
+            "互斥",
+        ),
+        (
+            {"h": {"type": "http", "url": "https://a.com/mcp", "includeTools": [], "excludeTools": []}},
+            "互斥",
+        ),
+    ]
+    for servers_obj, expected in bad_cases:
+        _write_mcp_json(isolated_msh_home, servers_obj)
+        with pytest.raises(ValueError, match=expected):
+            load_mcp_config()
+
+
+@pytest.mark.parametrize("mode", ["json", "sse"])
+def test_mcp_http_protocol_headers_expansion_pagination_and_delete(
+    isolated_msh_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("SHARED_HTTP_KEY", "from-os-should-lose")
+    monkeypatch.setenv("OS_HTTP_EXTRA", "os-extra-val")
+    monkeypatch.delenv("MISSING_HTTP_KEY", raising=False)
+
+    (isolated_msh_home / ".env").write_text(
+        "OPENROUTER_API_KEY=sk-top-secret-never-send\n"
+        "SHARED_HTTP_KEY=dotenv-token-42\n",
+        encoding="utf-8",
+    )
+
+    with FakeStreamableHttpMcpServer(
+        mode=mode,
+        protocol_version="2025-11-25",
+        session_header_name="mcp-session-id" if mode == "sse" else "MCP-Session-Id",
+        expected_auth="Bearer dotenv-token-42",
+        delete_status=405 if mode == "sse" else 204,
+        sse_eof_without_blank=(mode == "sse"),
+    ) as fake_srv:
+        _write_mcp_json(
+            isolated_msh_home,
+            {
+                "remote": {
+                    "type": "http",
+                    "url": fake_srv.url,
+                    "headers": {
+                        "Authorization": "Bearer ${SHARED_HTTP_KEY}",
+                        "X-Custom": "hdr-${OS_HTTP_EXTRA}",
+                    },
+                }
+            },
+        )
+
+        # 静态配置对象中不滞留展开后的明文密钥
+        loaded_cfg = load_mcp_config()["remote"]
+        assert loaded_cfg.headers["Authorization"] == "Bearer ${SHARED_HTTP_KEY}"
+
+        # 1. 发现期：initialize -> notifications/initialized (202) -> tools/list (两页分页) -> DELETE (兼容 405)
+        discovered = discover_mcp_servers()
+        assert list(discovered.keys()) == ["remote"]
+        assert [t.raw_name for t in discovered["remote"].tools] == [
+            "counter_inc",
+            "echo",
+            "fail_business",
+            "rpc_error",
+            "expensive_tool",
+        ]
+        assert list_mcp_servers_meta() == [{"name": "remote", "tool_count": 5}]
+        assert get_active_mcp_sessions() == []
+
+        # 验证发现期完整 HTTP 序列与标准协议头
+        methods = [
+            (r["method"], r["body"]["method"] if isinstance(r["body"], dict) else None)
+            for r in fake_srv.requests
+        ]
+        assert methods == [
+            ("POST", "initialize"),
+            ("POST", "notifications/initialized"),
+            ("POST", "tools/list"),
+            ("POST", "tools/list"),
+            ("DELETE", None),
+        ]
+        init_hdrs = fake_srv.requests[0]["headers"]
+        assert init_hdrs["content-type"] == "application/json"
+        assert "application/json" in init_hdrs["accept"]
+        assert "text/event-stream" in init_hdrs["accept"]
+        assert init_hdrs["authorization"] == "Bearer dotenv-token-42"
+        assert init_hdrs["x-custom"] == "hdr-os-extra-val"
+        assert "mcp-session-id" not in init_hdrs
+        assert "mcp-protocol-version" not in init_hdrs
+        # 未引用的 .env 密钥绝不外泄
+        assert "sk-top-secret-never-send" not in json.dumps(fake_srv.requests)
+
+        # 后续所有请求（含 initialized、tools/list、DELETE）均带协商后的协议版本与 Session ID
+        for req in fake_srv.requests[1:]:
+            assert req["headers"]["mcp-protocol-version"] == "2025-11-25"
+            assert req["headers"]["mcp-session-id"] == "http-sess-1"
+            assert req["headers"]["authorization"] == "Bearer dotenv-token-42"
+
+        # 2. 执行期：会话级懒启动复用、跨会话隔离、异步关闭发 DELETE（兼容 405）
+        fake_srv.clear_requests()
+
+        async def run_calls():
+            r1 = json.loads(await call_mcp_tool("sess-1", "remote", "counter_inc", {"step": 2}))
+            r2 = json.loads(await call_mcp_tool("sess-1", "remote", "counter_inc", {"step": 3}))
+            assert r1["count"] == 2
+            assert r2["count"] == 5
+            assert r1["session_id"] == r2["session_id"] == "http-sess-2"
+            assert r1["protocol_version"] == "2025-11-25"
+            assert r1["x_custom"] == "hdr-os-extra-val"
+
+            echo_res = await call_mcp_tool("sess-1", "remote", "echo", {"text": f"hi-{mode}"})
+            assert echo_res == f"HTTP_ECHO:hi-{mode}"
+
+            # 会话 2 独立 Session ID
+            rb = json.loads(await call_mcp_tool("sess-2", "remote", "counter_inc", {"step": 1}))
+            assert rb["count"] == 1
+            assert rb["session_id"] == "http-sess-3"
+            assert set(get_active_mcp_sessions()) == {("sess-1", "remote"), ("sess-2", "remote")}
+
+            # close_mcp_session 发送 DELETE（含 405 静默兼容）并仅关闭目标会话
+            await close_mcp_session("sess-1")
+            assert get_active_mcp_sessions() == [("sess-2", "remote")]
+            delete_reqs = [r for r in fake_srv.requests if r["method"] == "DELETE"]
+            assert len(delete_reqs) == 1
+            assert delete_reqs[0]["headers"]["mcp-session-id"] == "http-sess-2"
+            assert delete_reqs[0]["headers"]["mcp-protocol-version"] == "2025-11-25"
+
+            # 同步清理钩子（atexit 路径）安全释放引用不阻塞不抛错
+            close_all_mcp_sessions_sync()
+            assert get_active_mcp_sessions() == []
+
+        asyncio.run(run_calls())
+
+        # 3. headers 引用缺失环境变量时 Fail-closed 抛清晰 ValueError
+        mcp_json = _write_mcp_json(
+            isolated_msh_home,
+            {
+                "remote": {
+                    "type": "http",
+                    "url": fake_srv.url,
+                    "headers": {"Authorization": "Bearer ${MISSING_HTTP_KEY}"},
+                }
+            },
+        )
+        _bump_mtime(mcp_json)
+        clear_mcp_cache()
+        with pytest.raises(ValueError, match=r"remote.*headers\.Authorization.*MISSING_HTTP_KEY"):
+            discover_mcp_servers()
+
+
+def test_mcp_http_404_rehandshake_and_error_handling(
+    isolated_msh_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+
+    # 1. 会话过期返回 404 时自动丢弃旧 Session ID 重握手恢复；isError/RPC error 不销毁健康会话
+    with FakeStreamableHttpMcpServer(
+        mode="json",
+        protocol_version=None,  # 测试缺省 protocolVersion 回退为 2025-03-26
+        expected_auth="Bearer ok-token",
+    ) as fake_srv:
+        _write_mcp_json(
+            isolated_msh_home,
+            {
+                "remote": {
+                    "type": "http",
+                    "url": fake_srv.url,
+                    "headers": {"Authorization": "Bearer ok-token"},
+                }
+            },
+        )
+
+        async def case_rehandshake_and_errors():
+            try:
+                r1 = json.loads(await call_mcp_tool("s-reinit", "remote", "counter_inc", {"step": 2}))
+                assert r1["count"] == 2
+                assert r1["session_id"] == "http-sess-1"
+                assert r1["protocol_version"] == "2025-03-26"
+
+                # HTTP 200 下 isError 与 JSON-RPC error 抛 RuntimeError 但不销毁健康 HTTP 会话
+                with pytest.raises(RuntimeError, match="HTTP业务失败: 限额"):
+                    await call_mcp_tool("s-reinit", "remote", "fail_business", {"reason": "限额"})
+                with pytest.raises(RuntimeError, match="http upstream rpc error"):
+                    await call_mcp_tool("s-reinit", "remote", "rpc_error", {})
+
+                r2 = json.loads(await call_mcp_tool("s-reinit", "remote", "counter_inc", {"step": 1}))
+                assert r2["session_id"] == "http-sess-1"
+                assert r2["count"] == 3
+
+                # 服务端强制过期当前会话，客户端带旧 Session ID 收到 404 -> 自动重握手并成功重试
+                fake_srv.clear_requests()
+                fake_srv.expire_all_sessions()
+                r3 = json.loads(await call_mcp_tool("s-reinit", "remote", "counter_inc", {"step": 4}))
+                assert r3["session_id"] == "http-sess-2"
+                assert r3["count"] == 4  # 新会话计数从 0 起步 + 4
+
+                seq = [
+                    (
+                        r["body"]["method"],
+                        r["headers"].get("mcp-session-id"),
+                    )
+                    for r in fake_srv.requests
+                    if isinstance(r["body"], dict)
+                ]
+                assert seq == [
+                    ("tools/call", "http-sess-1"),  # 收到 404
+                    ("initialize", None),  # 清空旧 Session ID 重新握手
+                    ("notifications/initialized", "http-sess-2"),
+                    ("tools/call", "http-sess-2"),  # 自动重试成功
+                ]
+
+                # HTTP 401 鉴权失败明确报错提示
+                fake_srv.expected_auth = "Bearer rotated-token"
+                with pytest.raises(RuntimeError, match=r"remote.*401.*鉴权失败"):
+                    await call_mcp_tool("s-reinit", "remote", "echo", {"text": "x"})
+                # 传输/鉴权错误后已清理失效客户端
+                assert get_active_mcp_sessions() == []
+
+                # HTTP 500（带 JSON-RPC error 响应体）提取 error.message 报错
+                fake_srv.expected_auth = "Bearer ok-token"
+                fake_srv.force_status = 500
+                fake_srv.force_body = json.dumps(
+                    {"error": {"code": -32099, "message": "upstream overloaded"}}
+                ).encode("utf-8")
+                with pytest.raises(RuntimeError, match=r"remote.*500.*upstream overloaded"):
+                    await call_mcp_tool("s-500", "remote", "echo", {"text": "x"})
+            finally:
+                await close_all_mcp_sessions()
+
+        asyncio.run(case_rehandshake_and_errors())
+
+    # 2. 首次 initialize 返回 404（未携带 Mcp-Session-Id）直接报错、绝不重试死循环
+    with FakeStreamableHttpMcpServer(mode="json") as fake_srv:
+        bad_url = fake_srv.url.replace("/mcp", "/wrong-endpoint")
+        _write_mcp_json(
+            isolated_msh_home,
+            {"wrong": {"type": "http", "url": bad_url}},
+        )
+        clear_mcp_cache()
+        with pytest.raises(RuntimeError, match=r"wrong.*404"):
+            discover_mcp_servers()
+        assert len(fake_srv.requests) == 1  # 只尝试 1 次，绝不重试
+
+    # 3. SSE 流结束却未返回匹配 request_id 的响应时抛出清晰 RuntimeError
+    with FakeStreamableHttpMcpServer(mode="sse", sse_drop_without_response=True) as fake_srv:
+        _write_mcp_json(
+            isolated_msh_home,
+            {"broken_sse": {"type": "http", "url": fake_srv.url}},
+        )
+        clear_mcp_cache()
+        with pytest.raises(RuntimeError, match="SSE 流已结束但未收到匹配请求"):
+            discover_mcp_servers()
+
+    # 4. 无状态 HTTP 服务端（不返回 Mcp-Session-Id）+ SSE 匹配即刻关流（不等服务端 linger 结束）
+    with FakeStreamableHttpMcpServer(
+        mode="sse",
+        use_sessions=False,
+        sse_linger_after_response=3.0,
+    ) as fake_srv:
+        _write_mcp_json(
+            isolated_msh_home,
+            {"stateless": {"type": "http", "url": fake_srv.url}},
+        )
+        clear_mcp_cache()
+        t0 = time.monotonic()
+        discovered = discover_mcp_servers()
+        elapsed_disc = time.monotonic() - t0
+        assert len(discovered["stateless"].tools) == 5
+        # 经过 initialize + tools/list x2（共 3 次 SSE 响应，服务端各 linger 3s），客户端立即退出流故总耗时远小于 3s
+        assert elapsed_disc < 2.0
+        # 无状态模式不携带 Mcp-Session-Id 且关闭时不发送 DELETE
+        assert not any(r["method"] == "DELETE" for r in fake_srv.requests)
+        assert all("mcp-session-id" not in r["headers"] for r in fake_srv.requests)
+
+        async def call_stateless():
+            try:
+                t1 = time.monotonic()
+                res = await call_mcp_tool("s-stateless", "stateless", "echo", {"text": "fast"})
+                assert res == "HTTP_ECHO:fast"
+                assert time.monotonic() - t1 < 2.0
+                # 无状态模式下收到 404 不触发重握手直接报错
+                fake_srv.clear_requests()
+                fake_srv.force_status = 404
+                with pytest.raises(RuntimeError, match=r"stateless.*404"):
+                    await call_mcp_tool("s-stateless", "stateless", "echo", {"text": "gone"})
+                assert len(fake_srv.requests) == 1
+            finally:
+                await close_all_mcp_sessions()
+
+        asyncio.run(call_stateless())
+
+
+def test_mcp_tool_filtering_stdio_and_http_discovery_and_execution(
+    isolated_msh_home: Path,
+    fake_llm,
+    make_session,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    script = _write_fake_server(tmp_path)
+    stdio_boot_log = tmp_path / "stdio_filter_boots.log"
+
+    with FakeStreamableHttpMcpServer(mode="sse") as fake_srv:
+        mcp_json = _write_mcp_json(
+            isolated_msh_home,
+            {
+                "stdio_inc": {
+                    **_make_demo_server_cfg(script, boot_log=stdio_boot_log),
+                    "includeTools": ["echo"],
+                },
+                "stdio_exc": {
+                    **_make_demo_server_cfg(script, boot_log=stdio_boot_log),
+                    "excludeTools": ["fail_business", "crash_now"],
+                },
+                "http_inc": {
+                    "type": "http",
+                    "url": fake_srv.url,
+                    "includeTools": ["echo", "counter_inc"],
+                },
+                "http_exc": {
+                    "type": "http",
+                    "url": fake_srv.url,
+                    "excludeTools": ["expensive_tool", "rpc_error"],
+                },
+                "http_empty": {
+                    "type": "http",
+                    "url": fake_srv.url,
+                    "includeTools": [],
+                },
+            },
+        )
+
+        discovered = discover_mcp_servers()
+        assert [t.raw_name for t in discovered["stdio_inc"].tools] == ["echo"]
+        assert [t.raw_name for t in discovered["stdio_exc"].tools] == [
+            "counter_inc",
+            "echo",
+            "rpc_error",
+            "slow_child",
+        ]
+        assert [t.raw_name for t in discovered["http_inc"].tools] == ["counter_inc", "echo"]
+        assert [t.raw_name for t in discovered["http_exc"].tools] == [
+            "counter_inc",
+            "echo",
+            "fail_business",
+        ]
+        assert discovered["http_empty"].tools == ()
+
+        # 前端 tool_count 与 subagent() 手册均精确反映过滤后结果
+        assert list_mcp_servers_meta() == [
+            {"name": "stdio_inc", "tool_count": 1},
+            {"name": "stdio_exc", "tool_count": 4},
+            {"name": "http_inc", "tool_count": 2},
+            {"name": "http_exc", "tool_count": 3},
+            {"name": "http_empty", "tool_count": 0},
+        ]
+        doc = format_mcp_doc()
+        assert '`"stdio_inc"` (1 tool): echo' in doc
+        assert '`"http_exc"` (3 tools): counter_inc, echo, fail_business' in doc
+        assert "expensive_tool" not in doc
+        assert '`"http_empty"` (0 tools)' in doc
+
+        # 会话冻结的 tool_schemas 只含过滤后的工具，并通过 kernel.run 端到端走通 HTTP MCP 调用
+        async def run_filter_enforcement():
+            try:
+                sess = make_session(
+                    prompt="通过 HTTP MCP 执行过滤后工具",
+                    mcp=["http_exc", "stdio_inc"],
+                )
+                frozen_names = [s["function"]["name"] for s in sess.meta["tool_schemas"]]
+                assert frozen_names == [
+                    "http_exc__counter_inc",
+                    "http_exc__echo",
+                    "http_exc__fail_business",
+                    "stdio_inc__echo",
+                ]
+
+                fake_llm.push_tool_call("http_exc__echo", {"text": "stream-ok"}, call_id="ch1")
+                fake_llm.push_tool_call(
+                    "http_exc__fail_business", {"reason": "校验不通过"}, call_id="ch2"
+                )
+                fake_llm.push_text("HTTP MCP 执行完成")
+                await kernel.run(sess)
+
+                blocks = [
+                    b for b in Session.load(sess.id).ui_messages[-1]["blocks"] if b["type"] == "tool"
+                ]
+                assert blocks[0]["status"] == "completed"
+                assert blocks[0]["result"] == "HTTP_ECHO:stream-ok"
+                assert blocks[1]["status"] == "failed"
+                assert blocks[1]["result"].startswith(ERROR_PREFIX)
+                assert "校验不通过" in blocks[1]["result"]
+
+                # 执行期防御性二次校验：
+                # 1. 对 stdio 被禁用工具直接拦截抛 RuntimeError，绝不拉起子进程
+                boots_before = len(stdio_boot_log.read_text(encoding="utf-8").splitlines())
+                with pytest.raises(RuntimeError, match="已被 mcp.json 过滤规则"):
+                    await call_mcp_tool("s-guard", "stdio_inc", "counter_inc", {"step": 1})
+                with pytest.raises(RuntimeError, match="已被 mcp.json 过滤规则"):
+                    await call_mcp_tool("s-guard", "stdio_exc", "fail_business", {"reason": "x"})
+                assert len(stdio_boot_log.read_text(encoding="utf-8").splitlines()) == boots_before
+
+                # 2. 对 http 被禁用工具直接拦截抛 RuntimeError，绝不向远端发请求
+                fake_srv.clear_requests()
+                with pytest.raises(RuntimeError, match="已被 mcp.json 过滤规则"):
+                    await call_mcp_tool("s-guard", "http_exc", "expensive_tool", {})
+                with pytest.raises(RuntimeError, match="已被 mcp.json 过滤规则"):
+                    await call_mcp_tool("s-guard", "http_empty", "echo", {"text": "blocked"})
+                assert fake_srv.requests == []
+
+                # 3. 即使会话已有活跃 HTTP 连接，更新 mcp.json 禁用 echo 后也立刻拦截、不发请求
+                assert (sess.id, "http_exc") in get_active_mcp_sessions()
+                _write_mcp_json(
+                    isolated_msh_home,
+                    {
+                        "http_exc": {
+                            "type": "http",
+                            "url": fake_srv.url,
+                            "excludeTools": ["expensive_tool", "echo"],
+                        }
+                    },
+                )
+                _bump_mtime(mcp_json)
+                fake_srv.clear_requests()
+                with pytest.raises(RuntimeError, match="已被 mcp.json 过滤规则"):
+                    await call_mcp_tool(sess.id, "http_exc", "echo", {"text": "blocked-live"})
+                assert fake_srv.requests == []
+            finally:
+                await close_all_mcp_sessions()
+                assert get_active_mcp_sessions() == []
+
+        asyncio.run(run_filter_enforcement())

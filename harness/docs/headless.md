@@ -77,12 +77,12 @@ prompt: |                             # 新建必填；已有会话留空可原�
 ## 3. 执行路由（与 `subagent` 工具同构）
 
 1. **`status_only: true`（只读查询）**：校验 `session_id` 存在后加载 `Session`，零副作用输出 `format_subagent_result(session)`（注：独立 CLI 进程不共享 Web UI 内存中的 `running_tasks`，仅反映磁盘已落盘状态）。
-2. **新建（`session_id` 为空）**：校验 `prompt`、`model`、`workspace_dir`、`tools` 与 `mcp` → 组装完整 7 配置键（`workspace_dir`、`model`、`provider`、`effort`、`tools`、`mcp`、`system_prompt`）→ `Session.create(cfg, title=title)` → `session.add_user_message(prompt)` → 执行 `kernel.build_request(session)` 预检（失败则立即 `Session.delete(session.id)` 不留脏存档，输出 `错误：...` 并 `exit 2`）→ `await kernel.run(session)`（`finally` 中调用 `await close_all_mcp_sessions()` 杀净该任务拉起的所有 MCP 子进程）→ 重新 `Session.load(session.id)` 并输出报文。
+2. **新建（`session_id` 为空）**：校验 `prompt`、`model`、`workspace_dir`、`tools` 与 `mcp` → 组装完整 7 配置键（`workspace_dir`、`model`、`provider`、`effort`、`tools`、`mcp`、`system_prompt`）→ `Session.create(cfg, title=title)` → `session.add_user_message(prompt)` → 执行 `kernel.build_request(session)` 预检（失败则立即 `Session.delete(session.id)` 不留脏存档，输出 `错误：...` 并 `exit 2`）→ `await kernel.run(session)`（`finally` 中调用 `await close_all_mcp_sessions()` 确定性清理该任务拉起的所有 MCP 子进程与 HTTP 会话）→ 重新 `Session.load(session.id)` 并输出报文。
 3. **已有会话 — 幂等完结**：`prompt` 为空且 `_is_finished(session)` 为真（无中断且无待处理队列/后台任务，或中断原因为 `handoff`）时，直接输出 `format_subagent_result(session)`，不改配置、不重发请求。
 4. **已有会话 — 追问 / 原地续跑**：若 YAML 中显式传入非 `null` 的配置更新项（`workspace_dir` / `model` / `provider` / `effort` / `tools` / `mcp` / `system_prompt` / `title`），先检查 `effort` 锁定并在内存中套用配置做 `_preflight` 预检（失败不落盘、`exit 2`），通过后调用 `session.update_config(updates)`（捕获 `ValueError` 转 `exit 2`）。随后：
    - `prompt` 非空：`session.add_user_message(prompt)` 后 `await kernel.run(session)`（追问或放弃旧中断直接提问）；
    - `prompt` 为空：`session.pop_interrupt()` 后 `await kernel.run(session)`（原地续跑 `max_steps` / `error` / `stopped`）；
-   - `finally` 中调用 `await close_all_mcp_sessions()` 确定性清理活跃 MCP 子进程，完成后重新 `Session.load(session.id)` 并输出报文。
+   - `finally` 中调用 `await close_all_mcp_sessions()` 确定性清理活跃 MCP 子进程与 HTTP 会话，完成后重新 `Session.load(session.id)` 并输出报文。
 
 > **根会话内置 `subagent` 闭环**：当 `task.yaml` 的 `tools` 包含 `subagent` 时，`kernel.run(session)` 会在本进程内等待后台子会话结算并唤醒根会话完成汇总后才退出输出最终报文。
 
